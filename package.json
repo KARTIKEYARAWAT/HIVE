@@ -127,7 +127,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "verify:bundle": "node scripts/verify-packaged-bundle.mjs"
   },
   "dependencies": {
     "@vscode/tree-sitter-wasm": "^0.3.1",

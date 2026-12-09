@@ -71,6 +71,10 @@ const extensionConfig = {
   target: "node20",
   outfile: "dist/extension.js",
   external: ["vscode"],
+  alias: {
+    // Force CJS entry so esbuild does not bundle ESM `createRequire(import.meta.url)` into CJS.
+    "web-tree-sitter": path.resolve("node_modules/web-tree-sitter/tree-sitter.cjs"),
+  },
   logLevel: "info",
 };
 

@@ -9,11 +9,12 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["esbuild.config.mjs"],
+    files: ["esbuild.config.mjs", "scripts/**/*.mjs"],
     languageOptions: {
       globals: {
         console: "readonly",
         process: "readonly",
+        setTimeout: "readonly",
       },
     },
   },
