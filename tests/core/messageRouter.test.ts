@@ -1,0 +1,125 @@
+import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_SCANNER_SETTINGS } from "../../src/config/settings.js";
+import {
+  PROTOCOL_VERSION,
+  type ExtensionToWebviewMessage,
+} from "../../src/contracts/messages.js";
+import { HiveService } from "../../src/core/hiveService.js";
+import { MessageRouter, type MessageTransport } from "../../src/core/messageRouter.js";
+import { createLogger } from "../../src/logging/logger.js";
+
+function createTestSetup() {
+  const logs: string[] = [];
+  const logger = createLogger("hive-test", {
+    write(line) {
+      logs.push(line);
+    },
+  }, "debug");
+
+  const hiveService = new HiveService({
+    extensionVersion: "0.1.0",
+    workspaceProvider: {
+      getWorkspaceName: () => "HIVE",
+      getWorkspaceFolders: () => [{ name: "HIVE", uri: "/repo/HIVE" }],
+    },
+    settings: { logLevel: "debug", autoRefreshOnFocus: true, scanner: DEFAULT_SCANNER_SETTINGS },
+    logger,
+  });
+
+  const executeBridgeCommand = vi.fn(async () => undefined);
+  const router = new MessageRouter({
+    hiveService,
+    commandExecutor: { executeBridgeCommand },
+    logger,
+  });
+
+  const posted: ExtensionToWebviewMessage[] = [];
+  const transport: MessageTransport = {
+    async postMessage(message) {
+      posted.push(message);
+      return true;
+    },
+  };
+
+  return { router, transport, posted, logs, executeBridgeCommand };
+}
+
+describe("MessageRouter", () => {
+  it("responds to webview:ready with state:snapshot and diagnostic event", async () => {
+    const { router, transport, posted } = createTestSetup();
+
+    await router.handleRawMessage(
+      { protocolVersion: PROTOCOL_VERSION, type: "webview:ready" },
+      transport
+    );
+
+    expect(posted).toHaveLength(2);
+    expect(posted[0]?.type).toBe("state:snapshot");
+    expect(posted[1]?.type).toBe("diagnostics:event");
+  });
+
+  it("handles diagnostics:ping and command:execute", async () => {
+    const { router, transport, posted, executeBridgeCommand } = createTestSetup();
+
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:ping",
+        payload: { nonce: "n-1" },
+      },
+      transport
+    );
+
+    expect(posted[0]).toMatchObject({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "diagnostics:pong",
+      payload: { nonce: "n-1" },
+    });
+
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "command:execute",
+        payload: { command: "hive.showLogs" },
+      },
+      transport
+    );
+
+    expect(executeBridgeCommand).toHaveBeenCalledWith("hive.showLogs");
+  });
+
+  it("rejects invalid messages and returns error:protocol without throwing", async () => {
+    const { router, transport, posted, logs } = createTestSetup();
+
+    await router.handleRawMessage({ invalid: true }, transport);
+
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "error:protocol",
+      payload: { code: "INVALID_MESSAGE" },
+    });
+    expect(logs.some((line) => line.includes("Rejected invalid Webview message"))).toBe(true);
+  });
+
+  it("catches handler exceptions and sends HANDLER_ERROR", async () => {
+    const { router, transport, posted, executeBridgeCommand } = createTestSetup();
+    executeBridgeCommand.mockRejectedValueOnce(new Error("Host unavailable"));
+
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "command:execute",
+        payload: { command: "hive.openSettings" },
+      },
+      transport
+    );
+
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "error:protocol",
+      payload: { code: "HANDLER_ERROR", message: "Host unavailable" },
+    });
+  });
+});

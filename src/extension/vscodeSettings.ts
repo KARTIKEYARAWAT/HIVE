@@ -1,0 +1,56 @@
+import * as vscode from "vscode";
+import { normalizeSettings } from "../config/settings.js";
+import type { HiveSettings, WorkspaceFolderSummary } from "../contracts/messages.js";
+import type { WorkspaceSnapshotProvider } from "../core/hiveService.js";
+import type { WorkspaceRoot } from "../workspace/types.js";
+
+const CONFIG_SECTION = "hive";
+
+export function readVscodeHiveSettings(): HiveSettings {
+  const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+  return normalizeSettings({
+    logLevel: config.get<unknown>("logLevel"),
+    autoRefreshOnFocus: config.get<unknown>("autoRefreshOnFocus"),
+    scanner: {
+      includePatterns: config.get<unknown>("scanner.includePatterns"),
+      excludePatterns: config.get<unknown>("scanner.excludePatterns"),
+      maxFileSizeKb: config.get<unknown>("scanner.maxFileSizeKb"),
+      concurrency: config.get<unknown>("scanner.concurrency"),
+      debounceMs: config.get<unknown>("scanner.debounceMs"),
+    },
+  });
+}
+
+export function onDidChangeHiveSettings(
+  listener: (settings: HiveSettings) => void
+): vscode.Disposable {
+  return vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration(CONFIG_SECTION)) {
+      listener(readVscodeHiveSettings());
+    }
+  });
+}
+
+export function getVscodeWorkspaceRoots(): readonly WorkspaceRoot[] {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  return folders.map((folder, index) => ({
+    id: `${index}:${folder.uri.fsPath}`,
+    name: folder.name,
+    rootPath: folder.uri.fsPath,
+  }));
+}
+
+export function createVscodeWorkspaceProvider(): WorkspaceSnapshotProvider {
+  return {
+    getWorkspaceName(): string {
+      return vscode.workspace.name ?? "No Workspace Open";
+    },
+    getWorkspaceFolders(): readonly WorkspaceFolderSummary[] {
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      return folders.map((folder) => ({
+        name: folder.name,
+        uri: folder.uri.fsPath,
+      }));
+    },
+  };
+}

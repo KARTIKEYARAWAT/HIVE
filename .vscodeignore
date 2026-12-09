@@ -1,0 +1,14 @@
+.git/
+.github/
+.vscode/
+src/
+tests/
+node_modules/
+AGENTS.md
+HIVE_PROJECT_STATUS.md
+tsconfig.json
+vitest.config.ts
+tailwind.config.ts
+eslint.config.mjs
+esbuild.config.mjs
+*.vsix

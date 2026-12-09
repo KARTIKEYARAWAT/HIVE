@@ -1,0 +1,196 @@
+import os from "node:os";
+import path from "node:path";
+import * as vscode from "vscode";
+import { HiveService } from "./core/hiveService.js";
+import { MessageRouter } from "./core/messageRouter.js";
+import { createBridgeCommandExecutor, registerHiveCommands } from "./extension/commands.js";
+import { HIVE_SIDEBAR_VIEW_ID, HiveViewProvider } from "./extension/hiveViewProvider.js";
+import { OutputChannelSink } from "./extension/outputChannelSink.js";
+import {
+  createVscodeWorkspaceProvider,
+  getVscodeWorkspaceRoots,
+  onDidChangeHiveSettings,
+  readVscodeHiveSettings,
+} from "./extension/vscodeSettings.js";
+import { registerVscodeWorkspaceWatcher } from "./extension/vscodeWorkspaceWatcher.js";
+import { createLogger } from "./logging/logger.js";
+import { CodeParserService } from "./parser/codeParserService.js";
+import { createDefaultWasmAssetPaths } from "./parser/treeSitterRuntime.js";
+import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
+import { PersistentIndexer } from "./storage/persistentIndexer.js";
+import { openManagedSqliteDatabase } from "./storage/sqliteDatabase.js";
+import { WorkspaceWatchCoordinator } from "./workspace/fileWatcher.js";
+import { ScanScheduler } from "./workspace/scanScheduler.js";
+
+/**
+ * VS Code extension entry point. Wires host adapters, workspace scanner,
+ * Tree-sitter parser, SQLite persistent index, Webview provider, and commands.
+ */
+export function activate(context: vscode.ExtensionContext): void {
+  const outputChannel = vscode.window.createOutputChannel("HIVE");
+  context.subscriptions.push(outputChannel);
+
+  const initialSettings = readVscodeHiveSettings();
+  const logger = createLogger("hive", new OutputChannelSink(outputChannel), initialSettings.logLevel);
+
+  const extensionVersion =
+    typeof context.extension.packageJSON?.version === "string"
+      ? context.extension.packageJSON.version
+      : "0.0.0";
+
+  const hiveService = new HiveService({
+    extensionVersion,
+    workspaceProvider: createVscodeWorkspaceProvider(),
+    settings: initialSettings,
+    logger,
+  });
+
+  const viewProviderRef: { current: HiveViewProvider | undefined } = { current: undefined };
+
+  const parserService = new CodeParserService({
+    logger,
+    assetPaths: createDefaultWasmAssetPaths(path.join(context.extensionUri.fsPath, "dist")),
+  });
+
+  const storageBaseDir =
+    context.storageUri?.fsPath ??
+    context.globalStorageUri?.fsPath ??
+    path.join(os.tmpdir(), "hive-storage");
+  const dbPath = path.join(storageBaseDir, "hive-index.sqlite");
+
+  let repository: HiveIndexRepository | undefined;
+  let persistentIndexer: PersistentIndexer | undefined;
+  try {
+    const connection = openManagedSqliteDatabase({ dbPath, logger });
+    repository = new HiveIndexRepository(connection);
+    persistentIndexer = new PersistentIndexer({
+      repository,
+      parserService,
+      logger,
+    });
+  } catch (error) {
+    logger.error("Failed to initialize SQLite persistent index", error, { dbPath });
+  }
+
+  let syncChain: Promise<void> = Promise.resolve();
+  const enqueueIndexTask = (task: () => Promise<void>): void => {
+    syncChain = syncChain.then(task).catch((error) => {
+      logger.error("Persistent indexing task failed", error);
+    });
+  };
+
+  const scanSchedulerHolder: { current: ScanScheduler | undefined } = { current: undefined };
+  const scanScheduler = new ScanScheduler({
+    getRoots: getVscodeWorkspaceRoots,
+    getSettings: () => hiveService.getSettings().scanner,
+    logger,
+    onProgress: (progress) => {
+      void viewProviderRef.current?.postScanProgress(progress);
+    },
+    onSummaryUpdated: (summary) => {
+      hiveService.setScanSummary(summary);
+      void viewProviderRef.current?.refresh();
+
+      if (summary.state === "ready" && persistentIndexer !== undefined && scanSchedulerHolder.current !== undefined) {
+        const indexer = persistentIndexer;
+        const roots = getVscodeWorkspaceRoots();
+        const files = scanSchedulerHolder.current.getIndexedFiles();
+        enqueueIndexTask(async () => {
+          await indexer.syncWorkspace(roots, files);
+        });
+      }
+    },
+  });
+  scanSchedulerHolder.current = scanScheduler;
+
+  const watchCoordinator = new WorkspaceWatchCoordinator({
+    getDebounceMs: () => hiveService.getSettings().scanner.debounceMs,
+    onBatch: async (events) => {
+      for (const event of events) {
+        if (event.type === "deleted") {
+          parserService.invalidateFile(event.path);
+        } else if (event.type === "renamed" && event.oldPath !== undefined) {
+          parserService.invalidateFile(event.oldPath);
+        }
+      }
+      await scanScheduler.applyWatchEvents(events);
+      if (persistentIndexer !== undefined) {
+        const indexer = persistentIndexer;
+        const roots = getVscodeWorkspaceRoots();
+        const scannerSettings = hiveService.getSettings().scanner;
+        enqueueIndexTask(async () => {
+          await indexer.applyWatchEvents(events, roots, scannerSettings);
+        });
+      }
+    },
+    logger,
+  });
+
+  const commandExecutor = createBridgeCommandExecutor({
+    outputChannel,
+    logger,
+  });
+
+  const messageRouter = new MessageRouter({
+    hiveService,
+    commandExecutor,
+    scanActions: {
+      requestScan: async () => {
+        await scanScheduler.scheduleScan("webview");
+      },
+      cancelScan: () => scanScheduler.cancelActiveScan(),
+    },
+    logger,
+  });
+
+  const viewProvider = new HiveViewProvider({
+    extensionUri: context.extensionUri,
+    hiveService,
+    messageRouter,
+    logger,
+  });
+  viewProviderRef.current = viewProvider;
+
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(HIVE_SIDEBAR_VIEW_ID, viewProvider)
+  );
+
+  registerHiveCommands(context, {
+    viewProvider,
+    scanScheduler,
+    outputChannel,
+    logger,
+  });
+
+  context.subscriptions.push(
+    registerVscodeWorkspaceWatcher(watchCoordinator, logger),
+    onDidChangeHiveSettings((updatedSettings) => {
+      hiveService.updateSettings(updatedSettings);
+      void scanScheduler.scheduleScan("settings-changed");
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      logger.info("Workspace folders changed; scheduling workspace scan");
+      void scanScheduler.scheduleScan("workspace-folders-changed");
+    }),
+    {
+      dispose: () => {
+        scanScheduler.cancelActiveScan();
+        parserService.dispose();
+        repository?.close();
+      },
+    }
+  );
+
+  // Trigger non-blocking initial workspace discovery after activation completes.
+  void scanScheduler.scheduleScan("activation");
+
+  logger.info("HIVE extension activated", {
+    version: extensionVersion,
+    logLevel: initialSettings.logLevel,
+    sqliteReady: persistentIndexer !== undefined,
+  });
+}
+
+export function deactivate(): void {
+  // Subscriptions are disposed automatically via ExtensionContext.
+}

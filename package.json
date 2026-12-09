@@ -1,0 +1,158 @@
+{
+  "name": "hive-companion",
+  "displayName": "HIVE",
+  "description": "Local-first AI coding companion for Visual Studio Code.",
+  "version": "0.1.0",
+  "publisher": "hive",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KARTIKEYARAWAT/HIVE.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0",
+    "node": ">=20.0.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "hive",
+          "title": "HIVE",
+          "icon": "resources/hive-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "hive": [
+        {
+          "type": "webview",
+          "id": "hive.sidebarView",
+          "name": "HIVE Companion"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "hive.openView",
+        "title": "HIVE: Open Companion"
+      },
+      {
+        "command": "hive.refreshStatus",
+        "title": "HIVE: Refresh Workspace Status"
+      },
+      {
+        "command": "hive.showLogs",
+        "title": "HIVE: Show Output Logs"
+      },
+      {
+        "command": "hive.openSettings",
+        "title": "HIVE: Open Settings"
+      },
+      {
+        "command": "hive.scanWorkspace",
+        "title": "HIVE: Scan Workspace"
+      },
+      {
+        "command": "hive.cancelScan",
+        "title": "HIVE: Cancel Workspace Scan"
+      }
+    ],
+    "configuration": {
+      "title": "HIVE",
+      "properties": {
+        "hive.logLevel": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "description": "Minimum log level written to the HIVE output channel."
+        },
+        "hive.autoRefreshOnFocus": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically refresh workspace status when the HIVE sidebar view becomes visible."
+        },
+        "hive.scanner.includePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional glob patterns restricting which eligible source files are included in workspace scans."
+        },
+        "hive.scanner.excludePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional glob patterns or directory names excluded from workspace scans."
+        },
+        "hive.scanner.maxFileSizeKb": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 1,
+          "maximum": 51200,
+          "description": "Maximum file size in kilobytes eligible for workspace indexing."
+        },
+        "hive.scanner.concurrency": {
+          "type": "number",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 32,
+          "description": "Maximum concurrent filesystem operations during workspace discovery."
+        },
+        "hive.scanner.debounceMs": {
+          "type": "number",
+          "default": 300,
+          "minimum": 50,
+          "maximum": 5000,
+          "description": "Debounce delay in milliseconds for coalescing file watcher events."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.mjs --production",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@vscode/tree-sitter-wasm": "^0.3.1",
+    "node-sqlite3-wasm": "^0.8.61",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "web-tree-sitter": "^0.25.10"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.18.0",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.10.5",
+    "@types/react": "^19.0.4",
+    "@types/react-dom": "^19.0.2",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.24.2",
+    "eslint": "^9.18.0",
+    "eslint-plugin-react-hooks": "^5.1.0",
+    "jsdom": "^26.0.0",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.20.0",
+    "vitest": "^3.0.4"
+  },
+  "overrides": {
+    "rollup": "npm:@rollup/wasm-node@^4.70.1"
+  }
+}

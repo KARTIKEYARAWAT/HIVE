@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  isExtensionMessage,
+  parseWebviewMessage,
+} from "../../src/contracts/messages.js";
+
+describe("parseWebviewMessage", () => {
+  it("accepts valid webview:ready and workspace:refresh messages", () => {
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "webview:ready" })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "webview:ready" },
+    });
+
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "workspace:refresh" })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:refresh" },
+    });
+
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "workspace:scan" })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:scan" },
+    });
+
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" },
+    });
+  });
+
+  it("accepts valid diagnostics:ping and allowed command:execute messages", () => {
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:ping",
+        payload: { nonce: "12345" },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:ping",
+        payload: { nonce: "12345" },
+      },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "command:execute",
+        payload: { command: "hive.openSettings" },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "command:execute",
+        payload: { command: "hive.openSettings" },
+      },
+    });
+  });
+
+  it("rejects non-objects, wrong protocol versions, unknown types, and disallowed commands", () => {
+    expect(parseWebviewMessage(null).ok).toBe(false);
+    expect(parseWebviewMessage("invalid").ok).toBe(false);
+    expect(parseWebviewMessage(["array"]).ok).toBe(false);
+    expect(parseWebviewMessage({ protocolVersion: 999, type: "webview:ready" }).ok).toBe(false);
+    expect(parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "unknown:msg" }).ok).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:ping",
+        payload: { nonce: "   " },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "command:execute",
+        payload: { command: "workbench.action.terminal.new" },
+      }).ok
+    ).toBe(false);
+  });
+});
+
+describe("isExtensionMessage", () => {
+  it("recognizes valid extension message envelopes and rejects malformed values", () => {
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:pong",
+        payload: { nonce: "abc", respondedAt: "2026-12-09T00:00:00.000Z" },
+      })
+    ).toBe(true);
+
+    expect(isExtensionMessage({ protocolVersion: 2, type: "diagnostics:pong" })).toBe(false);
+    expect(isExtensionMessage({ protocolVersion: PROTOCOL_VERSION, type: "evil:type" })).toBe(false);
+    expect(isExtensionMessage(undefined)).toBe(false);
+  });
+});

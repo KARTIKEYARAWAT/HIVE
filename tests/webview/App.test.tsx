@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SCANNER_SETTINGS } from "../../src/config/settings.js";
+import { PROTOCOL_VERSION } from "../../src/contracts/messages.js";
+import { App } from "../../src/webview/App.js";
+import { resetVsCodeApiCacheForTests } from "../../src/webview/vscodeApi.js";
+
+describe("HIVE Webview App", () => {
+  const postMessageSpy = vi.fn();
+
+  beforeEach(() => {
+    resetVsCodeApiCacheForTests();
+    postMessageSpy.mockReset();
+    (globalThis as Record<string, unknown>)["acquireVsCodeApi"] = () => ({
+      postMessage: postMessageSpy,
+      getState: () => undefined,
+      setState: () => undefined,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    delete (globalThis as Record<string, unknown>)["acquireVsCodeApi"];
+  });
+
+  it("sends webview:ready on mount, renders host snapshot, and handles invalid messages safely", () => {
+    render(<App />);
+
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "webview:ready",
+    });
+    expect(screen.getByText("Connecting")).toBeTruthy();
+
+    // Ignore malformed incoming message without crashing
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", { data: { malformed: true } }));
+    });
+    expect(screen.getByText("Connecting")).toBeTruthy();
+
+    // Deliver valid host snapshot
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "state:snapshot",
+            payload: {
+              status: {
+                workspaceName: "HIVE-Workspace",
+                folderCount: 1,
+                folders: [{ name: "HIVE", uri: "/workspace/HIVE" }],
+                extensionVersion: "0.1.0",
+                phase: "Phase 01 — Workspace Scanner",
+                updatedAt: "2026-12-09T00:00:00.000Z",
+                scanSummary: {
+                  state: "ready",
+                  filesDiscovered: 5,
+                  filesProcessed: 3,
+                  filesExcluded: 2,
+                  sensitiveExcluded: 1,
+                  oversizedExcluded: 0,
+                  errorCount: 0,
+                  durationMs: 12,
+                  languageCounts: {
+                    typescript: 2,
+                    tsx: 1,
+                    javascript: 0,
+                    jsx: 0,
+                    python: 0,
+                    java: 0,
+                  },
+                  lastScanAt: "2026-12-09T00:00:00.000Z",
+                  sampleFiles: [
+                    {
+                      relativePath: "src/index.ts",
+                      rootName: "HIVE",
+                      language: "typescript",
+                      sizeBytes: 120,
+                    },
+                  ],
+                },
+              },
+              settings: {
+                logLevel: "info",
+                autoRefreshOnFocus: true,
+                scanner: DEFAULT_SCANNER_SETTINGS,
+              },
+              capabilities: [
+                {
+                  id: "foundation",
+                  name: "Extension Host & Typed Bridge",
+                  phase: "Phase 00",
+                  status: "active",
+                  description: "Typed bridge active.",
+                },
+              ],
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(screen.getByText("HIVE-Workspace")).toBeTruthy();
+    expect(screen.getByText("src/index.ts")).toBeTruthy();
+    expect(screen.getByText("Extension Host & Typed Bridge")).toBeTruthy();
+
+    // Trigger Scan Workspace, Refresh, and Ping Host buttons
+    fireEvent.click(screen.getByRole("button", { name: "Scan Workspace" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "workspace:scan",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "workspace:refresh",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Ping Host" }));
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "diagnostics:ping",
+      })
+    );
+
+    // Handle protocol error banner
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "error:protocol",
+            payload: {
+              code: "INVALID_MESSAGE",
+              message: "Unsupported protocolVersion.",
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByText("Bridge Error")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("INVALID_MESSAGE");
+  });
+});

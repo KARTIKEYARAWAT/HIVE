@@ -1,0 +1,153 @@
+import { useCallback, useEffect, useState, type JSX } from "react";
+import {
+  PROTOCOL_VERSION,
+  isExtensionMessage,
+  type BridgeCommandId,
+  type DiagnosticEvent,
+  type HiveSettings,
+  type PlannedCapability,
+  type WorkspaceStatus,
+} from "../contracts/messages.js";
+import { CapabilitiesList } from "./components/CapabilitiesList.js";
+import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
+import { Header, type ConnectionState } from "./components/Header.js";
+import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummaryCard.js";
+import { WorkspaceCard } from "./components/WorkspaceCard.js";
+import { sendToExtension } from "./vscodeApi.js";
+
+const MAX_DIAGNOSTIC_EVENTS = 10;
+
+export function App(): JSX.Element {
+  const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
+  const [status, setStatus] = useState<WorkspaceStatus | null>(null);
+  const [settings, setSettings] = useState<HiveSettings | null>(null);
+  const [capabilities, setCapabilities] = useState<readonly PlannedCapability[]>([]);
+  const [events, setEvents] = useState<readonly DiagnosticEvent[]>([]);
+  const [liveProgress, setLiveProgress] = useState<LiveScanProgress | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [lastPingLatency, setLastPingLatency] = useState<string | null>(null);
+
+  const appendEvent = useCallback((event: DiagnosticEvent) => {
+    setEvents((prev) => [event, ...prev].slice(0, MAX_DIAGNOSTIC_EVENTS));
+  }, []);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent<unknown>): void => {
+      const data = event.data;
+      if (!isExtensionMessage(data)) {
+        return;
+      }
+
+      switch (data.type) {
+        case "state:snapshot":
+          setConnectionState("connected");
+          setStatus(data.payload.status);
+          setSettings(data.payload.settings);
+          setCapabilities(data.payload.capabilities);
+          if (data.payload.status.scanSummary !== null) {
+            setLiveProgress(null);
+          }
+          setLastError(null);
+          return;
+
+        case "scan:progress":
+          setLiveProgress(data.payload);
+          return;
+
+        case "diagnostics:pong": {
+          const sentMs = Number(data.payload.nonce);
+          const label = Number.isFinite(sentMs)
+            ? `${Math.max(0, Date.now() - sentMs)} ms`
+            : data.payload.respondedAt.slice(11, 19);
+          setLastPingLatency(label);
+          appendEvent({
+            id: `pong-${data.payload.nonce}`,
+            timestamp: data.payload.respondedAt,
+            level: "info",
+            source: "bridge",
+            message: `Host responded to ping (${label}).`,
+          });
+          return;
+        }
+
+        case "diagnostics:event":
+          appendEvent(data.payload);
+          return;
+
+        case "error:protocol":
+          setConnectionState("error");
+          setLastError(`${data.payload.code}: ${data.payload.message}`);
+          appendEvent({
+            id: `err-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            level: "error",
+            source: "bridge",
+            message: `${data.payload.code}: ${data.payload.message}`,
+          });
+          return;
+      }
+    };
+
+    window.addEventListener("message", handleMessage);
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "webview:ready" });
+
+    return () => {
+      window.removeEventListener("message", handleMessage);
+    };
+  }, [appendEvent]);
+
+  const handleRefresh = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "workspace:refresh" });
+  }, []);
+
+  const handleScan = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "workspace:scan" });
+  }, []);
+
+  const handleCancelScan = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" });
+  }, []);
+
+  const handlePing = useCallback(() => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "diagnostics:ping",
+      payload: { nonce: String(Date.now()) },
+    });
+  }, []);
+
+  const handleCommand = useCallback((command: BridgeCommandId) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "command:execute",
+      payload: { command },
+    });
+  }, []);
+
+  return (
+    <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
+      <Header connectionState={connectionState} version={status?.extensionVersion} />
+
+      <WorkspaceCard
+        status={status}
+        settings={settings}
+        lastPingLatency={lastPingLatency}
+        onRefresh={handleRefresh}
+        onPing={handlePing}
+        onOpenSettings={() => handleCommand("hive.openSettings")}
+        onShowLogs={() => handleCommand("hive.showLogs")}
+      />
+
+      <ScanSummaryCard
+        summary={status?.scanSummary ?? null}
+        liveProgress={liveProgress}
+        onScan={handleScan}
+        onCancelScan={handleCancelScan}
+      />
+
+      <CapabilitiesList capabilities={capabilities} />
+
+      <DiagnosticsPanel events={events} lastError={lastError} />
+    </main>
+  );
+}

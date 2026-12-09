@@ -1,0 +1,138 @@
+import type {
+  HiveSettings,
+  PlannedCapability,
+  WorkspaceFolderSummary,
+  WorkspaceScanSummary,
+  WorkspaceStatus,
+} from "../contracts/messages.js";
+import type { Logger } from "../logging/logger.js";
+
+export interface WorkspaceSnapshotProvider {
+  getWorkspaceName(): string;
+  getWorkspaceFolders(): readonly WorkspaceFolderSummary[];
+}
+
+export const PHASE_03_LABEL = "Phase 03 — SQLite Persistent Indexing";
+
+const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
+  {
+    id: "foundation",
+    name: "Extension Host & Typed Bridge",
+    phase: "Phase 00",
+    status: "active",
+    description: "VS Code sidebar view, React Webview, strict message validation, and structured logging.",
+  },
+  {
+    id: "workspace-scanner",
+    name: "Workspace Discovery & File Watching",
+    phase: "Phase 01",
+    status: "active",
+    description:
+      "Multi-root discovery, language detection, sensitive/binary/oversized filtering, and debounced watchers.",
+  },
+  {
+    id: "tree-sitter",
+    name: "Tree-sitter Syntax Intelligence",
+    phase: "Phase 02",
+    status: "active",
+    description:
+      "WASM syntax parsing, symbol extraction, parent-child hierarchy, error recovery, and incremental parsing.",
+  },
+  {
+    id: "sqlite-index",
+    name: "SQLite Persistent Index",
+    phase: "Phase 03",
+    status: "active",
+    description:
+      "Versioned SQLite + FTS5 schema, SHA-256 incremental indexing, transactional updates, and corruption recovery.",
+  },
+  {
+    id: "indexing",
+    name: "Search Retrieval",
+    phase: "Planned",
+    status: "planned",
+    description: "Ripgrep text search and hybrid symbol/FTS5 retrieval.",
+  },
+  {
+    id: "reasoning",
+    name: "Evidence-Backed Reasoning",
+    phase: "Planned",
+    status: "planned",
+    description: "Local model integration (Ollama) and agent orchestration (Google ADK) for layered tracing.",
+  },
+  {
+    id: "voice",
+    name: "Local Voice Companion",
+    phase: "Planned",
+    status: "planned",
+    description: "Unified local speech-to-text and conversational session continuity.",
+  },
+];
+
+/**
+ * Pure core service for HIVE workspace state, settings, and scan summary.
+ */
+export class HiveService {
+  private readonly extensionVersion: string;
+  private readonly workspaceProvider: WorkspaceSnapshotProvider;
+  private readonly logger: Logger;
+  private settings: HiveSettings;
+  private scanSummary: WorkspaceScanSummary | null = null;
+
+  constructor(options: {
+    extensionVersion: string;
+    workspaceProvider: WorkspaceSnapshotProvider;
+    settings: HiveSettings;
+    logger: Logger;
+  }) {
+    this.extensionVersion = options.extensionVersion;
+    this.workspaceProvider = options.workspaceProvider;
+    this.settings = options.settings;
+    this.logger = options.logger.child("core");
+  }
+
+  getSettings(): HiveSettings {
+    return this.settings;
+  }
+
+  updateSettings(next: HiveSettings): void {
+    this.settings = next;
+    this.logger.setLevel(next.logLevel);
+    this.logger.info("Settings updated", {
+      logLevel: next.logLevel,
+      autoRefreshOnFocus: next.autoRefreshOnFocus,
+      maxFileSizeKb: next.scanner.maxFileSizeKb,
+      concurrency: next.scanner.concurrency,
+    });
+  }
+
+  setScanSummary(summary: WorkspaceScanSummary | null): void {
+    this.scanSummary = summary;
+  }
+
+  getScanSummary(): WorkspaceScanSummary | null {
+    return this.scanSummary;
+  }
+
+  getWorkspaceStatus(): WorkspaceStatus {
+    const folders = this.workspaceProvider.getWorkspaceFolders();
+    const status: WorkspaceStatus = {
+      workspaceName: this.workspaceProvider.getWorkspaceName(),
+      folderCount: folders.length,
+      folders,
+      extensionVersion: this.extensionVersion,
+      phase: PHASE_03_LABEL,
+      updatedAt: new Date().toISOString(),
+      scanSummary: this.scanSummary,
+    };
+    this.logger.debug("Computed workspace status", {
+      workspaceName: status.workspaceName,
+      folderCount: status.folderCount,
+    });
+    return status;
+  }
+
+  getCapabilities(): readonly PlannedCapability[] {
+    return ARCHITECTURE_CAPABILITIES;
+  }
+}

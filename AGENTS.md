@@ -1,0 +1,117 @@
+# AGENTS.md — HIVE 3.0 Engineering Instructions
+
+This document defines the persistent architectural rules, engineering standards, and operational guardrails for every contributor and AI agent working on **HIVE 3.0**. It must be maintained alongside `HIVE_PROJECT_STATUS.md` in every phase.
+
+---
+
+## 1. HIVE Product Vision
+
+HIVE is an open-source, free-to-use, local-first AI coding companion for Visual Studio Code.
+
+HIVE exists to:
+- Understand a developer's codebase locally.
+- Retrieve relevant symbols and code slices with precision.
+- Trace features across application layers.
+- Explain implementation with concrete source evidence.
+- Resume previous investigations across sessions.
+- Eventually support unified voice and text conversations locally.
+
+**HIVE is not a generic chatbot.** Every feature must serve grounded codebase comprehension, architectural traceability, and local-first developer autonomy.
+
+---
+
+## 2. Technology Decisions
+
+### Active Stack (Phase 03)
+- **VS Code Extension Host**: TypeScript (`strict: true`, ES2022 target, CJS bundle for VS Code).
+- **Webview UI**: React 19 + Tailwind CSS v3 (clean VS Code theme CSS variable integration).
+- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm` + `dist/node-sqlite3-wasm.wasm`).
+- **Syntax Parsing**: `web-tree-sitter` (`0.25.10` WASM runtime) + `@vscode/tree-sitter-wasm` (`0.3.1` prebuilt `.wasm` grammars).
+- **Local Storage**: `node-sqlite3-wasm` (`0.8.61` file-backed WASM SQLite with FTS5).
+- **Testing**: `Vitest` (+ `jsdom` and `@testing-library/react` for Webview tests).
+- **Linting & Type Checking**: ESLint (flat config) + `tsc --noEmit`.
+- **CI**: GitHub Actions (`.github/workflows/ci.yml`).
+
+### Planned Future Integrations (Do Not Introduce Prematurely)
+- **Text Search**: Ripgrep
+- **Local Inference**: Ollama
+- **Agent Orchestration**: Google ADK
+- **Speech**: Local speech-to-text / voice processing
+
+---
+
+## 3. Architecture Boundaries
+
+Strict separation of responsibilities is mandatory:
+
+| Layer | Directory | Allowed Dependencies | Responsibility |
+| --- | --- | --- | --- |
+| **Message Contracts** | `src/contracts/` | Pure TypeScript only | Typed Webview <-> Extension message unions, protocol version, runtime parsers/guards. |
+| **Logging** | `src/logging/` | `src/contracts/` | Structured log entries, log levels, error serialization, `LogSink` abstraction. |
+| **Configuration** | `src/config/` | `src/contracts/` | Pure settings schema, defaults, and normalization/validation. |
+| **Core Business Logic** | `src/core/` | `contracts`, `logging`, `config` | Pure domain services (`HiveService`, `MessageRouter`) with zero `vscode` or DOM imports. |
+| **Workspace Scanner** | `src/workspace/` | Node `fs/promises`, `path`, `contracts`, `logging` | Discovery, filtering, language detection, metadata inspection, debounced watch coordination, scan scheduling, progress & cancellation. Zero `vscode` or DOM imports. |
+| **Syntax Parser** | `src/parser/` | `web-tree-sitter`, Node `fs/promises`, `path`, `contracts`, `logging` | WASM Tree-sitter runtime, language adapters, symbol extraction, syntax error recovery, incremental diff/parsing. Zero `vscode` or DOM imports. |
+| **Persistent Storage** | `src/storage/` | `node-sqlite3-wasm`, Node `fs`/`crypto`/`path`, `contracts`, `logging`, `workspace`, `parser` | Versioned SQLite schema, migrations, prepared-statement repository, SHA-256 incremental indexing, backup/corruption recovery. Zero `vscode` or DOM imports. |
+| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `logging`, `config`, `contracts` | Activation, commands, `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
+| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components and `acquireVsCodeApi()` transport wrapper. |
+
+### Hard Boundary Rules
+1. `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
+2. `src/webview/` **must never import `vscode` or Node built-ins**.
+3. Cross-boundary communication between Extension Host and Webview must pass exclusively through `src/contracts/messages.ts` and be validated at runtime via `parseWebviewMessage` / `isExtensionMessage`.
+
+---
+
+## 4. Coding Conventions
+
+- Keep modules small, focused, and strictly typed (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`).
+- Prefer explicit type imports (`import type { ... }`) and discriminated unions over loose objects or `any`.
+- Avoid premature abstractions, wrapper bloat, and unnecessary runtime dependencies.
+- Keep UI clean, minimal, and native to VS Code using `--vscode-*` theme tokens. Avoid excessive gradients, decorative graphics, and heavy UI component libraries.
+- Preserve existing comments and documentation unless modifying the documented behavior.
+
+---
+
+## 5. Testing Requirements
+
+Every phase must include automated verification covering:
+- Runtime message validation (valid and invalid/malformed payloads).
+- Core business logic and error-handling paths.
+- Extension host lifecycle, command registration, Webview HTML/CSP generation, and bridge round-trips.
+- Webview rendering and bridge behavior in `jsdom`.
+- Passing `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` before completion.
+
+---
+
+## 6. Security Principles
+
+- **Local-First by Default**: Never exfiltrate source code, workspace paths, or telemetry to external services without explicit user action and phase approval.
+- **Strict Webview CSP**: Enforce `default-src 'none'`, nonce-scoped scripts, and `localResourceRoots` restricted to `dist/`. Never allow `unsafe-inline` scripts or remote script sources.
+- **Untrusted Message Boundary**: Treat all `webview.onDidReceiveMessage` payloads as untrusted input. Validate protocol version, message type, payload fields, and command allowlists (`ALLOWED_BRIDGE_COMMANDS`) before execution.
+- **Command Allowlisting**: Only explicitly allowlisted bridge commands may be invoked from the Webview.
+
+---
+
+## 7. Phase Execution Rules
+
+- Work strictly within the active phase scope. **Do not start future phases early.**
+- Inspect existing repository structure before modifying code; preserve working functionality.
+- Do not create duplicate configuration files or redesign unrelated components.
+- Update `HIVE_PROJECT_STATUS.md` and `AGENTS.md` (if rules/decisions evolve) at the end of every phase.
+- After verification passes for a phase, commit and push the changes to GitHub using natural, human-style commit messages describing what was added or updated (avoid boilerplate prefixes like `Initial:`).
+
+---
+
+## 8. Dependency Approval Rules
+
+- Do not add new runtime or dev dependencies without clear technical justification tied to the current phase.
+- Keep Extension Host production dependencies minimal (extension host bundle should avoid heavy native/runtime packages until the phase that explicitly introduces them).
+- Never introduce Python, databases, agent frameworks, cloud infrastructure, or voice libraries outside their designated phase.
+
+---
+
+## 9. Prohibition Against Fabricated Test Results
+
+- **Never fabricate, extrapolate, or guess command, lint, typecheck, test, or build results.**
+- Always run actual verification commands after the final edit and report exact observed outputs, pass/fail counts, and any limitations or skipped checks.

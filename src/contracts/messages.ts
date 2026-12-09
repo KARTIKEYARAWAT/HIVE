@@ -1,0 +1,273 @@
+export const PROTOCOL_VERSION = 1 as const;
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export type SupportedLanguage =
+  | "java"
+  | "javascript"
+  | "typescript"
+  | "jsx"
+  | "tsx"
+  | "python";
+
+export type ScanState = "idle" | "scanning" | "ready" | "cancelled" | "error";
+
+export interface ScannerSettings {
+  readonly includePatterns: readonly string[];
+  readonly excludePatterns: readonly string[];
+  readonly maxFileSizeKb: number;
+  readonly concurrency: number;
+  readonly debounceMs: number;
+}
+
+export interface HiveSettings {
+  readonly logLevel: LogLevel;
+  readonly autoRefreshOnFocus: boolean;
+  readonly scanner: ScannerSettings;
+}
+
+export interface WorkspaceFolderSummary {
+  readonly name: string;
+  readonly uri: string;
+}
+
+export interface DiscoveredFilePreview {
+  readonly relativePath: string;
+  readonly rootName: string;
+  readonly language: SupportedLanguage;
+  readonly sizeBytes: number;
+}
+
+export interface WorkspaceScanSummary {
+  readonly state: ScanState;
+  readonly filesDiscovered: number;
+  readonly filesProcessed: number;
+  readonly filesExcluded: number;
+  readonly sensitiveExcluded: number;
+  readonly oversizedExcluded: number;
+  readonly errorCount: number;
+  readonly durationMs: number;
+  readonly languageCounts: Readonly<Record<SupportedLanguage, number>>;
+  readonly lastScanAt: string | null;
+  readonly sampleFiles: readonly DiscoveredFilePreview[];
+}
+
+export interface WorkspaceStatus {
+  readonly workspaceName: string;
+  readonly folderCount: number;
+  readonly folders: readonly WorkspaceFolderSummary[];
+  readonly extensionVersion: string;
+  readonly phase: string;
+  readonly updatedAt: string;
+  readonly scanSummary: WorkspaceScanSummary | null;
+}
+
+export interface PlannedCapability {
+  readonly id: string;
+  readonly name: string;
+  readonly phase: string;
+  readonly status: "active" | "planned";
+  readonly description: string;
+}
+
+export interface DiagnosticEvent {
+  readonly id: string;
+  readonly timestamp: string;
+  readonly level: LogLevel;
+  readonly source: "extension" | "webview" | "bridge";
+  readonly message: string;
+}
+
+export type BridgeCommandId = "hive.openSettings" | "hive.showLogs";
+
+export type WebviewToExtensionMessage =
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "webview:ready";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "workspace:refresh";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "workspace:scan";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "workspace:cancelScan";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "diagnostics:ping";
+      readonly payload: {
+        readonly nonce: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "command:execute";
+      readonly payload: {
+        readonly command: BridgeCommandId;
+      };
+    };
+
+export type ExtensionToWebviewMessage =
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "state:snapshot";
+      readonly payload: {
+        readonly status: WorkspaceStatus;
+        readonly settings: HiveSettings;
+        readonly capabilities: readonly PlannedCapability[];
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "scan:progress";
+      readonly payload: {
+        readonly state: ScanState;
+        readonly filesDiscovered: number;
+        readonly filesProcessed: number;
+        readonly filesExcluded: number;
+        readonly currentRoot: string | null;
+        readonly message: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "diagnostics:pong";
+      readonly payload: {
+        readonly nonce: string;
+        readonly respondedAt: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "diagnostics:event";
+      readonly payload: DiagnosticEvent;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "error:protocol";
+      readonly payload: {
+        readonly code: string;
+        readonly message: string;
+      };
+    };
+
+export type MessageParseResult =
+  | { readonly ok: true; readonly message: WebviewToExtensionMessage }
+  | { readonly ok: false; readonly reason: string };
+
+const ALLOWED_BRIDGE_COMMANDS: ReadonlySet<string> = new Set<BridgeCommandId>([
+  "hive.openSettings",
+  "hive.showLogs",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validates an untrusted message received from the Webview before dispatching.
+ */
+export function parseWebviewMessage(raw: unknown): MessageParseResult {
+  if (!isRecord(raw)) {
+    return { ok: false, reason: "Message must be a non-null JSON object." };
+  }
+
+  if (raw["protocolVersion"] !== PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      reason: `Unsupported or missing protocolVersion (expected ${PROTOCOL_VERSION}).`,
+    };
+  }
+
+  const type = raw["type"];
+  if (typeof type !== "string") {
+    return { ok: false, reason: "Message type must be a string." };
+  }
+
+  switch (type) {
+    case "webview:ready":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "webview:ready" },
+      };
+
+    case "workspace:refresh":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:refresh" },
+      };
+
+    case "workspace:scan":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:scan" },
+      };
+
+    case "workspace:cancelScan":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" },
+      };
+
+    case "diagnostics:ping": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["nonce"] !== "string" || payload["nonce"].trim() === "") {
+        return { ok: false, reason: "diagnostics:ping requires a non-empty string payload.nonce." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "diagnostics:ping",
+          payload: { nonce: payload["nonce"] },
+        },
+      };
+    }
+
+    case "command:execute": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["command"] !== "string") {
+        return { ok: false, reason: "command:execute requires a string payload.command." };
+      }
+      if (!ALLOWED_BRIDGE_COMMANDS.has(payload["command"])) {
+        return { ok: false, reason: `Disallowed bridge command: ${payload["command"]}.` };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "command:execute",
+          payload: { command: payload["command"] as BridgeCommandId },
+        },
+      };
+    }
+
+    default:
+      return { ok: false, reason: `Unknown message type: ${type}.` };
+  }
+}
+
+/**
+ * Runtime type guard for messages sent from the extension host to the Webview.
+ */
+export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessage {
+  if (!isRecord(raw)) {
+    return false;
+  }
+  if (raw["protocolVersion"] !== PROTOCOL_VERSION) {
+    return false;
+  }
+  const type = raw["type"];
+  return (
+    type === "state:snapshot" ||
+    type === "scan:progress" ||
+    type === "diagnostics:pong" ||
+    type === "diagnostics:event" ||
+    type === "error:protocol"
+  );
+}
