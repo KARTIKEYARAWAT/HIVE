@@ -22,18 +22,18 @@ HIVE exists to:
 
 ## 2. Technology Decisions
 
-### Active Stack (Phase 03)
+### Active Stack (Phase 04)
 - **VS Code Extension Host**: TypeScript (`strict: true`, ES2022 target, CJS bundle for VS Code).
 - **Webview UI**: React 19 + Tailwind CSS v3 (clean VS Code theme CSS variable integration).
-- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm` + `dist/node-sqlite3-wasm.wasm`).
+- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/rg(.exe)`).
 - **Syntax Parsing**: `web-tree-sitter` (`0.25.10` WASM runtime) + `@vscode/tree-sitter-wasm` (`0.3.1` prebuilt `.wasm` grammars).
 - **Local Storage**: `node-sqlite3-wasm` (`0.8.61` file-backed WASM SQLite with FTS5).
+- **Text Search**: `@vscode/ripgrep` (`1.18.0` bundling `ripgrep 15.0.0`).
 - **Testing**: `Vitest` (+ `jsdom` and `@testing-library/react` for Webview tests).
 - **Linting & Type Checking**: ESLint (flat config) + `tsc --noEmit`.
 - **CI**: GitHub Actions (`.github/workflows/ci.yml`).
 
 ### Planned Future Integrations (Do Not Introduce Prematurely)
-- **Text Search**: Ripgrep
 - **Local Inference**: Ollama
 - **Agent Orchestration**: Google ADK
 - **Speech**: Local speech-to-text / voice processing
@@ -52,12 +52,13 @@ Strict separation of responsibilities is mandatory:
 | **Core Business Logic** | `src/core/` | `contracts`, `logging`, `config` | Pure domain services (`HiveService`, `MessageRouter`) with zero `vscode` or DOM imports. |
 | **Workspace Scanner** | `src/workspace/` | Node `fs/promises`, `path`, `contracts`, `logging` | Discovery, filtering, language detection, metadata inspection, debounced watch coordination, scan scheduling, progress & cancellation. Zero `vscode` or DOM imports. |
 | **Syntax Parser** | `src/parser/` | `web-tree-sitter`, Node `fs/promises`, `path`, `contracts`, `logging` | WASM Tree-sitter runtime, language adapters, symbol extraction, syntax error recovery, incremental diff/parsing. Zero `vscode` or DOM imports. |
-| **Persistent Storage** | `src/storage/` | `node-sqlite3-wasm`, Node `fs`/`crypto`/`path`, `contracts`, `logging`, `workspace`, `parser` | Versioned SQLite schema, migrations, prepared-statement repository, SHA-256 incremental indexing, backup/corruption recovery. Zero `vscode` or DOM imports. |
-| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `logging`, `config`, `contracts` | Activation, commands, `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
+| **Persistent Storage** | `src/storage/` | `node-sqlite3-wasm`, Node `fs`/`crypto`/`path`, `contracts`, `logging`, `workspace`, `parser` | Versioned SQLite schema, migrations, prepared-statement repository, SHA-256 incremental indexing, cross-file resolution, backup/corruption recovery. Zero `vscode` or DOM imports. |
+| **Hybrid Retrieval** | `src/retrieval/` | Node `child_process`/`fs`/`path`, `contracts`, `logging`, `workspace`, `parser`, `storage` | Query normalization/classification, Ripgrep + FTS5 + symbol + relationship retrieval, ranking, deduplication, token-aware RAG context assembly. Zero `vscode` or DOM imports. |
+| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands, `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
 | **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components and `acquireVsCodeApi()` transport wrapper. |
 
 ### Hard Boundary Rules
-1. `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
+1. `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
 2. `src/webview/` **must never import `vscode` or Node built-ins**.
 3. Cross-boundary communication between Extension Host and Webview must pass exclusively through `src/contracts/messages.ts` and be validated at runtime via `parseWebviewMessage` / `isExtensionMessage`.
 

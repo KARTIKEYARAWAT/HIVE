@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–03 completed (Extension Foundation, Workspace Scanner, Tree-sitter Code Intelligence, and SQLite Persistent Indexing with incremental cross-file relationship resolution). Retrieval/search, local LLM inference, agent orchestration, and voice features are planned for subsequent phases and are not yet implemented.
+> **Current Stage:** Phases 00–04 completed (Extension Foundation, Workspace Scanner, Tree-sitter Code Intelligence, SQLite Persistent Indexing with cross-file relationships, and Hybrid Retrieval / Basic RAG). Local LLM inference, agent orchestration, and voice features are planned for subsequent phases and are not yet implemented.
 
 ---
 
@@ -31,6 +31,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
                                       │    (src/parser/)                  │
                                       │  • SQLite + FTS5 Persistent Index │
                                       │    (src/storage/)                 │
+                                      │  • Hybrid Retrieval & RAG         │
+                                      │    (src/retrieval/)               │
                                       └───────────────────────────────────┘
 ```
 
@@ -57,6 +59,11 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
    - Incremental SHA-256 content-hash indexing to skip unchanged files across restarts, clean up deleted files, and reconcile renames.
    - Conservative `CrossFileResolver` resolving relative/index/`tsconfig.json` alias/ESM `.js`->`.ts`/Python/Java imports, barrel re-exports, inheritance, and qualified/direct calls into `confirmed`, `ambiguous`, and `unresolved` relationship edges.
 
+5. **Hybrid Retrieval & Basic RAG (`src/retrieval/`)**
+   - Deterministic query normalization and intent classification (`symbol`, `file_path`, `dependency`, `class_function`, `text`, `hybrid`) without LLM calls.
+   - Multi-channel candidate retrieval combining Ripgrep (`@vscode/ripgrep`), SQLite FTS5 (`symbols_fts`), Tree-sitter symbol index, file-path matching, and cross-file relationships.
+   - Intent-weighted ranking, overlapping range deduplication, token-budgeted context assembly, insufficient-evidence detection, and citation-formatted output.
+
 ---
 
 ## Available VS Code Commands & Settings
@@ -65,6 +72,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
 - `HIVE: Open Companion` (`hive.openView`) — Focuses the HIVE Activity Bar sidebar view.
 - `HIVE: Scan Workspace` (`hive.scanWorkspace`) — Runs a workspace scan with progress and cancellation support.
 - `HIVE: Cancel Workspace Scan` (`hive.cancelScan`) — Cancels an active scan.
+- `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, and prints cited evidence to the HIVE Output Channel.
 - `HIVE: Refresh Workspace Status` (`hive.refreshStatus`) — Refreshes workspace and scan summary state in the Webview.
 - `HIVE: Show Output Logs` (`hive.showLogs`) — Reveals the `HIVE` Output Channel.
 - `HIVE: Open Settings` (`hive.openSettings`) — Opens VS Code settings filtered to `hive.`.
@@ -133,5 +141,5 @@ npm run verify:bundle
 - **Phase 01 — Workspace Scanner** (Completed)
 - **Phase 02 — Tree-sitter Code Intelligence** (Completed)
 - **Phase 03 — SQLite Persistent Indexing & Cross-File Relationships** (Completed)
-- **Phase 04 — Local Search & Retrieval Engine** (Planned: Ripgrep + FTS5 + structural context assembly)
+- **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed)
 - **Phase 05+ — Local LLM Reasoning, Agent Orchestration & Local Voice** (Planned: Ollama, Google ADK, local speech)
