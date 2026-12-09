@@ -35,7 +35,7 @@ describe("Managed SQLite database, PRAGMAs, migrations, and fault recovery", () 
       logger: createSilentLogger(),
     });
 
-    expect(conn.schemaVersion).toBe(1);
+    expect(conn.schemaVersion).toBe(2);
     expect(conn.recoveredFromCorruption).toBe(false);
     expect(conn.pragmas.foreignKeys).toBe(true);
     expect(conn.pragmas.busyTimeoutMs).toBe(5000);
@@ -80,35 +80,36 @@ describe("Managed SQLite database, PRAGMAs, migrations, and fault recovery", () 
     const logger = createSilentLogger();
 
     const conn1 = openManagedSqliteDatabase({ dbPath, logger });
+    expect(conn1.schemaVersion).toBe(2);
     conn1.close();
 
-    // Apply v2 migration
-    const v2Migrations = [
+    // Apply v3 migration
+    const v3Migrations = [
       ...SCHEMA_MIGRATIONS,
       {
-        version: 2,
+        version: 3,
         name: "add_test_note_column",
         statements: ["ALTER TABLE workspaces ADD COLUMN notes TEXT;"],
       },
     ];
-    const conn2 = openManagedSqliteDatabase({ dbPath, logger, migrations: v2Migrations });
-    expect(conn2.schemaVersion).toBe(2);
+    const conn2 = openManagedSqliteDatabase({ dbPath, logger, migrations: v3Migrations });
+    expect(conn2.schemaVersion).toBe(3);
     conn2.close();
 
-    // Opening a v2 DB with only v1 migrations must reject with INVALID_SCHEMA_VERSION
+    // Opening a v3 DB with only v1..v2 migrations must reject with INVALID_SCHEMA_VERSION
     expect(() => openManagedSqliteDatabase({ dbPath, logger })).toThrow(/newer than supported version/i);
 
     // Failing migration must throw MIGRATION_FAILED and roll back
     const badMigration = [
-      ...v2Migrations,
+      ...v3Migrations,
       {
-        version: 3,
+        version: 4,
         name: "broken_sql",
         statements: ["CREATE TABLE bad_syntax_table (;;;"],
       },
     ];
     expect(() => openManagedSqliteDatabase({ dbPath, logger, migrations: badMigration })).toThrow(
-      /Migration v3/i
+      /Migration v4/i
     );
   });
 

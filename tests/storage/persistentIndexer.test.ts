@@ -72,7 +72,7 @@ describe("PersistentIndexer incremental SQLite indexing", () => {
     expect(stats1.symbolsStored).toBe(3); // AuthService, login, hash_token
     expect(stats1.importsStored).toBe(1);
     expect(stats1.exportsStored).toBe(1);
-    expect(stats1.relationshipsStored).toBe(1); // AuthService -> login (contains)
+    expect(stats1.relationshipsStored).toBe(2); // 1 contains + 1 unresolved import
 
     // Verify FTS5 table populated
     const ftsMatches = conn1

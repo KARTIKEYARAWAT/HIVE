@@ -1,3 +1,4 @@
+export { CrossFileResolver } from "./crossFileResolver.js";
 export {
   HiveIndexRepository,
   type ReplaceFileArtifactsInput,
@@ -25,10 +26,12 @@ export type {
   DatabasePragmasReport,
   IncrementalIndexStats,
   RelationshipType,
+  ResolutionStatus,
   StoredExportRecord,
   StoredFileRecord,
   StoredImportRecord,
   StoredRelationshipRecord,
   StoredSymbolRecord,
+  StoredSymbolReferenceRecord,
   StoredWorkspaceRecord,
 } from "./types.js";

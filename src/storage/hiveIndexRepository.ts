@@ -1,13 +1,22 @@
 import type { Statement } from "node-sqlite3-wasm";
 import type { SupportedLanguage } from "../contracts/messages.js";
-import type { ParserStatus, SymbolKind } from "../parser/types.js";
+import type {
+  ExportKind,
+  ImportKind,
+  ParserStatus,
+  ReferenceKind,
+  SymbolKind,
+} from "../parser/types.js";
 import type { ManagedSqliteConnection } from "./sqliteDatabase.js";
 import type {
+  RelationshipType,
+  ResolutionStatus,
   StoredExportRecord,
   StoredFileRecord,
   StoredImportRecord,
   StoredRelationshipRecord,
   StoredSymbolRecord,
+  StoredSymbolReferenceRecord,
   StoredWorkspaceRecord,
 } from "./types.js";
 
@@ -16,6 +25,7 @@ export interface ReplaceFileArtifactsInput {
   readonly symbols: readonly StoredSymbolRecord[];
   readonly imports: readonly StoredImportRecord[];
   readonly exports: readonly StoredExportRecord[];
+  readonly references: readonly StoredSymbolReferenceRecord[];
   readonly relationships: readonly StoredRelationshipRecord[];
 }
 
@@ -25,6 +35,7 @@ export interface RepositoryCounts {
   readonly symbols: number;
   readonly imports: number;
   readonly exports: number;
+  readonly references: number;
   readonly relationships: number;
   readonly ftsRows: number;
 }
@@ -38,6 +49,7 @@ export class HiveIndexRepository {
     readonly upsertWorkspace: Statement;
     readonly getWorkspaceByRoot: Statement;
     readonly getFileByPath: Statement;
+    readonly getFileById: Statement;
     readonly getFilesByWorkspace: Statement;
     readonly upsertFile: Statement;
     readonly touchFile: Statement;
@@ -46,11 +58,14 @@ export class HiveIndexRepository {
     readonly deleteSymbolsForFile: Statement;
     readonly deleteImportsForFile: Statement;
     readonly deleteExportsForFile: Statement;
+    readonly deleteReferencesForFile: Statement;
     readonly deleteRelationshipsForFile: Statement;
+    readonly deleteCrossFileRelationshipsForFile: Statement;
     readonly insertSymbol: Statement;
     readonly insertFts: Statement;
     readonly insertImport: Statement;
     readonly insertExport: Statement;
+    readonly insertReference: Statement;
     readonly insertRelationship: Statement;
     readonly upsertMetadata: Statement;
     readonly getMetadata: Statement;
@@ -77,6 +92,12 @@ export class HiveIndexRepository {
                content_hash, parser_status, indexed_at
         FROM files
         WHERE path = ?
+      `),
+      getFileById: db.prepare(`
+        SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
+               content_hash, parser_status, indexed_at
+        FROM files
+        WHERE id = ?
       `),
       getFilesByWorkspace: db.prepare(`
         SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
@@ -112,7 +133,11 @@ export class HiveIndexRepository {
       deleteSymbolsForFile: db.prepare("DELETE FROM symbols WHERE file_id = ?"),
       deleteImportsForFile: db.prepare("DELETE FROM imports WHERE file_id = ?"),
       deleteExportsForFile: db.prepare("DELETE FROM exports WHERE file_id = ?"),
+      deleteReferencesForFile: db.prepare("DELETE FROM symbol_references WHERE file_id = ?"),
       deleteRelationshipsForFile: db.prepare("DELETE FROM relationships WHERE file_id = ?"),
+      deleteCrossFileRelationshipsForFile: db.prepare(
+        "DELETE FROM relationships WHERE file_id = ? AND relationship_type != 'contains'"
+      ),
       insertSymbol: db.prepare(`
         INSERT INTO symbols (
           id, file_id, workspace_id, name, kind,
@@ -127,24 +152,31 @@ export class HiveIndexRepository {
       `),
       insertImport: db.prepare(`
         INSERT INTO imports (
-          id, file_id, workspace_id, specifier, raw_statement,
-          start_line, start_column, end_line, end_column
+          id, file_id, workspace_id, specifier, imported_name, local_name, import_kind,
+          raw_statement, start_line, start_column, end_line, end_column
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       insertExport: db.prepare(`
         INSERT INTO exports (
-          id, file_id, workspace_id, name, raw_statement,
-          start_line, start_column, end_line, end_column
+          id, file_id, workspace_id, name, local_name, export_kind, source_specifier,
+          raw_statement, start_line, start_column, end_line, end_column
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertReference: db.prepare(`
+        INSERT INTO symbol_references (
+          id, file_id, workspace_id, source_symbol_id, target_name, qualifier_name,
+          reference_kind, start_line, start_column
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       insertRelationship: db.prepare(`
         INSERT INTO relationships (
-          id, file_id, workspace_id, source_symbol_id, target_symbol_id,
-          target_name, relationship_type
+          id, file_id, workspace_id, source_symbol_id, target_symbol_id, target_file_id,
+          target_name, relationship_type, resolution_status, confidence, start_line, start_column
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       upsertMetadata: db.prepare(`
         INSERT INTO indexing_metadata (key, value, updated_at)
@@ -189,8 +221,26 @@ export class HiveIndexRepository {
     };
   }
 
+  getAllWorkspaces(): readonly StoredWorkspaceRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all("SELECT id, name, root_path, created_at, updated_at FROM workspaces")
+      .map((row) => ({
+        id: String(row["id"]),
+        name: String(row["name"]),
+        rootPath: String(row["root_path"]),
+        createdAt: String(row["created_at"]),
+        updatedAt: String(row["updated_at"]),
+      }));
+  }
+
   getFileByPath(filePath: string): StoredFileRecord | null {
     const row = queryOne(this.stmts.getFileByPath, [filePath]);
+    return row === null ? null : mapFileRow(row);
+  }
+
+  getFileById(fileId: string): StoredFileRecord | null {
+    const row = queryOne(this.stmts.getFileById, [fileId]);
     return row === null ? null : mapFileRow(row);
   }
 
@@ -198,23 +248,28 @@ export class HiveIndexRepository {
     return this.stmts.getFilesByWorkspace.all([workspaceId]).map(mapFileRow);
   }
 
+  getAllFiles(): readonly StoredFileRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
+                content_hash, parser_status, indexed_at
+         FROM files
+         ORDER BY path ASC`
+      )
+      .map(mapFileRow);
+  }
+
   touchUnchangedFile(fileId: string, sizeBytes: number, mtimeMs: number, indexedAt: string): void {
     this.stmts.touchFile.run([sizeBytes, mtimeMs, indexedAt, fileId]);
   }
 
-  /**
-   * Atomically updates a file row and replaces all symbols, imports, exports,
-   * relationships, and FTS5 entries for that file inside one SQLite transaction.
-   */
   replaceFileArtifacts(input: ReplaceFileArtifactsInput): void {
     this.connection.runInTransaction(() => {
       this.replaceFileArtifactsInCurrentTransaction(input);
     });
   }
 
-  /**
-   * Batch variant executing multiple file replacements inside a single transaction.
-   */
   replaceFileArtifactsBatch(inputs: readonly ReplaceFileArtifactsInput[]): void {
     if (inputs.length === 0) {
       return;
@@ -222,6 +277,38 @@ export class HiveIndexRepository {
     this.connection.runInTransaction(() => {
       for (const item of inputs) {
         this.replaceFileArtifactsInCurrentTransaction(item);
+      }
+    });
+  }
+
+  replaceCrossFileRelationshipsBatch(
+    updates: readonly {
+      readonly fileId: string;
+      readonly relationships: readonly StoredRelationshipRecord[];
+    }[]
+  ): void {
+    if (updates.length === 0) {
+      return;
+    }
+    this.connection.runInTransaction(() => {
+      for (const item of updates) {
+        this.stmts.deleteCrossFileRelationshipsForFile.run([item.fileId]);
+        for (const rel of item.relationships) {
+          this.stmts.insertRelationship.run([
+            rel.id,
+            item.fileId,
+            rel.workspaceId,
+            rel.sourceSymbolId,
+            rel.targetSymbolId,
+            rel.targetFileId,
+            rel.targetName,
+            rel.relationshipType,
+            rel.resolutionStatus,
+            rel.confidence,
+            rel.startLine,
+            rel.startColumn,
+          ]);
+        }
       }
     });
   }
@@ -292,33 +379,120 @@ export class HiveIndexRepository {
        ORDER BY start_line ASC, start_column ASC`,
       [fileId]
     );
-    return rows.map((row) => ({
-      id: String(row["id"]),
-      fileId: String(row["file_id"]),
-      workspaceId: String(row["workspace_id"]),
-      name: String(row["name"]),
-      kind: String(row["kind"]) as SymbolKind,
-      startLine: Number(row["start_line"]),
-      startColumn: Number(row["start_column"]),
-      endLine: Number(row["end_line"]),
-      endColumn: Number(row["end_column"]),
-      parentSymbolId: typeof row["parent_symbol_id"] === "string" ? row["parent_symbol_id"] : null,
-      language: String(row["language"]) as SupportedLanguage,
-      signature: typeof row["signature"] === "string" ? row["signature"] : null,
-      parserStatus: String(row["parser_status"]) as ParserStatus,
-    }));
+    return rows.map(mapSymbolRow);
   }
 
-  getAllFiles(): readonly StoredFileRecord[] {
+  getImportsForFile(fileId: string): readonly StoredImportRecord[] {
     const db = this.connection.getDatabase();
     return db
       .all(
-        `SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
-                content_hash, parser_status, indexed_at
-         FROM files
-         ORDER BY path ASC`
+        `SELECT id, file_id, workspace_id, specifier, imported_name, local_name, import_kind,
+                raw_statement, start_line, start_column, end_line, end_column
+         FROM imports
+         WHERE file_id = ?`,
+        [fileId]
       )
-      .map(mapFileRow);
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        specifier: String(row["specifier"]),
+        importedName: typeof row["imported_name"] === "string" ? row["imported_name"] : null,
+        localName: typeof row["local_name"] === "string" ? row["local_name"] : null,
+        importKind: typeof row["import_kind"] === "string" ? (row["import_kind"] as ImportKind) : null,
+        rawStatement: String(row["raw_statement"]),
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+        endLine: Number(row["end_line"]),
+        endColumn: Number(row["end_column"]),
+      }));
+  }
+
+  getExportsForFile(fileId: string): readonly StoredExportRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, name, local_name, export_kind, source_specifier,
+                raw_statement, start_line, start_column, end_line, end_column
+         FROM exports
+         WHERE file_id = ?`,
+        [fileId]
+      )
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        name: String(row["name"]),
+        localName: typeof row["local_name"] === "string" ? row["local_name"] : null,
+        exportKind: typeof row["export_kind"] === "string" ? (row["export_kind"] as ExportKind) : null,
+        sourceSpecifier: typeof row["source_specifier"] === "string" ? row["source_specifier"] : null,
+        rawStatement: String(row["raw_statement"]),
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+        endLine: Number(row["end_line"]),
+        endColumn: Number(row["end_column"]),
+      }));
+  }
+
+  getReferencesForFile(fileId: string): readonly StoredSymbolReferenceRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, source_symbol_id, target_name, qualifier_name,
+                reference_kind, start_line, start_column
+         FROM symbol_references
+         WHERE file_id = ?`,
+        [fileId]
+      )
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        sourceSymbolId:
+          typeof row["source_symbol_id"] === "string" ? row["source_symbol_id"] : null,
+        targetName: String(row["target_name"]),
+        qualifierName: typeof row["qualifier_name"] === "string" ? row["qualifier_name"] : null,
+        referenceKind: String(row["reference_kind"]) as ReferenceKind,
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+      }));
+  }
+
+  getRelationshipsForFile(fileId: string): readonly StoredRelationshipRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, source_symbol_id, target_symbol_id, target_file_id,
+                target_name, relationship_type, resolution_status, confidence, start_line, start_column
+         FROM relationships
+         WHERE file_id = ?`,
+        [fileId]
+      )
+      .map(mapRelationshipRow);
+  }
+
+  getFilesTargetingFileOrUnresolved(targetFileIds: readonly string[]): readonly string[] {
+    const db = this.connection.getDatabase();
+    const affected = new Set<string>();
+
+    for (const targetId of targetFileIds) {
+      const rows = db.all(
+        "SELECT DISTINCT file_id FROM relationships WHERE target_file_id = ? AND file_id != ?",
+        [targetId, targetId]
+      );
+      for (const row of rows) {
+        affected.add(String(row["file_id"]));
+      }
+    }
+
+    const unresolvedRows = db.all(
+      "SELECT DISTINCT file_id FROM relationships WHERE resolution_status IN ('unresolved', 'ambiguous')"
+    );
+    for (const row of unresolvedRows) {
+      affected.add(String(row["file_id"]));
+    }
+
+    return Array.from(affected);
   }
 
   searchSymbolsFts(query: string, limit = 50): readonly {
@@ -357,6 +531,7 @@ export class HiveIndexRepository {
       symbols: countOf("symbols"),
       imports: countOf("imports"),
       exports: countOf("exports"),
+      references: countOf("symbol_references"),
       relationships: countOf("relationships"),
       ftsRows: countOf("symbols_fts"),
     };
@@ -397,6 +572,7 @@ export class HiveIndexRepository {
 
     this.stmts.deleteFtsForFile.run([effectiveFileId]);
     this.stmts.deleteRelationshipsForFile.run([effectiveFileId]);
+    this.stmts.deleteReferencesForFile.run([effectiveFileId]);
     this.stmts.deleteSymbolsForFile.run([effectiveFileId]);
     this.stmts.deleteImportsForFile.run([effectiveFileId]);
     this.stmts.deleteExportsForFile.run([effectiveFileId]);
@@ -432,6 +608,9 @@ export class HiveIndexRepository {
         effectiveFileId,
         imp.workspaceId,
         imp.specifier,
+        imp.importedName,
+        imp.localName,
+        imp.importKind,
         imp.rawStatement,
         imp.startLine,
         imp.startColumn,
@@ -446,11 +625,28 @@ export class HiveIndexRepository {
         effectiveFileId,
         exp.workspaceId,
         exp.name,
+        exp.localName,
+        exp.exportKind,
+        exp.sourceSpecifier,
         exp.rawStatement,
         exp.startLine,
         exp.startColumn,
         exp.endLine,
         exp.endColumn,
+      ]);
+    }
+
+    for (const ref of input.references) {
+      this.stmts.insertReference.run([
+        ref.id,
+        effectiveFileId,
+        ref.workspaceId,
+        ref.sourceSymbolId,
+        ref.targetName,
+        ref.qualifierName,
+        ref.referenceKind,
+        ref.startLine,
+        ref.startColumn,
       ]);
     }
 
@@ -461,15 +657,18 @@ export class HiveIndexRepository {
         rel.workspaceId,
         rel.sourceSymbolId,
         rel.targetSymbolId,
+        rel.targetFileId ?? effectiveFileId,
         rel.targetName,
         rel.relationshipType,
+        rel.resolutionStatus,
+        rel.confidence,
+        rel.startLine,
+        rel.startColumn,
       ]);
     }
   }
 }
 
-// node-sqlite3-wasm Statement.get() abandons its internal generator before SQLITE_DONE,
-// leaving a shared lock open; draining via .all() releases the lock immediately.
 function queryOne(
   stmt: Statement,
   values: Parameters<Statement["all"]>[0]
@@ -490,5 +689,42 @@ function mapFileRow(row: Record<string, unknown>): StoredFileRecord {
     contentHash: String(row["content_hash"]),
     parserStatus: String(row["parser_status"]) as ParserStatus,
     indexedAt: String(row["indexed_at"]),
+  };
+}
+
+function mapSymbolRow(row: Record<string, unknown>): StoredSymbolRecord {
+  return {
+    id: String(row["id"]),
+    fileId: String(row["file_id"]),
+    workspaceId: String(row["workspace_id"]),
+    name: String(row["name"]),
+    kind: String(row["kind"]) as SymbolKind,
+    startLine: Number(row["start_line"]),
+    startColumn: Number(row["start_column"]),
+    endLine: Number(row["end_line"]),
+    endColumn: Number(row["end_column"]),
+    parentSymbolId: typeof row["parent_symbol_id"] === "string" ? row["parent_symbol_id"] : null,
+    language: String(row["language"]) as SupportedLanguage,
+    signature: typeof row["signature"] === "string" ? row["signature"] : null,
+    parserStatus: String(row["parser_status"]) as ParserStatus,
+  };
+}
+
+function mapRelationshipRow(row: Record<string, unknown>): StoredRelationshipRecord {
+  return {
+    id: String(row["id"]),
+    fileId: String(row["file_id"]),
+    workspaceId: String(row["workspace_id"]),
+    sourceSymbolId:
+      typeof row["source_symbol_id"] === "string" ? row["source_symbol_id"] : null,
+    targetSymbolId:
+      typeof row["target_symbol_id"] === "string" ? row["target_symbol_id"] : null,
+    targetFileId: typeof row["target_file_id"] === "string" ? row["target_file_id"] : null,
+    targetName: String(row["target_name"]),
+    relationshipType: String(row["relationship_type"]) as RelationshipType,
+    resolutionStatus: String(row["resolution_status"] ?? "confirmed") as ResolutionStatus,
+    confidence: Number(row["confidence"] ?? 1.0),
+    startLine: typeof row["start_line"] === "number" ? row["start_line"] : null,
+    startColumn: typeof row["start_column"] === "number" ? row["start_column"] : null,
   };
 }

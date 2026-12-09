@@ -8,7 +8,7 @@ export interface MigrationDefinition {
   readonly statements: readonly string[];
 }
 
-export const LATEST_SCHEMA_VERSION = 1;
+export const LATEST_SCHEMA_VERSION = 2;
 
 export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
   {
@@ -115,6 +115,66 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
         file_path,
         kind UNINDEXED
       );`,
+    ],
+  },
+  {
+    version: 2,
+    name: "cross_file_relationships_v2",
+    statements: [
+      `ALTER TABLE imports ADD COLUMN imported_name TEXT;`,
+      `ALTER TABLE imports ADD COLUMN local_name TEXT;`,
+      `ALTER TABLE imports ADD COLUMN import_kind TEXT;`,
+
+      `ALTER TABLE exports ADD COLUMN local_name TEXT;`,
+      `ALTER TABLE exports ADD COLUMN export_kind TEXT;`,
+      `ALTER TABLE exports ADD COLUMN source_specifier TEXT;`,
+
+      `CREATE TABLE IF NOT EXISTS symbol_references (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        source_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+        target_name TEXT NOT NULL,
+        qualifier_name TEXT,
+        reference_kind TEXT NOT NULL,
+        start_line INTEGER NOT NULL,
+        start_column INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_symbol_refs_file ON symbol_references(file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_symbol_refs_target ON symbol_references(target_name);`,
+
+      `CREATE TABLE relationships_v2 (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        source_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+        target_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+        target_file_id TEXT REFERENCES files(id) ON DELETE CASCADE,
+        target_name TEXT NOT NULL,
+        relationship_type TEXT NOT NULL,
+        resolution_status TEXT NOT NULL DEFAULT 'confirmed',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        start_line INTEGER,
+        start_column INTEGER
+      );`,
+      `INSERT INTO relationships_v2 (
+        id, file_id, workspace_id, source_symbol_id, target_symbol_id,
+        target_file_id, target_name, relationship_type, resolution_status, confidence,
+        start_line, start_column
+      )
+      SELECT id, file_id, workspace_id, source_symbol_id, target_symbol_id,
+             file_id, target_name, relationship_type, 'confirmed', 1.0,
+             NULL, NULL
+      FROM relationships;`,
+      `DROP TABLE relationships;`,
+      `ALTER TABLE relationships_v2 RENAME TO relationships;`,
+
+      `CREATE INDEX IF NOT EXISTS idx_relationships_file ON relationships(file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_source ON relationships(source_symbol_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_target ON relationships(target_symbol_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_target_file ON relationships(target_file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_type ON relationships(relationship_type);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_status ON relationships(resolution_status);`,
     ],
   },
 ];

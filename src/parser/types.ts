@@ -15,6 +15,47 @@ export type SymbolKind =
 
 export type ParserStatus = "ok" | "partial" | "error" | "unsupported";
 
+export type ImportKind = "named" | "default" | "namespace" | "side_effect" | "wildcard";
+
+export type ExportKind = "declaration" | "default" | "named" | "reexport" | "reexport_all";
+
+export type ReferenceKind = "calls" | "extends" | "implements" | "references";
+
+export interface ImportBinding {
+  readonly specifier: string;
+  readonly importedName: string;
+  readonly localName: string;
+  readonly importKind: ImportKind;
+  readonly rawStatement: string;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+}
+
+export interface ExportBinding {
+  readonly exportedName: string;
+  readonly localName: string;
+  readonly exportKind: ExportKind;
+  readonly sourceSpecifier: string | null;
+  readonly rawStatement: string;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+}
+
+export interface SymbolReference {
+  readonly sourceSymbolId: string | null;
+  readonly targetName: string;
+  readonly qualifierName: string | null;
+  readonly referenceKind: ReferenceKind;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+}
+
 export interface SyntaxErrorInfo {
   readonly message: string;
   /** 1-based start line number. */
@@ -68,6 +109,9 @@ export interface ParseResult {
   readonly language: SupportedLanguage;
   readonly status: ParserStatus;
   readonly symbols: readonly CodeSymbol[];
+  readonly importBindings: readonly ImportBinding[];
+  readonly exportBindings: readonly ExportBinding[];
+  readonly references: readonly SymbolReference[];
   readonly errors: readonly SyntaxErrorInfo[];
   readonly durationMs: number;
   readonly incremental: boolean;
@@ -80,8 +124,16 @@ export interface ExtractionContext {
   readonly parserStatus: ParserStatus;
 }
 
+export interface AdapterExtractionOutput {
+  readonly symbols: readonly CodeSymbol[];
+  readonly importBindings: readonly ImportBinding[];
+  readonly exportBindings: readonly ExportBinding[];
+  readonly references: readonly SymbolReference[];
+}
+
 export interface LanguageAdapter {
   readonly language: SupportedLanguage;
   readonly grammarFileName: string;
   extractSymbols(rootNode: TreeSitterNode, context: ExtractionContext): readonly CodeSymbol[];
+  extractAll?(rootNode: TreeSitterNode, context: ExtractionContext): AdapterExtractionOutput;
 }

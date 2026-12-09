@@ -1,5 +1,11 @@
 import type { SupportedLanguage } from "../contracts/messages.js";
-import type { ParserStatus, SymbolKind } from "../parser/types.js";
+import type {
+  ExportKind,
+  ImportKind,
+  ParserStatus,
+  ReferenceKind,
+  SymbolKind,
+} from "../parser/types.js";
 
 export interface DatabasePragmasReport {
   readonly journalMode: string;
@@ -52,6 +58,9 @@ export interface StoredImportRecord {
   readonly fileId: string;
   readonly workspaceId: string;
   readonly specifier: string;
+  readonly importedName: string | null;
+  readonly localName: string | null;
+  readonly importKind: ImportKind | null;
   readonly rawStatement: string;
   readonly startLine: number;
   readonly startColumn: number;
@@ -64,6 +73,9 @@ export interface StoredExportRecord {
   readonly fileId: string;
   readonly workspaceId: string;
   readonly name: string;
+  readonly localName: string | null;
+  readonly exportKind: ExportKind | null;
+  readonly sourceSpecifier: string | null;
   readonly rawStatement: string;
   readonly startLine: number;
   readonly startColumn: number;
@@ -71,16 +83,42 @@ export interface StoredExportRecord {
   readonly endColumn: number;
 }
 
-export type RelationshipType = "contains" | "imports" | "exports";
+export interface StoredSymbolReferenceRecord {
+  readonly id: string;
+  readonly fileId: string;
+  readonly workspaceId: string;
+  readonly sourceSymbolId: string | null;
+  readonly targetName: string;
+  readonly qualifierName: string | null;
+  readonly referenceKind: ReferenceKind;
+  readonly startLine: number;
+  readonly startColumn: number;
+}
+
+export type RelationshipType =
+  | "contains"
+  | "imports"
+  | "exports"
+  | "calls"
+  | "extends"
+  | "implements"
+  | "references";
+
+export type ResolutionStatus = "confirmed" | "ambiguous" | "unresolved";
 
 export interface StoredRelationshipRecord {
   readonly id: string;
   readonly fileId: string;
   readonly workspaceId: string;
-  readonly sourceSymbolId: string;
+  readonly sourceSymbolId: string | null;
   readonly targetSymbolId: string | null;
+  readonly targetFileId: string | null;
   readonly targetName: string;
   readonly relationshipType: RelationshipType;
+  readonly resolutionStatus: ResolutionStatus;
+  readonly confidence: number;
+  readonly startLine: number | null;
+  readonly startColumn: number | null;
 }
 
 export interface IncrementalIndexStats {

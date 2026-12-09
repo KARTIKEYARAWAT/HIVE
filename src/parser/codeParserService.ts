@@ -78,6 +78,9 @@ export class CodeParserService {
           language,
           status: "error",
           symbols: [],
+          importBindings: [],
+          exportBindings: [],
+          references: [],
           errors: [
             {
               message: "Tree-sitter returned a null syntax tree.",
@@ -98,18 +101,30 @@ export class CodeParserService {
       const status: ParserStatus = rootNode.hasError || syntaxErrors.length > 0 ? "partial" : "ok";
       const adapter = getLanguageAdapter(language);
 
-      const symbols = adapter.extractSymbols(rootNode, {
+      const extractionContext = {
         filePath,
         language,
         sourceText,
         parserStatus: status,
-      });
+      };
+      const extracted =
+        adapter.extractAll !== undefined
+          ? adapter.extractAll(rootNode, extractionContext)
+          : {
+              symbols: adapter.extractSymbols(rootNode, extractionContext),
+              importBindings: [],
+              exportBindings: [],
+              references: [],
+            };
 
       const result: ParseResult = {
         filePath,
         language,
         status,
-        symbols,
+        symbols: extracted.symbols,
+        importBindings: extracted.importBindings,
+        exportBindings: extracted.exportBindings,
+        references: extracted.references,
         errors: syntaxErrors,
         durationMs: Math.max(0, Date.now() - startMs),
         incremental: usedIncremental,
@@ -130,6 +145,9 @@ export class CodeParserService {
         language,
         status: "error",
         symbols: [],
+        importBindings: [],
+        exportBindings: [],
+        references: [],
         errors: [
           {
             message: error instanceof Error ? error.message : String(error),
@@ -162,6 +180,9 @@ export class CodeParserService {
         language,
         status: "error",
         symbols: [],
+        importBindings: [],
+        exportBindings: [],
+        references: [],
         errors: [
           {
             message: error instanceof Error ? error.message : String(error),

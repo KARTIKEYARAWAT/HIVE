@@ -8,6 +8,7 @@ import type { CodeSymbol, ParseResult } from "../parser/types.js";
 import { createFileFilter, toPosixPath } from "../workspace/fileFilter.js";
 import { detectLanguage } from "../workspace/languageDetector.js";
 import type { WorkspaceFileRecord, WorkspaceRoot, WorkspaceWatchEvent } from "../workspace/types.js";
+import { CrossFileResolver } from "./crossFileResolver.js";
 import type { HiveIndexRepository, ReplaceFileArtifactsInput } from "./hiveIndexRepository.js";
 import type {
   IncrementalIndexStats,
@@ -15,6 +16,7 @@ import type {
   StoredImportRecord,
   StoredRelationshipRecord,
   StoredSymbolRecord,
+  StoredSymbolReferenceRecord,
   StoredWorkspaceRecord,
 } from "./types.js";
 
@@ -56,36 +58,11 @@ function buildArtifactsFromParseResult(options: {
   const symbols: StoredSymbolRecord[] = [];
   const imports: StoredImportRecord[] = [];
   const exports: StoredExportRecord[] = [];
+  const references: StoredSymbolReferenceRecord[] = [];
   const relationships: StoredRelationshipRecord[] = [];
 
   for (const sym of parseResult.symbols) {
-    if (sym.kind === "import") {
-      imports.push({
-        id: sym.id,
-        fileId,
-        workspaceId,
-        specifier: sym.name,
-        rawStatement: sym.signature ?? sym.name,
-        startLine: sym.startLine,
-        startColumn: sym.startColumn,
-        endLine: sym.endLine,
-        endColumn: sym.endColumn,
-      });
-      continue;
-    }
-
-    if (sym.kind === "export") {
-      exports.push({
-        id: sym.id,
-        fileId,
-        workspaceId,
-        name: sym.name,
-        rawStatement: sym.signature ?? sym.name,
-        startLine: sym.startLine,
-        startColumn: sym.startColumn,
-        endLine: sym.endLine,
-        endColumn: sym.endColumn,
-      });
+    if (sym.kind === "import" || sym.kind === "export") {
       continue;
     }
 
@@ -106,6 +83,88 @@ function buildArtifactsFromParseResult(options: {
     });
   }
 
+  for (let i = 0; i < parseResult.importBindings.length; i += 1) {
+    const imp = parseResult.importBindings[i];
+    if (imp === undefined) continue;
+    imports.push({
+      id: createStableId([
+        fileId,
+        "import",
+        imp.specifier,
+        imp.importedName,
+        imp.localName,
+        String(imp.startLine),
+        String(imp.startColumn),
+        String(i),
+      ]),
+      fileId,
+      workspaceId,
+      specifier: imp.specifier,
+      importedName: imp.importedName,
+      localName: imp.localName,
+      importKind: imp.importKind,
+      rawStatement: imp.rawStatement,
+      startLine: imp.startLine,
+      startColumn: imp.startColumn,
+      endLine: imp.endLine,
+      endColumn: imp.endColumn,
+    });
+  }
+
+  for (let i = 0; i < parseResult.exportBindings.length; i += 1) {
+    const exp = parseResult.exportBindings[i];
+    if (exp === undefined) continue;
+    exports.push({
+      id: createStableId([
+        fileId,
+        "export",
+        exp.exportedName,
+        exp.localName,
+        exp.sourceSpecifier ?? "",
+        String(exp.startLine),
+        String(exp.startColumn),
+        String(i),
+      ]),
+      fileId,
+      workspaceId,
+      name: exp.exportedName,
+      localName: exp.localName,
+      exportKind: exp.exportKind,
+      sourceSpecifier: exp.sourceSpecifier,
+      rawStatement: exp.rawStatement,
+      startLine: exp.startLine,
+      startColumn: exp.startColumn,
+      endLine: exp.endLine,
+      endColumn: exp.endColumn,
+    });
+  }
+
+  for (let i = 0; i < parseResult.references.length; i += 1) {
+    const ref = parseResult.references[i];
+    if (ref === undefined) continue;
+    references.push({
+      id: createStableId([
+        fileId,
+        "ref",
+        ref.sourceSymbolId ?? "file",
+        ref.referenceKind,
+        ref.qualifierName ?? "",
+        ref.targetName,
+        String(ref.startLine),
+        String(ref.startColumn),
+        String(i),
+      ]),
+      fileId,
+      workspaceId,
+      sourceSymbolId: ref.sourceSymbolId,
+      targetName: ref.targetName,
+      qualifierName: ref.qualifierName,
+      referenceKind: ref.referenceKind,
+      startLine: ref.startLine,
+      startColumn: ref.startColumn,
+    });
+  }
+
   const symbolById = new Map<string, CodeSymbol>(
     parseResult.symbols
       .filter((s) => s.kind !== "import" && s.kind !== "export")
@@ -120,8 +179,13 @@ function buildArtifactsFromParseResult(options: {
         workspaceId,
         sourceSymbolId: sym.parentSymbolId,
         targetSymbolId: sym.id,
+        targetFileId: fileId,
         targetName: sym.name,
         relationshipType: "contains",
+        resolutionStatus: "confirmed",
+        confidence: 1.0,
+        startLine: sym.startLine,
+        startColumn: sym.startColumn,
       });
     }
   }
@@ -142,17 +206,19 @@ function buildArtifactsFromParseResult(options: {
     symbols,
     imports,
     exports,
+    references,
     relationships,
   };
 }
 
 /**
  * Coordinates incremental, hash-verified, transactional SQLite indexing
- * across workspace scans and file-watcher events.
+ * across workspace scans, file-watcher events, and cross-file relationship resolution.
  */
 export class PersistentIndexer {
   private readonly repository: HiveIndexRepository;
   private readonly parserService: CodeParserService;
+  private readonly resolver: CrossFileResolver;
   private readonly logger: Logger;
   private writeQueue: Promise<unknown> = Promise.resolve();
   private shutdownRequested = false;
@@ -165,6 +231,10 @@ export class PersistentIndexer {
     this.repository = options.repository;
     this.parserService = options.parserService;
     this.logger = options.logger.child("indexer");
+    this.resolver = new CrossFileResolver({
+      repository: options.repository,
+      logger: this.logger,
+    });
   }
 
   requestShutdown(): void {
@@ -219,20 +289,7 @@ export class PersistentIndexer {
         last_run_status: "empty_workspace",
         last_run_duration_ms: String(Date.now() - startMs),
       });
-      return {
-        filesEvaluated: 0,
-        filesIndexed: 0,
-        filesSkippedUnchanged: 0,
-        filesSkippedSameHash: 0,
-        filesDeleted: 0,
-        filesRenamed: 0,
-        symbolsStored: 0,
-        importsStored: 0,
-        exportsStored: 0,
-        relationshipsStored: 0,
-        durationMs: Date.now() - startMs,
-        errors: [],
-      };
+      return emptyStats(Date.now() - startMs);
     }
 
     const storedWorkspacesByRootId = new Map<string, StoredWorkspaceRecord>();
@@ -248,14 +305,15 @@ export class PersistentIndexer {
       storedWorkspacesByRootId.set(root.id, ws);
     }
 
-    // Reconcile deleted files per workspace
     const discoveredPathSet = new Set(discoveredFiles.map((f) => path.resolve(f.absolutePath)));
     const pathsToDelete: string[] = [];
+    const deletedFileIds: string[] = [];
     for (const ws of storedWorkspacesByRootId.values()) {
       const storedFiles = this.repository.getFilesByWorkspace(ws.id);
       for (const stored of storedFiles) {
         if (!discoveredPathSet.has(path.resolve(stored.path))) {
           pathsToDelete.push(stored.path);
+          deletedFileIds.push(stored.id);
           this.parserService.invalidateFile(stored.path);
         }
       }
@@ -270,6 +328,7 @@ export class PersistentIndexer {
     let importsStored = 0;
     let exportsStored = 0;
     let relationshipsStored = 0;
+    const changedFileIds: string[] = [...deletedFileIds];
     const errors: { path: string; message: string }[] = [];
 
     const pendingBatch: ReplaceFileArtifactsInput[] = [];
@@ -310,6 +369,9 @@ export class PersistentIndexer {
         const message = error instanceof Error ? error.message : String(error);
         const code = (error as { code?: unknown })?.code;
         if (code === "ENOENT") {
+          if (existing !== null) {
+            changedFileIds.push(existing.id);
+          }
           this.repository.deleteFileByPath(normalizedPath);
           this.parserService.invalidateFile(normalizedPath);
         } else {
@@ -354,6 +416,7 @@ export class PersistentIndexer {
       });
 
       pendingBatch.push(artifacts);
+      changedFileIds.push(fileId);
       filesIndexed += 1;
       symbolsStored += artifacts.symbols.length;
       importsStored += artifacts.imports.length;
@@ -366,6 +429,10 @@ export class PersistentIndexer {
     }
 
     flushBatch();
+
+    if (!this.shutdownRequested && !this.repository.isClosed() && changedFileIds.length > 0) {
+      relationshipsStored += this.resolver.resolveFilesIncrementally(changedFileIds);
+    }
 
     const durationMs = Math.max(0, Date.now() - startMs);
     if (!this.repository.isClosed()) {
@@ -429,13 +496,6 @@ export class PersistentIndexer {
     const filter = createFileFilter(scannerSettings);
 
     if (this.shutdownRequested || this.repository.isClosed()) {
-      if (this.shutdownRequested && !this.repository.isClosed()) {
-        this.repository.setMetadata({
-          last_indexed_at: now,
-          last_run_status: "interrupted",
-          last_run_duration_ms: String(Date.now() - startMs),
-        });
-      }
       return emptyStats(Date.now() - startMs);
     }
 
@@ -448,6 +508,7 @@ export class PersistentIndexer {
     let importsStored = 0;
     let exportsStored = 0;
     let relationshipsStored = 0;
+    const changedFileIds: string[] = [];
     const errors: { path: string; message: string }[] = [];
 
     for (const event of events) {
@@ -458,19 +519,28 @@ export class PersistentIndexer {
       const targetPath = path.resolve(event.path);
 
       if (event.type === "deleted") {
+        const existingDel = this.repository.getFileByPath(targetPath);
         this.parserService.invalidateFile(targetPath);
         if (this.repository.deleteFileByPath(targetPath)) {
           filesDeleted += 1;
+          if (existingDel !== null) {
+            changedFileIds.push(existingDel.id);
+          }
         }
         continue;
       }
 
-      const oldPath = event.type === "renamed" && event.oldPath !== undefined
-        ? path.resolve(event.oldPath)
-        : undefined;
+      const oldPath =
+        event.type === "renamed" && event.oldPath !== undefined
+          ? path.resolve(event.oldPath)
+          : undefined;
 
       if (oldPath !== undefined) {
         this.parserService.invalidateFile(oldPath);
+        const existingOld = this.repository.getFileByPath(oldPath);
+        if (existingOld !== null) {
+          changedFileIds.push(existingOld.id);
+        }
       }
 
       const ownerRoot = findOwningRoot(targetPath, roots);
@@ -570,11 +640,16 @@ export class PersistentIndexer {
         this.repository.replaceFileArtifacts(artifacts);
       }
 
+      changedFileIds.push(fileId);
       filesIndexed += 1;
       symbolsStored += artifacts.symbols.length;
       importsStored += artifacts.imports.length;
       exportsStored += artifacts.exports.length;
       relationshipsStored += artifacts.relationships.length;
+    }
+
+    if (!this.shutdownRequested && !this.repository.isClosed() && changedFileIds.length > 0) {
+      relationshipsStored += this.resolver.resolveFilesIncrementally(changedFileIds);
     }
 
     const durationMs = Math.max(0, Date.now() - startMs);

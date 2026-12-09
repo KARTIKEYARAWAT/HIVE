@@ -39,6 +39,7 @@ const REQUIRED_TABLES = [
   "imports",
   "exports",
   "relationships",
+  "symbol_references",
   "indexing_metadata",
   "symbols_fts",
 ] as const;
