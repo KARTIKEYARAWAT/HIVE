@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import * as esbuild from "esbuild";
 
@@ -36,6 +36,20 @@ function copyWasmAssets() {
     path.resolve("node_modules", "node-sqlite3-wasm", "dist", "node-sqlite3-wasm.wasm"),
     path.resolve("dist", "node-sqlite3-wasm.wasm")
   );
+
+  const rgBinary = process.platform === "win32" ? "rg.exe" : "rg";
+  const rgSrc = path.resolve(
+    "node_modules",
+    "@vscode",
+    `ripgrep-${process.platform}-${process.arch}`,
+    "bin",
+    rgBinary
+  );
+  if (existsSync(rgSrc)) {
+    const binOutDir = path.resolve("dist", "bin");
+    mkdirSync(binOutDir, { recursive: true });
+    copyFileSync(rgSrc, path.join(binOutDir, rgBinary));
+  }
 }
 
 function buildCss() {

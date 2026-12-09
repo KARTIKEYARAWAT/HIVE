@@ -60,6 +60,10 @@
       {
         "command": "hive.cancelScan",
         "title": "HIVE: Cancel Workspace Scan"
+      },
+      {
+        "command": "hive.searchCode",
+        "title": "HIVE: Search Codebase"
       }
     ],
     "configuration": {
@@ -131,6 +135,7 @@
     "verify:bundle": "node scripts/verify-packaged-bundle.mjs"
   },
   "dependencies": {
+    "@vscode/ripgrep": "^1.18.0",
     "@vscode/tree-sitter-wasm": "^0.3.1",
     "node-sqlite3-wasm": "^0.8.61",
     "react": "^19.0.0",

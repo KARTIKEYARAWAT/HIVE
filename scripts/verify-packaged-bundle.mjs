@@ -6,11 +6,14 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 
+const rgBin = process.platform === "win32" ? "dist/bin/rg.exe" : "dist/bin/rg";
+
 const requiredDistFiles = [
   "dist/extension.js",
   "dist/webview.js",
   "dist/webview.css",
   "dist/node-sqlite3-wasm.wasm",
+  rgBin,
   "dist/wasm/tree-sitter.wasm",
   "dist/wasm/tree-sitter-javascript.wasm",
   "dist/wasm/tree-sitter-typescript.wasm",
