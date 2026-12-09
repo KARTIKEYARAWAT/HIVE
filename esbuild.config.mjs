@@ -1,12 +1,76 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import * as esbuild from "esbuild";
 
 const isProduction = process.argv.includes("--production");
 const isWatch = process.argv.includes("--watch");
+const targetArg = process.argv.find((arg) => arg.startsWith("--target="));
+const explicitTarget = targetArg?.slice("--target=".length).trim() || process.env.HIVE_TARGET_PLATFORM?.trim() || null;
+const targetPlatform = explicitTarget ?? `${process.platform}-${process.arch}`;
 
 mkdirSync(path.resolve("dist"), { recursive: true });
+
+function copyExecutable(src, dest, isWindowsBinary) {
+  copyFileSync(src, dest);
+  if (!isWindowsBinary) {
+    try {
+      chmodSync(dest, 0o755);
+    } catch {
+      // Windows hosts do not apply POSIX +x bits when cross-staging POSIX binaries.
+    }
+  }
+}
+
+function copyRipgrepAssets() {
+  const vscodeModulesDir = path.resolve("node_modules", "@vscode");
+  const binOutDir = path.resolve("dist", "bin");
+  mkdirSync(binOutDir, { recursive: true });
+
+  const bundledTargets = [];
+  if (existsSync(vscodeModulesDir)) {
+    const entries = readdirSync(vscodeModulesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith("ripgrep-")) {
+        continue;
+      }
+      const platformArch = entry.name.slice("ripgrep-".length);
+      const isWin = platformArch.startsWith("win32-");
+      const binaryName = isWin ? "rg.exe" : "rg";
+      const src = path.join(vscodeModulesDir, entry.name, "bin", binaryName);
+      if (!existsSync(src)) {
+        continue;
+      }
+      const platformOutDir = path.join(binOutDir, platformArch);
+      mkdirSync(platformOutDir, { recursive: true });
+      copyExecutable(src, path.join(platformOutDir, binaryName), isWin);
+      bundledTargets.push(platformArch);
+    }
+  }
+
+  const targetIsWin = targetPlatform.startsWith("win32-");
+  const targetBinary = targetIsWin ? "rg.exe" : "rg";
+  const targetSrc = path.join(vscodeModulesDir, `ripgrep-${targetPlatform}`, "bin", targetBinary);
+
+  if (!existsSync(targetSrc)) {
+    const reason =
+      explicitTarget !== null
+        ? `Requested Ripgrep target "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`
+        : `Required host Ripgrep binary "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`;
+    throw new Error(`${reason} Reinstall dependencies with optionalDependencies enabled for "${targetPlatform}".`);
+  }
+
+  copyExecutable(targetSrc, path.join(binOutDir, targetBinary), targetIsWin);
+  writeFileSync(path.join(binOutDir, ".target"), `${targetPlatform}\n`, "utf8");
+  console.log(`[esbuild] Bundled Ripgrep binaries for targets: ${bundledTargets.join(", ")} (primary=${targetPlatform})`);
+}
 
 function copyWasmAssets() {
   const wasmOutDir = path.resolve("dist", "wasm");
@@ -37,19 +101,7 @@ function copyWasmAssets() {
     path.resolve("dist", "node-sqlite3-wasm.wasm")
   );
 
-  const rgBinary = process.platform === "win32" ? "rg.exe" : "rg";
-  const rgSrc = path.resolve(
-    "node_modules",
-    "@vscode",
-    `ripgrep-${process.platform}-${process.arch}`,
-    "bin",
-    rgBinary
-  );
-  if (existsSync(rgSrc)) {
-    const binOutDir = path.resolve("dist", "bin");
-    mkdirSync(binOutDir, { recursive: true });
-    copyFileSync(rgSrc, path.join(binOutDir, rgBinary));
-  }
+  copyRipgrepAssets();
 }
 
 function buildCss() {

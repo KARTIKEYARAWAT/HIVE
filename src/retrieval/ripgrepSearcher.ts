@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ScannerSettings } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
@@ -10,28 +10,132 @@ import {
   toPosixPath,
 } from "../workspace/fileFilter.js";
 import type { WorkspaceRoot } from "../workspace/types.js";
-import type { NormalizedQuery, RetrievalCandidate } from "./types.js";
+import type { CancellationTokenLike, NormalizedQuery, RetrievalCandidate } from "./types.js";
 
 const DEFAULT_RG_TIMEOUT_MS = 3000;
+const DEFAULT_RG_CONCURRENCY = 3;
+const DEFAULT_MAX_STDOUT_BYTES = 512_000;
+const MAX_STDERR_BYTES = 16_384;
 const MAX_RG_HITS_PER_ROOT = 40;
 
-export function resolveRipgrepBinary(baseDistDir?: string): string {
+export type RipgrepBinarySource =
+  | "explicit"
+  | "bundled_platform"
+  | "bundled_default"
+  | "node_modules"
+  | "missing";
+
+export interface RipgrepBinaryResolution {
+  readonly found: boolean;
+  readonly binaryPath: string | null;
+  readonly source: RipgrepBinarySource;
+  readonly checkedPaths: readonly string[];
+  readonly diagnostic: string | null;
+}
+
+function defaultMatchesCurrentPlatform(binDir: string): boolean {
+  const targetMarker = path.join(binDir, ".target");
+  if (!existsSync(targetMarker)) {
+    return true;
+  }
+  try {
+    const recorded = readFileSync(targetMarker, "utf8").trim();
+    return recorded === `${process.platform}-${process.arch}` || recorded === "";
+  } catch {
+    return true;
+  }
+}
+
+export function resolveRipgrepBinaryWithDiagnostics(
+  baseDistDir?: string,
+  explicitPath?: string
+): RipgrepBinaryResolution {
+  if (explicitPath !== undefined && explicitPath.trim() !== "") {
+    const trimmed = explicitPath.trim();
+    const isFilePath = trimmed.includes("/") || trimmed.includes("\\") || path.isAbsolute(trimmed);
+    if (!isFilePath || existsSync(trimmed)) {
+      return {
+        found: true,
+        binaryPath: trimmed,
+        source: "explicit",
+        checkedPaths: [trimmed],
+        diagnostic: null,
+      };
+    }
+    return {
+      found: false,
+      binaryPath: null,
+      source: "missing",
+      checkedPaths: [trimmed],
+      diagnostic: `Configured Ripgrep binary does not exist at "${trimmed}".`,
+    };
+  }
+
+  const platformKey = `${process.platform}-${process.arch}`;
   const binaryName = process.platform === "win32" ? "rg.exe" : "rg";
-  const platformPkg = `ripgrep-${process.platform}-${process.arch}`;
+  const platformPkg = `ripgrep-${platformKey}`;
+  const checkedPaths: string[] = [];
 
-  const candidates = [
-    ...(baseDistDir !== undefined ? [path.join(baseDistDir, "bin", binaryName)] : []),
-    path.resolve("dist", "bin", binaryName),
-    path.resolve("node_modules", "@vscode", platformPkg, "bin", binaryName),
-  ];
+  const checkCandidates: { readonly path: string; readonly source: RipgrepBinarySource; readonly verifyMarker?: string }[] =
+    baseDistDir !== undefined
+      ? [
+          {
+            path: path.join(baseDistDir, "bin", platformKey, binaryName),
+            source: "bundled_platform" as const,
+          },
+          {
+            path: path.join(baseDistDir, "bin", binaryName),
+            source: "bundled_default" as const,
+            verifyMarker: path.join(baseDistDir, "bin"),
+          },
+        ]
+      : [
+          {
+            path: path.resolve("dist", "bin", platformKey, binaryName),
+            source: "bundled_platform" as const,
+          },
+          {
+            path: path.resolve("dist", "bin", binaryName),
+            source: "bundled_default" as const,
+            verifyMarker: path.resolve("dist", "bin"),
+          },
+          {
+            path: path.resolve("node_modules", "@vscode", platformPkg, "bin", binaryName),
+            source: "node_modules" as const,
+          },
+        ];
 
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
+  for (const candidate of checkCandidates) {
+    checkedPaths.push(candidate.path);
+    if (
+      candidate.verifyMarker !== undefined &&
+      !defaultMatchesCurrentPlatform(candidate.verifyMarker)
+    ) {
+      continue;
+    }
+    if (existsSync(candidate.path)) {
+      return {
+        found: true,
+        binaryPath: candidate.path,
+        source: candidate.source,
+        checkedPaths,
+        diagnostic: null,
+      };
     }
   }
 
-  return binaryName;
+  return {
+    found: false,
+    binaryPath: null,
+    source: "missing",
+    checkedPaths,
+    diagnostic: `No bundled Ripgrep binary found for "${platformKey}" (${binaryName}). Checked: ${checkedPaths.join(", ")}.`,
+  };
+}
+
+export function resolveRipgrepBinary(baseDistDir?: string): string {
+  const res = resolveRipgrepBinaryWithDiagnostics(baseDistDir);
+  return res.binaryPath ?? (process.platform === "win32" ? "rg.exe" : "rg");
 }
 
 function escapeRegex(value: string): string {
@@ -106,25 +210,89 @@ export interface RipgrepSearchOptions {
   readonly scannerSettings: ScannerSettings;
   readonly logger: Logger;
   readonly rgBinaryPath?: string;
+  readonly baseDistDir?: string;
   readonly timeoutMs?: number;
+  readonly maxConcurrency?: number;
+  readonly maxOutputBytes?: number;
+  readonly signal?: AbortSignal;
+  readonly cancellationToken?: CancellationTokenLike;
+}
+
+export interface RipgrepSearchOutput {
+  readonly candidates: readonly RetrievalCandidate[];
+  readonly diagnostics: readonly string[];
+  readonly binaryResolution: RipgrepBinaryResolution;
+  readonly cancelled: boolean;
+}
+
+function killChildSafely(child: ChildProcess): void {
+  try {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    if (!child.killed) {
+      const sent = child.kill("SIGTERM");
+      if (!sent) {
+        child.kill();
+      }
+    }
+  } catch {
+    // Process may have already exited.
+  }
 }
 
 /**
- * Searches workspace roots using Ripgrep while strictly enforcing HIVE's
- * directory, binary, oversized, and sensitive-file exclusions.
+ * Searches workspace roots using Ripgrep with bounded concurrency, cancellation,
+ * diagnostics, and strict enforcement of HIVE's file-filtering exclusions.
  */
-export async function searchWithRipgrep(
+export async function searchWithRipgrepDetailed(
   options: RipgrepSearchOptions
-): Promise<readonly RetrievalCandidate[]> {
+): Promise<RipgrepSearchOutput> {
   const { roots, query, scannerSettings, logger } = options;
   const rgLogger = logger.child("ripgrep");
+  const isCancelled = (): boolean =>
+    (options.signal?.aborted ?? false) || (options.cancellationToken?.isCancellationRequested ?? false);
+
+  const resolution = resolveRipgrepBinaryWithDiagnostics(options.baseDistDir, options.rgBinaryPath);
   const patternInfo = buildRipgrepPattern(query);
   if (patternInfo === null || roots.length === 0) {
-    return [];
+    return {
+      candidates: [],
+      diagnostics: [],
+      binaryResolution: resolution,
+      cancelled: isCancelled(),
+    };
   }
 
-  const rgBinary = options.rgBinaryPath ?? resolveRipgrepBinary();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS;
+  if (isCancelled()) {
+    return {
+      candidates: [],
+      diagnostics: ["Ripgrep search cancelled before launch."],
+      binaryResolution: resolution,
+      cancelled: true,
+    };
+  }
+
+  if (!resolution.found || resolution.binaryPath === null) {
+    const diagnostic = resolution.diagnostic ?? "Ripgrep binary could not be located.";
+    rgLogger.warn("Ripgrep search skipped because binary was not found", {
+      diagnostic,
+      checkedPaths: resolution.checkedPaths,
+    });
+    return {
+      candidates: [],
+      diagnostics: [diagnostic],
+      binaryResolution: resolution,
+      cancelled: false,
+    };
+  }
+
+  const rgBinary = resolution.binaryPath;
+  const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS);
+  const maxOutputBytes = Math.max(1024, options.maxOutputBytes ?? DEFAULT_MAX_STDOUT_BYTES);
+  const concurrency = Math.max(
+    1,
+    Math.min(roots.length, options.maxConcurrency ?? DEFAULT_RG_CONCURRENCY)
+  );
   const filter = createFileFilter(scannerSettings);
 
   const baseGlobs: string[] = [];
@@ -148,85 +316,19 @@ export async function searchWithRipgrep(
     baseGlobs.push("--glob", sensitiveGlob);
   }
 
-  const searchRoot = async (root: WorkspaceRoot): Promise<RetrievalCandidate[]> => {
-    const resolvedRoot = normalizeFsPath(root.rootPath);
-    if (!existsSync(resolvedRoot)) {
-      return [];
-    }
-
-    const args = [
-      "--json",
-      "--line-number",
-      "--column",
-      "--ignore-case",
-      "--no-heading",
-      "--max-count",
-      "10",
-      "--max-filesize",
-      `${Math.max(1, scannerSettings.maxFileSizeKb)}K`,
-      ...(patternInfo.fixedStrings ? ["--fixed-strings"] : []),
-      ...baseGlobs,
-      "--",
-      patternInfo.pattern,
-      resolvedRoot,
-    ];
-
-    const stdout = await new Promise<string>((resolve) => {
-      let settled = false;
-      let out = "";
-
-      let child;
-      try {
-        child = spawn(rgBinary, args, {
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (error) {
-        rgLogger.warn("Failed to spawn Ripgrep process", {
-          message: error instanceof Error ? error.message : String(error),
-        });
-        resolve("");
-        return;
-      }
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          child.kill();
-          resolve(out);
-        }
-      }, timeoutMs);
-
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => {
-        if (out.length < 512_000) {
-          out += chunk;
-        }
-      });
-
-      child.on("error", (error) => {
-        clearTimeout(timer);
-        if (!settled) {
-          settled = true;
-          rgLogger.warn("Ripgrep process error", { message: error.message });
-          resolve("");
-        }
-      });
-
-      child.on("close", () => {
-        clearTimeout(timer);
-        if (!settled) {
-          settled = true;
-          resolve(out);
-        }
-      });
-    });
-
+  const parseJsonCandidates = (
+    stdout: string,
+    root: WorkspaceRoot,
+    resolvedRoot: string,
+    diagnostics: string[]
+  ): RetrievalCandidate[] => {
     if (stdout.trim() === "") {
       return [];
     }
 
     const candidates: RetrievalCandidate[] = [];
+    let malformedJsonCount = 0;
+
     for (const line of stdout.split(/\r?\n/)) {
       if (candidates.length >= MAX_RG_HITS_PER_ROOT) {
         break;
@@ -239,6 +341,7 @@ export async function searchWithRipgrep(
       try {
         parsed = JSON.parse(line) as RgMatchJson;
       } catch {
+        malformedJsonCount += 1;
         continue;
       }
       if (parsed.type !== "match" || parsed.data === undefined) {
@@ -304,9 +407,249 @@ export async function searchWithRipgrep(
       });
     }
 
+    if (malformedJsonCount > 0) {
+      diagnostics.push(
+        `Ignored ${malformedJsonCount} malformed or incomplete Ripgrep JSON output line(s) for root "${root.name}".`
+      );
+    }
+
     return candidates;
   };
 
-  const perRootResults = await Promise.all(roots.map(searchRoot));
-  return perRootResults.flat();
+  const searchRoot = async (
+    root: WorkspaceRoot
+  ): Promise<{ readonly candidates: RetrievalCandidate[]; readonly diagnostics: string[] }> => {
+    const diagnostics: string[] = [];
+    if (isCancelled()) {
+      return { candidates: [], diagnostics };
+    }
+
+    const resolvedRoot = normalizeFsPath(root.rootPath);
+    if (!existsSync(resolvedRoot)) {
+      diagnostics.push(`Workspace root "${root.name}" does not exist at "${resolvedRoot}".`);
+      return { candidates: [], diagnostics };
+    }
+
+    const args = [
+      "--json",
+      "--line-number",
+      "--column",
+      "--ignore-case",
+      "--no-heading",
+      "--max-count",
+      "10",
+      "--max-filesize",
+      `${Math.max(1, scannerSettings.maxFileSizeKb)}K`,
+      ...(patternInfo.fixedStrings ? ["--fixed-strings"] : []),
+      ...baseGlobs,
+      "--",
+      patternInfo.pattern,
+      resolvedRoot,
+    ];
+
+    const runResult = await new Promise<{
+      readonly stdout: string;
+      readonly stderr: string;
+      readonly code: number | null;
+      readonly timedOut: boolean;
+      readonly cancelled: boolean;
+      readonly outputCapped: boolean;
+      readonly spawnError: string | null;
+    }>((resolve) => {
+      let settled = false;
+      let out = "";
+      let errOut = "";
+      let timedOut = false;
+      let cancelled = false;
+      let outputCapped = false;
+
+      let child: ChildProcess;
+      try {
+        child = spawn(rgBinary, args, {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        rgLogger.warn("Failed to spawn Ripgrep process", { message, root: root.name });
+        resolve({
+          stdout: "",
+          stderr: "",
+          code: null,
+          timedOut: false,
+          cancelled: false,
+          outputCapped: false,
+          spawnError: message,
+        });
+        return;
+      }
+
+      let abortCleanup: (() => void) | undefined;
+      let tokenDisposable: { dispose(): void } | undefined;
+
+      const finish = (code: number | null, spawnError: string | null = null): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        abortCleanup?.();
+        if (tokenDisposable !== undefined) {
+          tokenDisposable.dispose();
+        }
+        resolve({
+          stdout: out,
+          stderr: errOut.trim(),
+          code,
+          timedOut,
+          cancelled,
+          outputCapped,
+          spawnError,
+        });
+      };
+
+      const cancelExecution = (): void => {
+        if (settled || cancelled) {
+          return;
+        }
+        cancelled = true;
+        killChildSafely(child);
+        finish(null);
+      };
+
+      if (options.signal !== undefined) {
+        const onAbort = () => cancelExecution();
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        abortCleanup = () => options.signal?.removeEventListener("abort", onAbort);
+      }
+
+      if (options.cancellationToken?.onCancellationRequested !== undefined) {
+        const sub = options.cancellationToken.onCancellationRequested(() => cancelExecution());
+        if (sub !== undefined) {
+          tokenDisposable = sub;
+        }
+      }
+
+      if (isCancelled()) {
+        cancelExecution();
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          timedOut = true;
+          killChildSafely(child);
+          finish(null);
+        }
+      }, timeoutMs);
+
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        if (outputCapped || settled) {
+          return;
+        }
+        const remaining = maxOutputBytes - out.length;
+        if (chunk.length >= remaining) {
+          out += chunk.slice(0, Math.max(0, remaining));
+          outputCapped = true;
+          killChildSafely(child);
+        } else {
+          out += chunk;
+        }
+      });
+
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        if (errOut.length < MAX_STDERR_BYTES) {
+          errOut += chunk.slice(0, MAX_STDERR_BYTES - errOut.length);
+        }
+      });
+
+      child.on("error", (error) => {
+        rgLogger.warn("Ripgrep process error", { message: error.message, root: root.name });
+        finish(null, error.message);
+      });
+
+      child.on("close", (code) => {
+        finish(code);
+      });
+    });
+
+    if (runResult.spawnError !== null) {
+      diagnostics.push(`Ripgrep failed to run for root "${root.name}": ${runResult.spawnError}`);
+      return { candidates: [], diagnostics };
+    }
+
+    if (runResult.cancelled) {
+      diagnostics.push(`Ripgrep search cancelled for root "${root.name}".`);
+    } else if (runResult.timedOut) {
+      const msg = `Ripgrep timed out after ${timeoutMs}ms for root "${root.name}".`;
+      rgLogger.warn(msg);
+      diagnostics.push(msg);
+    } else if (runResult.outputCapped) {
+      const msg = `Ripgrep stdout exceeded ${maxOutputBytes} byte limit for root "${root.name}"; partial matches returned.`;
+      rgLogger.warn(msg);
+      diagnostics.push(msg);
+    } else if (runResult.code !== null && runResult.code !== 0 && runResult.code !== 1) {
+      const detail = runResult.stderr !== "" ? `: ${runResult.stderr}` : "";
+      const msg = `Ripgrep exited with status ${runResult.code} for root "${root.name}"${detail}`;
+      rgLogger.warn(msg);
+      diagnostics.push(msg);
+    }
+
+    // If truncated by byte limit or timeout, discard potentially incomplete trailing JSON line safely.
+    const safeStdout =
+      runResult.outputCapped || runResult.timedOut
+        ? runResult.stdout.slice(0, Math.max(0, runResult.stdout.lastIndexOf("\n") + 1))
+        : runResult.stdout;
+
+    const candidates = parseJsonCandidates(safeStdout, root, resolvedRoot, diagnostics);
+    return { candidates, diagnostics };
+  };
+
+  const perRootResults: { readonly candidates: RetrievalCandidate[]; readonly diagnostics: string[] }[] =
+    new Array(roots.length);
+  let nextIndex = 0;
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (!isCancelled()) {
+      const current = nextIndex;
+      nextIndex += 1;
+      const root = roots[current];
+      if (root === undefined) {
+        return;
+      }
+      perRootResults[current] = await searchRoot(root);
+    }
+  });
+
+  await Promise.all(workers);
+
+  const candidates: RetrievalCandidate[] = [];
+  const diagnostics: string[] = [];
+  for (const res of perRootResults) {
+    if (res === undefined) {
+      continue;
+    }
+    candidates.push(...res.candidates);
+    diagnostics.push(...res.diagnostics);
+  }
+
+  return {
+    candidates,
+    diagnostics,
+    binaryResolution: resolution,
+    cancelled: isCancelled(),
+  };
+}
+
+/**
+ * Searches workspace roots using Ripgrep while strictly enforcing HIVE's
+ * directory, binary, oversized, and sensitive-file exclusions.
+ */
+export async function searchWithRipgrep(
+  options: RipgrepSearchOptions
+): Promise<readonly RetrievalCandidate[]> {
+  const result = await searchWithRipgrepDetailed(options);
+  return result.candidates;
 }

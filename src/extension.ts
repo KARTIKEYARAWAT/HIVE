@@ -17,7 +17,7 @@ import { createLogger } from "./logging/logger.js";
 import { CodeParserService } from "./parser/codeParserService.js";
 import { createDefaultWasmAssetPaths } from "./parser/treeSitterRuntime.js";
 import { HybridRetriever } from "./retrieval/hybridRetriever.js";
-import { resolveRipgrepBinary } from "./retrieval/ripgrepSearcher.js";
+import { resolveRipgrepBinaryWithDiagnostics } from "./retrieval/ripgrepSearcher.js";
 import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
 import { PersistentIndexer } from "./storage/persistentIndexer.js";
 import { openManagedSqliteDatabase } from "./storage/sqliteDatabase.js";
@@ -130,12 +130,21 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  const distDir = path.join(context.extensionUri.fsPath, "dist");
+  const rgResolution = resolveRipgrepBinaryWithDiagnostics(distDir);
+  if (!rgResolution.found) {
+    logger.warn("Bundled Ripgrep binary not found during activation; SQLite retrieval remains active", {
+      diagnostic: rgResolution.diagnostic,
+    });
+  }
+
   const retriever = new HybridRetriever({
     getRoots: getVscodeWorkspaceRoots,
     getScannerSettings: () => hiveService.getSettings().scanner,
     getRepository: () => repository,
     logger,
-    rgBinaryPath: resolveRipgrepBinary(path.join(context.extensionUri.fsPath, "dist")),
+    baseDistDir: distDir,
+    ...(rgResolution.binaryPath !== null ? { rgBinaryPath: rgResolution.binaryPath } : {}),
   });
 
   const commandExecutor = createBridgeCommandExecutor({

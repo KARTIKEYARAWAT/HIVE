@@ -7,9 +7,9 @@ import { formatEvidenceContext } from "./evidenceFormatter.js";
 import { classifyQueryIntent } from "./queryClassifier.js";
 import { normalizeQueryText } from "./queryNormalizer.js";
 import { rankAndDeduplicateCandidates } from "./rankingAndDeduplication.js";
-import { searchWithRipgrep } from "./ripgrepSearcher.js";
+import { searchWithRipgrepDetailed } from "./ripgrepSearcher.js";
 import { retrieveFromSqliteIndex } from "./sqliteCandidateRetriever.js";
-import type { RetrievalOptions, RetrievalResult } from "./types.js";
+import type { RetrievalCandidate, RetrievalOptions, RetrievalResult } from "./types.js";
 
 export interface HybridRetrieverDependencies {
   readonly getRoots: () => readonly WorkspaceRoot[];
@@ -17,6 +17,7 @@ export interface HybridRetrieverDependencies {
   readonly getRepository: () => HiveIndexRepository | undefined;
   readonly logger: Logger;
   readonly rgBinaryPath?: string;
+  readonly baseDistDir?: string;
 }
 
 /**
@@ -29,6 +30,7 @@ export class HybridRetriever {
   private readonly getRepository: () => HiveIndexRepository | undefined;
   private readonly logger: Logger;
   private readonly rgBinaryPath: string | undefined;
+  private readonly baseDistDir: string | undefined;
 
   constructor(deps: HybridRetrieverDependencies) {
     this.getRoots = deps.getRoots;
@@ -36,6 +38,7 @@ export class HybridRetriever {
     this.getRepository = deps.getRepository;
     this.logger = deps.logger.child("retrieval");
     this.rgBinaryPath = deps.rgBinaryPath;
+    this.baseDistDir = deps.baseDistDir;
   }
 
   async retrieve(rawQuery: string, options: RetrievalOptions = {}): Promise<RetrievalResult> {
@@ -61,27 +64,41 @@ export class HybridRetriever {
     const scannerSettings = this.getScannerSettings();
     const repository = this.getRepository();
     const includeDependencies = options.includeDependencies ?? true;
+    const warnings: string[] = [];
 
-    const sqliteCandidates =
-      repository !== undefined && !repository.isClosed()
-        ? retrieveFromSqliteIndex({
-            repository,
-            query,
-            scannerSettings,
-            includeDependencies,
-          })
-        : [];
+    let sqliteCandidates: readonly RetrievalCandidate[] = [];
+    if (repository !== undefined && !repository.isClosed()) {
+      try {
+        sqliteCandidates = retrieveFromSqliteIndex({
+          repository,
+          query,
+          scannerSettings,
+          includeDependencies,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.logger.warn("SQLite candidate retrieval failed; continuing with Ripgrep", { message: msg });
+        warnings.push(`SQLite retrieval failed: ${msg}`);
+      }
+    }
 
-    const rgCandidates = await searchWithRipgrep({
+    const rgOutput = await searchWithRipgrepDetailed({
       roots,
       query,
       scannerSettings,
       logger: this.logger,
       ...(this.rgBinaryPath !== undefined ? { rgBinaryPath: this.rgBinaryPath } : {}),
+      ...(this.baseDistDir !== undefined ? { baseDistDir: this.baseDistDir } : {}),
       ...(options.ripgrepTimeoutMs !== undefined ? { timeoutMs: options.ripgrepTimeoutMs } : {}),
+      ...(options.ripgrepConcurrency !== undefined ? { maxConcurrency: options.ripgrepConcurrency } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.cancellationToken !== undefined
+        ? { cancellationToken: options.cancellationToken }
+        : {}),
     });
+    warnings.push(...rgOutput.diagnostics);
 
-    const combined = [...sqliteCandidates, ...rgCandidates];
+    const combined = [...sqliteCandidates, ...rgOutput.candidates];
     const deduped = rankAndDeduplicateCandidates(combined, query);
 
     const assembled = await assembleContext(deduped.ranked, query, {
@@ -112,6 +129,7 @@ export class HybridRetriever {
       evidenceCount: assembled.evidence.length,
       totalTokens: assembled.totalTokens,
       insufficientEvidence: assembled.insufficientEvidence,
+      warningCount: warnings.length,
       durationMs,
     });
 
@@ -125,6 +143,7 @@ export class HybridRetriever {
       totalTokens: assembled.totalTokens,
       durationMs,
       formattedContext,
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 }

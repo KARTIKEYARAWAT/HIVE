@@ -60,14 +60,26 @@ export interface RetrievedEvidence {
   readonly truncated: boolean;
 }
 
+export interface CancellationTokenLike {
+  readonly isCancellationRequested: boolean;
+  onCancellationRequested?(listener: () => void): { dispose(): void } | void;
+}
+
+export type TokenEstimator = (text: string) => number;
+
 export interface RetrievalOptions {
   readonly maxResults?: number;
   readonly maxTokens?: number;
   readonly maxSnippetLines?: number;
   readonly contextPaddingLines?: number;
+  readonly maxResultsPerFile?: number;
   readonly includeDependencies?: boolean;
   readonly minConfidenceScore?: number;
   readonly ripgrepTimeoutMs?: number;
+  readonly ripgrepConcurrency?: number;
+  readonly signal?: AbortSignal;
+  readonly cancellationToken?: CancellationTokenLike;
+  readonly tokenEstimator?: TokenEstimator;
 }
 
 export interface RetrievalResult {
@@ -80,4 +92,5 @@ export interface RetrievalResult {
   readonly totalTokens: number;
   readonly durationMs: number;
   readonly formattedContext: string;
+  readonly warnings?: readonly string[];
 }

@@ -13,11 +13,17 @@ export {
 } from "./rankingAndDeduplication.js";
 export {
   resolveRipgrepBinary,
+  resolveRipgrepBinaryWithDiagnostics,
   searchWithRipgrep,
+  searchWithRipgrepDetailed,
+  type RipgrepBinaryResolution,
+  type RipgrepBinarySource,
   type RipgrepSearchOptions,
+  type RipgrepSearchOutput,
 } from "./ripgrepSearcher.js";
 export { retrieveFromSqliteIndex } from "./sqliteCandidateRetriever.js";
 export type {
+  CancellationTokenLike,
   NormalizedQuery,
   QueryIntent,
   RetrievalCandidate,
@@ -25,4 +31,5 @@ export type {
   RetrievalOptions,
   RetrievalResult,
   RetrievedEvidence,
+  TokenEstimator,
 } from "./types.js";
