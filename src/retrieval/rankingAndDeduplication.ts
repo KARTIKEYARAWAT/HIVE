@@ -1,5 +1,5 @@
-import type { QueryIntent, RetrievalCandidate, RetrievalMethod } from "./types.js";
-import type { NormalizedQuery } from "./types.js";
+import { splitIdentifierParts } from "./queryNormalizer.js";
+import type { NormalizedQuery, QueryIntent, RetrievalCandidate, RetrievalMethod } from "./types.js";
 import { normalizeFsPath } from "../workspace/fileFilter.js";
 
 const INTENT_METHOD_WEIGHTS: Readonly<Record<QueryIntent, Readonly<Record<RetrievalMethod, number>>>> = {
@@ -52,7 +52,7 @@ function rangesOverlapOrAdjacent(
   aEnd: number,
   bStart: number,
   bEnd: number,
-  tolerance = 2
+  tolerance = 0
 ): boolean {
   return aStart <= bEnd + tolerance && bStart <= aEnd + tolerance;
 }
@@ -64,10 +64,13 @@ function computeTokenCoverage(
   if (query.tokens.length === 0) {
     return { ratio: 0, boost: 0 };
   }
-  const haystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""}`.toLowerCase();
+  const rawHaystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""}`;
+  const lowerHaystack = rawHaystack.toLowerCase();
+  const splitTerms = new Set(splitIdentifierParts(rawHaystack));
+
   let matched = 0;
   for (const token of query.tokens) {
-    if (haystack.includes(token)) {
+    if (lowerHaystack.includes(token) || splitTerms.has(token)) {
       matched += 1;
     }
   }
@@ -77,6 +80,10 @@ function computeTokenCoverage(
 
 function isTestFilePath(relativePath: string): boolean {
   return /(^|\/)(test|tests|__tests__)(\/|$)|\.(test|spec)\./i.test(relativePath);
+}
+
+function isDocOrGeneratedPath(relativePath: string): boolean {
+  return /(^|\/)(docs?|generated|__generated__)(\/|$)|\.(md|markdown|txt)$/i.test(relativePath);
 }
 
 export interface DeduplicationResult {
@@ -103,11 +110,40 @@ export function rankAndDeduplicateCandidates(
 
   const weights = INTENT_METHOD_WEIGHTS[query.intent];
   const queryMentionsTest = query.tokens.includes("test") || query.tokens.includes("tests");
+  const queryMentionsDoc =
+    query.tokens.includes("doc") ||
+    query.tokens.includes("docs") ||
+    query.tokens.includes("readme") ||
+    query.tokens.includes("markdown");
+  const exactTargets = new Set(
+    query.identifierTokens.flatMap((tok) => {
+      const parts = tok.split(".");
+      const leaf = parts[parts.length - 1] ?? tok;
+      return [tok.toLowerCase(), leaf.toLowerCase()];
+    })
+  );
+  const rawExactTargets = new Set(
+    query.identifierTokens.flatMap((tok) => {
+      const parts = tok.split(".");
+      const leaf = parts[parts.length - 1] ?? tok;
+      return [tok, leaf];
+    })
+  );
 
   const rescored: RetrievalCandidate[] = rawCandidates.map((cand) => {
     const weight = weights[cand.method];
     let score = cand.score * weight;
     const reasons = [...cand.rankingReasons];
+
+    if (cand.symbolName !== null) {
+      if (rawExactTargets.has(cand.symbolName)) {
+        score += 0.16;
+        reasons.push(`Case-exact identifier boost "${cand.symbolName}"`);
+      } else if (exactTargets.has(cand.symbolName.toLowerCase())) {
+        score += 0.1;
+        reasons.push(`Case-insensitive identifier boost "${cand.symbolName}"`);
+      }
+    }
 
     const coverage = computeTokenCoverage(cand, query);
     if (coverage.boost > 0) {
@@ -134,6 +170,11 @@ export function rankAndDeduplicateCandidates(
     if (!queryMentionsTest && isTestFilePath(cand.relativePath)) {
       score *= 0.85;
       reasons.push("Down-ranked test file for non-test query");
+    }
+
+    if (!queryMentionsDoc && isDocOrGeneratedPath(cand.relativePath)) {
+      score *= 0.88;
+      reasons.push("Down-ranked docs/generated file for non-doc query");
     }
 
     return {
@@ -172,11 +213,20 @@ export function rankAndDeduplicateCandidates(
       }
       const sameSymbol =
         cand.symbolId !== null && target.symbolId !== null && cand.symbolId === target.symbolId;
+      const distinctSymbols =
+        cand.symbolId !== null && target.symbolId !== null && cand.symbolId !== target.symbolId;
+
+      if (distinctSymbols) {
+        continue;
+      }
+
+      const tolerance = cand.symbolId === null || target.symbolId === null ? 1 : 0;
       const rangeOverlap = rangesOverlapOrAdjacent(
         cand.startLine,
         cand.endLine,
         target.startLine,
-        target.endLine
+        target.endLine,
+        tolerance
       );
       if (sameSymbol || rangeOverlap) {
         mergedIntoIndex = idx;

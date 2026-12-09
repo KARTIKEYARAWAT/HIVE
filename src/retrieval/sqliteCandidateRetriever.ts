@@ -279,7 +279,7 @@ export function retrieveFromSqliteIndex(options: {
                 sf.path AS source_file_path, sf.relative_path AS source_rel, sf.workspace_id,
                 ss.id AS source_sym_id, ss.name AS source_sym_name, ss.kind AS source_sym_kind,
                 ss.start_line AS ss_start, ss.end_line AS ss_end, ss.signature AS ss_sig,
-                tf.path AS target_file_path, tf.relative_path AS target_rel,
+                tf.path AS target_file_path, tf.relative_path AS target_rel, tf.workspace_id AS target_workspace_id,
                 ts.id AS target_sym_id, ts.name AS target_sym_name, ts.kind AS target_sym_kind,
                 ts.start_line AS ts_start, ts.end_line AS ts_end, ts.signature AS ts_sig
          FROM relationships r
@@ -317,7 +317,7 @@ export function retrieveFromSqliteIndex(options: {
           typeof row["ss_end"] === "number" ? row["ss_end"] : startLine + 5;
 
         const baseRelScore =
-          status === "confirmed" ? 0.78 + confidence * 0.15 : status === "ambiguous" ? 0.55 : 0.35;
+          status === "confirmed" ? 0.8 + confidence * 0.15 : status === "ambiguous" ? 0.5 : 0.24;
 
         const sourceSymName =
           typeof row["source_sym_name"] === "string" ? row["source_sym_name"] : null;
@@ -356,7 +356,10 @@ export function retrieveFromSqliteIndex(options: {
             id: `rel::tgt::${String(row["id"])}`,
             filePath: row["target_file_path"],
             relativePath: targetRel,
-            rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
+            rootName: rootNameFromWorkspaces(
+              String(row["target_workspace_id"] ?? row["workspace_id"]),
+              wsNameMap
+            ),
             startLine: Number(row["ts_start"] ?? 1),
             endLine: Number(row["ts_end"] ?? 10),
             symbolId: row["target_sym_id"],

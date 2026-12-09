@@ -108,9 +108,13 @@ export class HybridRetriever {
       ...(options.contextPaddingLines !== undefined
         ? { contextPaddingLines: options.contextPaddingLines }
         : {}),
+      ...(options.maxResultsPerFile !== undefined
+        ? { maxResultsPerFile: options.maxResultsPerFile }
+        : {}),
       ...(options.minConfidenceScore !== undefined
         ? { minConfidenceScore: options.minConfidenceScore }
         : {}),
+      ...(options.tokenEstimator !== undefined ? { tokenEstimator: options.tokenEstimator } : {}),
       logger: this.logger,
     });
 
