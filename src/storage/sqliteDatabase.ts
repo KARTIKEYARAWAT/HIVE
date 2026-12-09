@@ -64,8 +64,8 @@ function configurePragmas(db: Database, busyTimeoutMs: number): DatabasePragmasR
   const tempRows = db.all("PRAGMA temp_store;");
   const tempStore = String(tempRows[0]?.["temp_store"] ?? "2");
 
-  const ftsCheck = db.get("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS enabled;");
-  const fts5Available = Number(ftsCheck?.["enabled"] ?? 0) === 1;
+  const ftsRows = db.all("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS enabled;");
+  const fts5Available = Number(ftsRows[0]?.["enabled"] ?? 0) === 1;
 
   return {
     journalMode: actualJournal,
@@ -79,8 +79,8 @@ function configurePragmas(db: Database, busyTimeoutMs: number): DatabasePragmasR
 
 function checkDatabaseIntegrity(db: Database): boolean {
   try {
-    const row = db.get("PRAGMA quick_check(1);");
-    return row?.["quick_check"] === "ok";
+    const rows = db.all("PRAGMA quick_check(1);");
+    return rows[0]?.["quick_check"] === "ok";
   } catch {
     return false;
   }
@@ -116,11 +116,18 @@ export function openManagedSqliteDatabase(options: SqliteConnectionOptions): Man
 
   const openAndCheck = (targetPath: string): Database => {
     const instance = new Database(targetPath);
-    if (!checkDatabaseIntegrity(instance)) {
-      instance.close();
-      throw new HiveError("CORRUPT_DATABASE", `Integrity check failed for ${targetPath}`);
+    try {
+      instance.exec(`PRAGMA busy_timeout = ${Math.max(100, Math.round(busyTimeoutMs))};`);
+      if (!checkDatabaseIntegrity(instance)) {
+        throw new HiveError("CORRUPT_DATABASE", `Integrity check failed for ${targetPath}`);
+      }
+      return instance;
+    } catch (err) {
+      if (instance.isOpen) {
+        instance.close();
+      }
+      throw err;
     }
-    return instance;
   };
 
   try {
@@ -228,8 +235,22 @@ export function openManagedSqliteDatabase(options: SqliteConnectionOptions): Man
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       const tempBackup = `${targetPath}.tmp`;
       fs.copyFileSync(dbPath, tempBackup);
+
+      // Verify the copied snapshot before replacing the previous backup.
+      let verifyDb: Database | undefined;
+      try {
+        verifyDb = new Database(tempBackup, { fileMustExist: true, readOnly: true });
+        if (!checkDatabaseIntegrity(verifyDb)) {
+          throw new HiveError("CORRUPT_BACKUP", "Backup snapshot failed SQLite integrity check.");
+        }
+      } finally {
+        if (verifyDb !== undefined && verifyDb.isOpen) {
+          verifyDb.close();
+        }
+      }
+
       fs.renameSync(tempBackup, targetPath);
-      logger.info("Created SQLite database backup", { targetPath });
+      logger.info("Created verified SQLite database backup", { targetPath });
       return targetPath;
     },
 

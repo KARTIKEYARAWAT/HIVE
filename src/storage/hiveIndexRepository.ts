@@ -159,6 +159,18 @@ export class HiveIndexRepository {
     return this.connection;
   }
 
+  isClosed(): boolean {
+    return this.finalized || !this.isConnectionOpen();
+  }
+
+  private isConnectionOpen(): boolean {
+    try {
+      return this.connection.getDatabase().isOpen;
+    } catch {
+      return false;
+    }
+  }
+
   upsertWorkspace(workspace: StoredWorkspaceRecord): StoredWorkspaceRecord {
     this.stmts.upsertWorkspace.run([
       workspace.id,
@@ -167,7 +179,7 @@ export class HiveIndexRepository {
       workspace.createdAt,
       workspace.updatedAt,
     ]);
-    const row = this.stmts.getWorkspaceByRoot.get([workspace.rootPath]);
+    const row = queryOne(this.stmts.getWorkspaceByRoot, [workspace.rootPath]);
     return {
       id: String(row?.["id"] ?? workspace.id),
       name: String(row?.["name"] ?? workspace.name),
@@ -178,7 +190,7 @@ export class HiveIndexRepository {
   }
 
   getFileByPath(filePath: string): StoredFileRecord | null {
-    const row = this.stmts.getFileByPath.get([filePath]);
+    const row = queryOne(this.stmts.getFileByPath, [filePath]);
     return row === null ? null : mapFileRow(row);
   }
 
@@ -265,7 +277,7 @@ export class HiveIndexRepository {
   }
 
   getMetadata(key: string): string | null {
-    const row = this.stmts.getMetadata.get([key]);
+    const row = queryOne(this.stmts.getMetadata, [key]);
     const val = row?.["value"];
     return typeof val === "string" ? val : null;
   }
@@ -297,11 +309,47 @@ export class HiveIndexRepository {
     }));
   }
 
+  getAllFiles(): readonly StoredFileRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
+                content_hash, parser_status, indexed_at
+         FROM files
+         ORDER BY path ASC`
+      )
+      .map(mapFileRow);
+  }
+
+  searchSymbolsFts(query: string, limit = 50): readonly {
+    readonly symbolId: string;
+    readonly name: string;
+    readonly signature: string;
+    readonly filePath: string;
+    readonly kind: string;
+  }[] {
+    const db = this.connection.getDatabase();
+    const rows = db.all(
+      `SELECT symbol_id, name, signature, file_path, kind
+       FROM symbols_fts
+       WHERE symbols_fts MATCH ?
+       LIMIT ?`,
+      [query, limit]
+    );
+    return rows.map((row) => ({
+      symbolId: String(row["symbol_id"]),
+      name: String(row["name"]),
+      signature: String(row["signature"]),
+      filePath: String(row["file_path"]),
+      kind: String(row["kind"]),
+    }));
+  }
+
   getCounts(): RepositoryCounts {
     const db = this.connection.getDatabase();
     const countOf = (table: string): number => {
-      const row = db.get(`SELECT COUNT(*) AS cnt FROM ${table}`);
-      return Number(row?.["cnt"] ?? 0);
+      const rows = db.all(`SELECT COUNT(*) AS cnt FROM ${table}`);
+      return Number(rows[0]?.["cnt"] ?? 0);
     };
     return {
       workspaces: countOf("workspaces"),
@@ -319,7 +367,11 @@ export class HiveIndexRepository {
       this.finalized = true;
       for (const stmt of Object.values(this.stmts)) {
         if (!stmt.isFinalized) {
-          stmt.finalize();
+          try {
+            stmt.finalize();
+          } catch {
+            // Continue finalizing remaining statements.
+          }
         }
       }
     }
@@ -414,6 +466,16 @@ export class HiveIndexRepository {
       ]);
     }
   }
+}
+
+// node-sqlite3-wasm Statement.get() abandons its internal generator before SQLITE_DONE,
+// leaving a shared lock open; draining via .all() releases the lock immediately.
+function queryOne(
+  stmt: Statement,
+  values: Parameters<Statement["all"]>[0]
+): Record<string, unknown> | null {
+  const rows = stmt.all(values);
+  return (rows[0] as Record<string, unknown> | undefined) ?? null;
 }
 
 function mapFileRow(row: Record<string, unknown>): StoredFileRecord {

@@ -120,15 +120,15 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
 ];
 
 export function getAppliedSchemaVersion(db: Database): number {
-  const tableCheck = db.get(
+  const tableRows = db.all(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
   );
-  if (tableCheck === null) {
+  if (tableRows.length === 0) {
     return 0;
   }
 
-  const row = db.get("SELECT MAX(version) AS max_version FROM schema_migrations");
-  const raw = row?.["max_version"];
+  const rows = db.all("SELECT MAX(version) AS max_version FROM schema_migrations");
+  const raw = rows[0]?.["max_version"];
   return typeof raw === "number" ? raw : 0;
 }
 

@@ -154,6 +154,8 @@ export class PersistentIndexer {
   private readonly repository: HiveIndexRepository;
   private readonly parserService: CodeParserService;
   private readonly logger: Logger;
+  private writeQueue: Promise<unknown> = Promise.resolve();
+  private shutdownRequested = false;
 
   constructor(options: {
     readonly repository: HiveIndexRepository;
@@ -165,12 +167,51 @@ export class PersistentIndexer {
     this.logger = options.logger.child("indexer");
   }
 
-  async syncWorkspace(
+  requestShutdown(): void {
+    this.shutdownRequested = true;
+  }
+
+  isShuttingDown(): boolean {
+    return this.shutdownRequested;
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.writeQueue.catch(() => undefined);
+  }
+
+  private enqueueExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(task, task);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  syncWorkspace(
+    roots: readonly WorkspaceRoot[],
+    discoveredFiles: readonly WorkspaceFileRecord[]
+  ): Promise<IncrementalIndexStats> {
+    return this.enqueueExclusive(() => this.syncWorkspaceInternal(roots, discoveredFiles));
+  }
+
+  private async syncWorkspaceInternal(
     roots: readonly WorkspaceRoot[],
     discoveredFiles: readonly WorkspaceFileRecord[]
   ): Promise<IncrementalIndexStats> {
     const startMs = Date.now();
     const now = new Date().toISOString();
+
+    if (this.shutdownRequested || this.repository.isClosed()) {
+      if (this.shutdownRequested && !this.repository.isClosed()) {
+        this.repository.setMetadata({
+          last_indexed_at: now,
+          last_run_status: "interrupted",
+          last_run_duration_ms: String(Date.now() - startMs),
+        });
+      }
+      return emptyStats(Date.now() - startMs);
+    }
 
     if (roots.length === 0) {
       this.repository.setMetadata({
@@ -241,6 +282,9 @@ export class PersistentIndexer {
     };
 
     for (const file of discoveredFiles) {
+      if (this.shutdownRequested || this.repository.isClosed()) {
+        break;
+      }
       filesEvaluated += 1;
       const ws = storedWorkspacesByRootId.get(file.rootId);
       if (ws === undefined) {
@@ -291,6 +335,10 @@ export class PersistentIndexer {
         sourceText,
       });
 
+      if (this.shutdownRequested || this.repository.isClosed()) {
+        break;
+      }
+
       const fileId = existing?.id ?? createStableId(["file", ws.id, normalizedPath]);
       const artifacts = buildArtifactsFromParseResult({
         fileId,
@@ -320,14 +368,20 @@ export class PersistentIndexer {
     flushBatch();
 
     const durationMs = Math.max(0, Date.now() - startMs);
-    const counts = this.repository.getCounts();
-    this.repository.setMetadata({
-      last_indexed_at: now,
-      last_run_status: errors.length > 0 ? "completed_with_read_errors" : "ok",
-      last_run_duration_ms: String(durationMs),
-      total_files_indexed: String(counts.files),
-      total_symbols_indexed: String(counts.symbols),
-    });
+    if (!this.repository.isClosed()) {
+      const counts = this.repository.getCounts();
+      this.repository.setMetadata({
+        last_indexed_at: now,
+        last_run_status: this.shutdownRequested
+          ? "interrupted"
+          : errors.length > 0
+            ? "completed_with_read_errors"
+            : "ok",
+        last_run_duration_ms: String(durationMs),
+        total_files_indexed: String(counts.files),
+        total_symbols_indexed: String(counts.symbols),
+      });
+    }
 
     this.logger.info("Persistent workspace indexing complete", {
       filesEvaluated,
@@ -355,7 +409,17 @@ export class PersistentIndexer {
     };
   }
 
-  async applyWatchEvents(
+  applyWatchEvents(
+    events: readonly WorkspaceWatchEvent[],
+    roots: readonly WorkspaceRoot[],
+    scannerSettings: ScannerSettings
+  ): Promise<IncrementalIndexStats> {
+    return this.enqueueExclusive(() =>
+      this.applyWatchEventsInternal(events, roots, scannerSettings)
+    );
+  }
+
+  private async applyWatchEventsInternal(
     events: readonly WorkspaceWatchEvent[],
     roots: readonly WorkspaceRoot[],
     scannerSettings: ScannerSettings
@@ -363,6 +427,17 @@ export class PersistentIndexer {
     const startMs = Date.now();
     const now = new Date().toISOString();
     const filter = createFileFilter(scannerSettings);
+
+    if (this.shutdownRequested || this.repository.isClosed()) {
+      if (this.shutdownRequested && !this.repository.isClosed()) {
+        this.repository.setMetadata({
+          last_indexed_at: now,
+          last_run_status: "interrupted",
+          last_run_duration_ms: String(Date.now() - startMs),
+        });
+      }
+      return emptyStats(Date.now() - startMs);
+    }
 
     let filesEvaluated = 0;
     let filesIndexed = 0;
@@ -376,6 +451,9 @@ export class PersistentIndexer {
     const errors: { path: string; message: string }[] = [];
 
     for (const event of events) {
+      if (this.shutdownRequested || this.repository.isClosed()) {
+        break;
+      }
       filesEvaluated += 1;
       const targetPath = path.resolve(event.path);
 
@@ -500,14 +578,20 @@ export class PersistentIndexer {
     }
 
     const durationMs = Math.max(0, Date.now() - startMs);
-    const counts = this.repository.getCounts();
-    this.repository.setMetadata({
-      last_indexed_at: now,
-      last_run_status: errors.length > 0 ? "completed_with_read_errors" : "ok",
-      last_run_duration_ms: String(durationMs),
-      total_files_indexed: String(counts.files),
-      total_symbols_indexed: String(counts.symbols),
-    });
+    if (!this.repository.isClosed()) {
+      const counts = this.repository.getCounts();
+      this.repository.setMetadata({
+        last_indexed_at: now,
+        last_run_status: this.shutdownRequested
+          ? "interrupted"
+          : errors.length > 0
+            ? "completed_with_read_errors"
+            : "ok",
+        last_run_duration_ms: String(durationMs),
+        total_files_indexed: String(counts.files),
+        total_symbols_indexed: String(counts.symbols),
+      });
+    }
 
     return {
       filesEvaluated,
@@ -524,6 +608,23 @@ export class PersistentIndexer {
       errors,
     };
   }
+}
+
+function emptyStats(durationMs: number): IncrementalIndexStats {
+  return {
+    filesEvaluated: 0,
+    filesIndexed: 0,
+    filesSkippedUnchanged: 0,
+    filesSkippedSameHash: 0,
+    filesDeleted: 0,
+    filesRenamed: 0,
+    symbolsStored: 0,
+    importsStored: 0,
+    exportsStored: 0,
+    relationshipsStored: 0,
+    durationMs,
+    errors: [],
+  };
 }
 
 function findOwningRoot(
