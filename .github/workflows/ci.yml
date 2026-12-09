@@ -8,7 +8,12 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
@@ -34,3 +39,6 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - name: Verify packaged extension bundle
+        run: npm run verify:bundle

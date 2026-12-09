@@ -1,19 +1,20 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 03 — SQLite Persistent Indexing** (Completed and verified)
+- **Phases 00–03 Hardened & Verified** (Ready for Phase 04 — Local Search and Retrieval Engine)
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
-- **Phase 01**: Workspace discovery, language detection, sensitive/binary/oversized filtering, incremental stat reuse, cancellation/progress, debounced watchers, and `ScanScheduler`.
-- **Phase 02**: Tree-sitter WASM syntax parsing (`web-tree-sitter@0.25.10` + `@vscode/tree-sitter-wasm@0.3.1`) with JS/JSX/TS/TSX, Java, and Python adapters, error recovery, and incremental parsing.
+- **Phase 01**: Workspace discovery (`O(1)` directory queue, single-root & multi-root, Windows drive-letter path normalization), language detection, sensitive/binary/oversized filtering, incremental stat reuse, cancellation/progress, debounced watchers, and `ScanScheduler`.
+- **Phase 02**: Tree-sitter WASM syntax parsing (`web-tree-sitter@0.25.10` + `@vscode/tree-sitter-wasm@0.3.1`, CommonJS bundling fix via `tree-sitter.cjs` alias in `esbuild.config.mjs`) with JS/JSX/TS/TSX, Java, and Python adapters, error recovery, incremental `tree.edit` parsing, bounded LRU tree cache (`maxCachedTrees = 128`), and structured extraction of import bindings, export bindings, heritage (`extends`/`implements`), and call/constructor references.
 - **Phase 03**: Persistent incremental SQLite index in `src/storage/`:
-  - File-backed WASM SQLite via `node-sqlite3-wasm@0.8.61` (with `ENABLE_FTS5` verified) and `dist/node-sqlite3-wasm.wasm` copied by `esbuild.config.mjs`.
-  - Versioned schema (`v1`, `src/storage/migrations.ts`) covering `schema_migrations`, `workspaces`, `files`, `symbols`, `imports`, `exports`, `relationships`, `indexing_metadata`, and `symbols_fts` (FTS5).
-  - Managed connection & fault handling (`src/storage/sqliteDatabase.ts`): PRAGMA tuning, `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transaction wrapper, pre-migration backups, `quick_check(1)` corruption quarantine + `.bak` restoration, and explicit lock/schema error propagation.
-  - Prepared-statement repository (`src/storage/hiveIndexRepository.ts`) with batch inserts, `ON DELETE CASCADE` foreign keys, and duplicate-free transactional file replacement.
-  - Incremental indexer (`src/storage/persistentIndexer.ts`) using `sizeBytes` + `mtimeMs` fast-path and SHA-256 `content_hash` verification to skip unchanged files across restarts, handle renames/deletions cleanly, and keep `indexing_metadata` accurate.
-  - Wired into `src/extension.ts` using VS Code per-workspace `context.storageUri` (`hive-index.sqlite`).
+  - File-backed WASM SQLite (`node-sqlite3-wasm@0.8.61`, `ENABLE_FTS5`), with `DELETE` journal mode verified and lock-safe `queryOne` draining (fixing `Statement.get()` shared-lock leak in `node-sqlite3-wasm`).
+  - Versioned schema (`LATEST_SCHEMA_VERSION = 2`) covering `schema_migrations`, `workspaces`, `files`, `symbols`, `imports`, `exports`, `symbol_references`, `relationships` (with `target_file_id`, `resolution_status`, `confidence`, `start_line`, `start_column`), `indexing_metadata`, and `symbols_fts` (FTS5).
+  - Managed connection & fault recovery (`src/storage/sqliteDatabase.ts`): PRAGMA tuning, `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions, verified `.bak` backups, `quick_check(1)` corruption quarantine + restoration, write serialization mutex, and graceful shutdown/interruption handling (`deactivate()` drain).
+  - `CrossFileResolver` (`src/storage/crossFileResolver.ts`): Conservative cross-file import, re-export, inheritance, and call resolution across TS/JS/JSX/TSX, Python, and Java with `confirmed`, `ambiguous`, and `unresolved` confidence tracking and incremental dependent re-resolution without re-parsing untouched files.
+- **Documentation & CI Hardening**:
+  - Replaced placeholder `README.md` with complete product, architecture, command/setting, setup, and limitation documentation.
+  - Added `windows-latest` + `ubuntu-latest` CI matrix and `npm run verify:bundle` packaged extension smoke test (`scripts/verify-packaged-bundle.mjs`).
 
 ## Existing Architecture
 ```text
@@ -22,59 +23,42 @@ src/
 ├── config/             # Pure settings schema, defaults & normalization
 ├── logging/            # Structured logger, error types & sink abstraction
 ├── core/               # Pure domain services (HiveService, MessageRouter)
-├── workspace/          # Workspace discovery, filtering, language detection, metadata, watching, scheduling
-├── parser/             # WASM Tree-sitter runtime, language adapters, symbol extraction, incremental parsing
-├── storage/            # SQLite connection, migrations, prepared-statement repository, incremental indexer
-│   ├── hiveIndexRepository.ts
-│   ├── migrations.ts
-│   ├── persistentIndexer.ts
-│   ├── sqliteDatabase.ts
-│   └── types.ts
+├── workspace/          # Workspace discovery, path normalization, filtering, language detection, metadata, watching, scheduling
+├── parser/             # WASM Tree-sitter runtime, language adapters, structured imports/exports/references, LRU cache
+├── storage/            # SQLite connection, v1->v2 migrations, repository, incremental indexer, CrossFileResolver
 ├── extension/          # VS Code API adapters (commands, settings, OutputChannel, FileSystemWatcher, WebviewViewProvider)
-├── extension.ts        # Thin VS Code activation/deactivation entry point
+├── extension.ts        # Thin VS Code activation/deactivation entry point with async shutdown drain
 └── webview/            # React 19 + Tailwind CSS sidebar UI
 ```
 
-## Database Dependency & PRAGMA Evaluation
-- **`node-sqlite3-wasm@0.8.61`** (MIT, zero external runtime dependencies): Chosen over `better-sqlite3` (native `.node` addon blocked by Windows Application Control `ERR_DLOPEN_FAILED` and Electron ABI coupling), `node:sqlite` (unavailable in VS Code `^1.90.0` Node 20 host), and `sql.js` (in-memory without true file-backed VFS).
-- **Verified PRAGMA behavior on `node-sqlite3-wasm`**:
-  - `PRAGMA foreign_keys = ON`: Supported and enabled (`1`).
-  - `PRAGMA busy_timeout = 5000`: Supported (`timeout: 5000`).
-  - `PRAGMA synchronous = NORMAL`: Supported.
-  - `PRAGMA temp_store = MEMORY`: Supported.
-  - `PRAGMA journal_mode = WAL`: Attempted, but `node-sqlite3-wasm`'s Node fd VFS lacks `-shm` mmap support and retains `journal_mode = 'delete'`.
-  - `FTS5`: Compiled and verified (`sqlite_compileoption_used('ENABLE_FTS5') = 1`).
-
 ## Important Files
-- `src/storage/migrations.ts`: Versioned DDL schema (`LATEST_SCHEMA_VERSION = 1`) and transactional migration runner.
-- `src/storage/sqliteDatabase.ts`: Managed SQLite lifecycle, integrity checks, backups, corruption recovery, PRAGMA tuning.
-- `src/storage/hiveIndexRepository.ts`: Prepared statements, batch inserts, FTS5 sync, cascade cleanup.
-- `src/storage/persistentIndexer.ts`: SHA-256 content-hash incremental indexing and watch-event reconciliation.
-- `esbuild.config.mjs`: Copies `node-sqlite3-wasm.wasm` beside `dist/extension.js`.
-
-## Tests & Measured Indexing Performance
-- `tests/storage/sqliteDatabase.test.ts` (`4` tests): Schema v1 + PRAGMAs + FTS5 + transaction rollback + FK enforcement, schema migrations (v1->v2, newer-version rejection, failed migration rollback), database corruption quarantine + backup recovery, and locked-database error surfacing.
-- `tests/storage/persistentIndexer.test.ts` (`2` tests): Full lifecycle (initial indexing, DB close/reopen persistence across simulated VS Code restart, SHA-256 same-content hash skip, modification stale-symbol cleanup, rename reconciliation, deletion cleanup, duplicate event resilience, empty workspace, and 50-file benchmark).
-- **Measured Benchmark** (`tests/storage/persistentIndexer.test.ts` on 50 TypeScript files):
-  - 50-file cold index: `51ms`
-  - 50-file warm unchanged sync: `3ms`
-- Full suite: `14` test files, `45` tests passing.
+- `src/storage/migrations.ts`: Schema v1 + v2 (`cross_file_relationships_v2`) and transactional migration runner.
+- `src/storage/sqliteDatabase.ts`: Managed SQLite lifecycle, integrity checks, verified backups, corruption recovery, PRAGMA tuning.
+- `src/storage/hiveIndexRepository.ts`: Prepared statements, lock-safe `queryOne`, batch writes, FTS5 sync, cascade cleanup.
+- `src/storage/crossFileResolver.ts`: Multi-language module/symbol resolution with `confirmed`/`ambiguous`/`unresolved` states.
+- `src/storage/persistentIndexer.ts`: Write-serialized SHA-256 incremental indexing and shutdown-safe reconciliation.
+- `esbuild.config.mjs`: Bundles extension (`tree-sitter.cjs` alias) and Webview, copies WASM assets to `dist/`.
+- `scripts/verify-packaged-bundle.mjs`: Packaged `dist/extension.js` runtime smoke verification.
+- `README.md`: Developer and architecture documentation.
+- `.github/workflows/ci.yml`: Ubuntu + Windows CI pipeline.
 
 ## Commands to Build and Test
 - `npm install`: Install dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest unit and integration tests.
+- `npm test`: Run Vitest unit, integration, concurrency, cross-file, and Windows path tests.
 - `npm run build`: Build production extension bundle, Webview bundle, Tailwind CSS, and copy WASM assets into `dist/`.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM grammars, and SQLite persistence.
 
 ## Known Issues & Limitations
-- `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` mode because its WASM VFS does not implement `-shm` shared memory; multi-process concurrent writers are serialized via `busy_timeout` and `BEGIN IMMEDIATE` rather than WAL concurrent readers.
-- Cross-file semantic call/reference edges are not yet resolved (`relationships` currently records intra-file `contains` symbol hierarchy; `imports` and `exports` tables store module edges for future retrieval).
-- Retrieval queries, Ripgrep text search, embeddings, agents, and voice remain deferred to future phases.
+- `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support; concurrency relies on `busy_timeout`, drained statement queries, and serialized writes.
+- Cross-file resolution handles static imports, barrel re-exports, inheritance, and direct/namespace/static calls; dynamic runtime dispatch and local variable type inference remain `unresolved` until future VS Code LSP integration.
+- Live VS Code Electron GUI launch is not automated in CI; extension host integration uses `tests/mocks/vscode.ts` plus real `dist/extension.js` bundle execution via `scripts/verify-packaged-bundle.mjs`.
+- Search retrieval (Ripgrep), local inference (Ollama), agent orchestration (Google ADK), and voice processing remain deferred to Phase 04+.
 
 ## Next Phase
-- **Phase 04**: Local search & retrieval engine (Ripgrep + FTS5 + structural context assembly — scope to be defined at Phase 04 kickoff).
+- **Phase 04**: Local Search & Retrieval Engine (Ripgrep + FTS5 + structural context assembly — scope to be defined at Phase 04 kickoff).
 
 ## Outstanding Decisions
 - Confirm Ripgrep binary distribution strategy (`@vscode/ripgrep` vs system `rg`) for Phase 04.
-- Confirm whether FTS5 should index normalized snake_case / camelCase tokens via a custom tokenizer or query-time splitting in Phase 04.
+- Confirm whether FTS5 symbol search should split camelCase/snake_case tokens at query time or index time in Phase 04.
