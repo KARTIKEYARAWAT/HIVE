@@ -2,7 +2,7 @@ import path from "node:path";
 import type { DiscoveredFilePreview, SupportedLanguage, WorkspaceScanSummary } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import { NONE_CANCELLATION_TOKEN } from "./cancellation.js";
-import { createFileFilter, toPosixPath } from "./fileFilter.js";
+import { createFileFilter, normalizeFsPath, toPosixPath } from "./fileFilter.js";
 import {
   inspectEligibleFileMetadata,
   nodeFileSystemAdapter,
@@ -171,18 +171,20 @@ export async function discoverWorkspaceFiles(
       break;
     }
 
-    const resolvedRoot = path.resolve(root.rootPath);
+    const resolvedRoot = normalizeFsPath(root.rootPath);
     const dirQueue: string[] = [resolvedRoot];
+    let dirQueueIndex = 0;
     const visitedDirs = new Set<string>();
 
     emitProgress("scanning", root.name, `Scanning ${root.name}...`);
 
-    while (dirQueue.length > 0) {
+    while (dirQueueIndex < dirQueue.length) {
       if (token.isCancellationRequested) {
         break;
       }
 
-      const currentDir = dirQueue.shift();
+      const currentDir = dirQueue[dirQueueIndex];
+      dirQueueIndex += 1;
       if (currentDir === undefined || visitedDirs.has(currentDir)) {
         continue;
       }

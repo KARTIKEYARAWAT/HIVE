@@ -24,18 +24,27 @@ export interface FileParseTarget {
  * Syntax-aware Tree-sitter parsing service supporting multi-language symbol extraction,
  * syntax error diagnostics, and incremental re-parsing of edited files.
  */
+const DEFAULT_MAX_CACHED_TREES = 128;
+
 export class CodeParserService {
   private readonly runtime: TreeSitterRuntime;
   private readonly logger: Logger;
+  private readonly maxCachedTrees: number;
   private readonly cache = new Map<string, CachedParseEntry>();
 
   constructor(options: {
     readonly logger: Logger;
     readonly assetPaths?: WasmAssetPaths;
     readonly runtime?: TreeSitterRuntime;
+    readonly maxCachedTrees?: number;
   }) {
     this.logger = options.logger.child("parser");
     this.runtime = options.runtime ?? new TreeSitterRuntime(options.assetPaths);
+    this.maxCachedTrees = Math.max(1, options.maxCachedTrees ?? DEFAULT_MAX_CACHED_TREES);
+  }
+
+  getCachedTreeCount(): number {
+    return this.cache.size;
   }
 
   async parseText(options: {
@@ -49,6 +58,9 @@ export class CodeParserService {
 
     const existing = this.cache.get(filePath);
     if (existing !== undefined && existing.language === language && existing.sourceText === sourceText) {
+      // Refresh LRU insertion order.
+      this.cache.delete(filePath);
+      this.cache.set(filePath, existing);
       return existing.result;
     }
 
@@ -136,6 +148,16 @@ export class CodeParserService {
         tree: newTree,
         result,
       });
+
+      while (this.cache.size > this.maxCachedTrees) {
+        const oldestKey = this.cache.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        const evicted = this.cache.get(oldestKey);
+        evicted?.tree.delete();
+        this.cache.delete(oldestKey);
+      }
 
       return result;
     } catch (error) {

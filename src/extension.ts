@@ -22,6 +22,8 @@ import { openManagedSqliteDatabase } from "./storage/sqliteDatabase.js";
 import { WorkspaceWatchCoordinator } from "./workspace/fileWatcher.js";
 import { ScanScheduler } from "./workspace/scanScheduler.js";
 
+let activeShutdownDrain: (() => Promise<void>) | undefined;
+
 /**
  * VS Code extension entry point. Wires host adapters, workspace scanner,
  * Tree-sitter parser, SQLite persistent index, Webview provider, and commands.
@@ -162,6 +164,21 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  let disposed = false;
+  const shutdownSync = async (): Promise<void> => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    scanScheduler.cancelActiveScan();
+    persistentIndexer?.requestShutdown();
+    await persistentIndexer?.waitForIdle();
+    await syncChain.catch(() => undefined);
+    parserService.dispose();
+    repository?.close();
+  };
+  activeShutdownDrain = shutdownSync;
+
   context.subscriptions.push(
     registerVscodeWorkspaceWatcher(watchCoordinator, logger),
     onDidChangeHiveSettings((updatedSettings) => {
@@ -174,9 +191,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     {
       dispose: () => {
-        scanScheduler.cancelActiveScan();
-        parserService.dispose();
-        repository?.close();
+        void shutdownSync();
       },
     }
   );
@@ -191,6 +206,10 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 }
 
-export function deactivate(): void {
-  // Subscriptions are disposed automatically via ExtensionContext.
+export async function deactivate(): Promise<void> {
+  if (activeShutdownDrain !== undefined) {
+    const drain = activeShutdownDrain;
+    activeShutdownDrain = undefined;
+    await drain();
+  }
 }

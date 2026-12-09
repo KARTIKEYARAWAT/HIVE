@@ -117,6 +117,6 @@ describe("HIVE VS Code extension integration", () => {
     for (const sub of context.subscriptions) {
       sub.dispose();
     }
-    deactivate();
+    await deactivate();
   });
 });

@@ -5,7 +5,7 @@ import type { ScannerSettings, SupportedLanguage } from "../contracts/messages.j
 import type { Logger } from "../logging/logger.js";
 import type { CodeParserService } from "../parser/codeParserService.js";
 import type { CodeSymbol, ParseResult } from "../parser/types.js";
-import { createFileFilter, toPosixPath } from "../workspace/fileFilter.js";
+import { createFileFilter, normalizeFsPath, toPosixPath } from "../workspace/fileFilter.js";
 import { detectLanguage } from "../workspace/languageDetector.js";
 import type { WorkspaceFileRecord, WorkspaceRoot, WorkspaceWatchEvent } from "../workspace/types.js";
 import { CrossFileResolver } from "./crossFileResolver.js";
@@ -294,7 +294,7 @@ export class PersistentIndexer {
 
     const storedWorkspacesByRootId = new Map<string, StoredWorkspaceRecord>();
     for (const root of roots) {
-      const normalizedRootPath = path.resolve(root.rootPath);
+      const normalizedRootPath = normalizeFsPath(root.rootPath);
       const ws = this.repository.upsertWorkspace({
         id: createStableId(["workspace", normalizedRootPath]),
         name: root.name,
@@ -305,13 +305,13 @@ export class PersistentIndexer {
       storedWorkspacesByRootId.set(root.id, ws);
     }
 
-    const discoveredPathSet = new Set(discoveredFiles.map((f) => path.resolve(f.absolutePath)));
+    const discoveredPathSet = new Set(discoveredFiles.map((f) => normalizeFsPath(f.absolutePath)));
     const pathsToDelete: string[] = [];
     const deletedFileIds: string[] = [];
     for (const ws of storedWorkspacesByRootId.values()) {
       const storedFiles = this.repository.getFilesByWorkspace(ws.id);
       for (const stored of storedFiles) {
-        if (!discoveredPathSet.has(path.resolve(stored.path))) {
+        if (!discoveredPathSet.has(normalizeFsPath(stored.path))) {
           pathsToDelete.push(stored.path);
           deletedFileIds.push(stored.id);
           this.parserService.invalidateFile(stored.path);
@@ -350,7 +350,7 @@ export class PersistentIndexer {
         continue;
       }
 
-      const normalizedPath = path.resolve(file.absolutePath);
+      const normalizedPath = normalizeFsPath(file.absolutePath);
       const existing = this.repository.getFileByPath(normalizedPath);
 
       if (
@@ -516,7 +516,7 @@ export class PersistentIndexer {
         break;
       }
       filesEvaluated += 1;
-      const targetPath = path.resolve(event.path);
+      const targetPath = normalizeFsPath(event.path);
 
       if (event.type === "deleted") {
         const existingDel = this.repository.getFileByPath(targetPath);
@@ -532,7 +532,7 @@ export class PersistentIndexer {
 
       const oldPath =
         event.type === "renamed" && event.oldPath !== undefined
-          ? path.resolve(event.oldPath)
+          ? normalizeFsPath(event.oldPath)
           : undefined;
 
       if (oldPath !== undefined) {
@@ -551,7 +551,7 @@ export class PersistentIndexer {
         continue;
       }
 
-      const normalizedRoot = path.resolve(ownerRoot.rootPath);
+      const normalizedRoot = normalizeFsPath(ownerRoot.rootPath);
       const relativePath = toPosixPath(path.relative(normalizedRoot, targetPath));
       const preCheck = filter.evaluateFilePreStat(relativePath);
       if (!preCheck.eligible) {
@@ -706,9 +706,10 @@ function findOwningRoot(
   targetPath: string,
   roots: readonly WorkspaceRoot[]
 ): WorkspaceRoot | undefined {
+  const normalizedTarget = normalizeFsPath(targetPath);
   for (const root of roots) {
-    const resolvedRoot = path.resolve(root.rootPath);
-    const rel = path.relative(resolvedRoot, targetPath);
+    const resolvedRoot = normalizeFsPath(root.rootPath);
+    const rel = path.relative(resolvedRoot, normalizedTarget);
     if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
       return root;
     }

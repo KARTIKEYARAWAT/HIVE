@@ -2,7 +2,7 @@ import path from "node:path";
 import type { ScannerSettings, WorkspaceScanSummary } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import { ScanCancellationTokenSource } from "./cancellation.js";
-import { createFileFilter, toPosixPath } from "./fileFilter.js";
+import { createFileFilter, normalizeFsPath, toPosixPath } from "./fileFilter.js";
 import {
   inspectEligibleFileMetadata,
   nodeFileSystemAdapter,
@@ -123,24 +123,26 @@ export class ScanScheduler {
 
     for (const event of events) {
       if (event.type === "deleted") {
-        this.fileIndex.delete(path.resolve(event.path));
+        this.fileIndex.delete(normalizeFsPath(event.path));
         continue;
       }
 
       if (event.type === "renamed") {
         if (event.oldPath !== undefined) {
-          this.fileIndex.delete(path.resolve(event.oldPath));
+          this.fileIndex.delete(normalizeFsPath(event.oldPath));
         }
       }
 
-      const targetPath = path.resolve(event.path);
+      const targetPath = normalizeFsPath(event.path);
       const ownerRoot = findOwningRoot(targetPath, roots);
       if (ownerRoot === undefined) {
         this.fileIndex.delete(targetPath);
         continue;
       }
 
-      const relativePath = toPosixPath(path.relative(path.resolve(ownerRoot.rootPath), targetPath));
+      const relativePath = toPosixPath(
+        path.relative(normalizeFsPath(ownerRoot.rootPath), targetPath)
+      );
       if (hasExcludedAncestor(relativePath, filter)) {
         this.fileIndex.delete(targetPath);
         filesExcluded += 1;
@@ -277,9 +279,10 @@ function findOwningRoot(
   targetPath: string,
   roots: readonly WorkspaceRoot[]
 ): WorkspaceRoot | undefined {
+  const normalizedTarget = normalizeFsPath(targetPath);
   for (const root of roots) {
-    const resolvedRoot = path.resolve(root.rootPath);
-    const rel = path.relative(resolvedRoot, targetPath);
+    const resolvedRoot = normalizeFsPath(root.rootPath);
+    const rel = path.relative(resolvedRoot, normalizedTarget);
     if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
       return root;
     }

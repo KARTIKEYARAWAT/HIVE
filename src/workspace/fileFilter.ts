@@ -110,6 +110,24 @@ export function toPosixPath(inputPath: string): string {
   return inputPath.replace(/\\/g, "/");
 }
 
+/**
+ * Resolves a filesystem path and normalizes Windows drive letters to uppercase
+ * so paths from VS Code URIs and Node fs APIs share identical keys.
+ */
+export function normalizeFsPath(inputPath: string): string {
+  const resolved = path.resolve(inputPath);
+  if (process.platform === "win32" && /^[a-z]:/.test(resolved)) {
+    return `${resolved[0]?.toUpperCase() ?? ""}${resolved.slice(1)}`;
+  }
+  return resolved;
+}
+
+export function isPathEqual(a: string, b: string): boolean {
+  const na = normalizeFsPath(a);
+  const nb = normalizeFsPath(b);
+  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
 function escapeRegexChar(ch: string): string {
   return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

@@ -5,7 +5,9 @@ export {
   containsBinaryBytes,
   createFileFilter,
   isBinaryExtension,
+  isPathEqual,
   isSensitiveRelativePath,
+  normalizeFsPath,
   toPosixPath,
 } from "./fileFilter.js";
 export {
