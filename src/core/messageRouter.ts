@@ -4,6 +4,7 @@ import {
   type BridgeCommandId,
   type DiagnosticEvent,
   type ExtensionToWebviewMessage,
+  type RetrievalSearchResponse,
   type ScanState,
   type WebviewToExtensionMessage,
 } from "../contracts/messages.js";
@@ -23,6 +24,14 @@ export interface ScanBridgeActions {
   cancelScan(): boolean;
 }
 
+export interface RetrievalBridgeActions {
+  search(options: {
+    readonly query: string;
+    readonly maxResults?: number;
+    readonly maxTokens?: number;
+  }): Promise<RetrievalSearchResponse>;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -39,6 +48,7 @@ export class MessageRouter {
   private readonly hiveService: HiveService;
   private readonly commandExecutor: CommandExecutor;
   private readonly scanActions: ScanBridgeActions | undefined;
+  private readonly retrievalActions: RetrievalBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -46,11 +56,13 @@ export class MessageRouter {
     hiveService: HiveService;
     commandExecutor: CommandExecutor;
     scanActions?: ScanBridgeActions;
+    retrievalActions?: RetrievalBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
     this.commandExecutor = options.commandExecutor;
     this.scanActions = options.scanActions;
+    this.retrievalActions = options.retrievalActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -184,6 +196,25 @@ export class MessageRouter {
           );
         }
         return;
+
+      case "retrieval:search": {
+        if (this.retrievalActions === undefined) {
+          await this.sendDiagnosticEvent(
+            transport,
+            "warn",
+            "extension",
+            "Hybrid retrieval is not configured."
+          );
+          return;
+        }
+        const response = await this.retrievalActions.search(message.payload);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "retrieval:result",
+          payload: response,
+        });
+        return;
+      }
 
       case "diagnostics:ping":
         this.logger.debug("Received diagnostics ping", { nonce: message.payload.nonce });

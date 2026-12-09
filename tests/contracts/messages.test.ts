@@ -34,6 +34,21 @@ describe("parseWebviewMessage", () => {
       ok: true,
       message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" },
     });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "retrieval:search",
+        payload: { query: "HiveService", maxResults: 5, maxTokens: 1000 },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "retrieval:search",
+        payload: { query: "HiveService", maxResults: 5, maxTokens: 1000 },
+      },
+    });
   });
 
   it("accepts valid diagnostics:ping and allowed command:execute messages", () => {
@@ -86,6 +101,13 @@ describe("parseWebviewMessage", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "command:execute",
         payload: { command: "workbench.action.terminal.new" },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "retrieval:search",
+        payload: { query: "   " },
       }).ok
     ).toBe(false);
   });

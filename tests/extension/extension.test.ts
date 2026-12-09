@@ -48,6 +48,7 @@ describe("HIVE VS Code extension integration", () => {
     expect(__mockState.registeredCommands.has("hive.openSettings")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.scanWorkspace")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.cancelScan")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.searchCode")).toBe(true);
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith("**/*");
 
     // Resolve WebviewView

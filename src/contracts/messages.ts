@@ -78,6 +78,27 @@ export interface DiagnosticEvent {
   readonly message: string;
 }
 
+export interface RetrievalEvidenceItem {
+  readonly relativePath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly symbolName: string | null;
+  readonly method: string;
+  readonly score: number;
+  readonly rankingExplanation: string;
+  readonly snippet: string;
+}
+
+export interface RetrievalSearchResponse {
+  readonly query: string;
+  readonly intent: string;
+  readonly insufficientEvidence: boolean;
+  readonly insufficiencyReason: string | null;
+  readonly totalTokens: number;
+  readonly durationMs: number;
+  readonly evidence: readonly RetrievalEvidenceItem[];
+}
+
 export type BridgeCommandId = "hive.openSettings" | "hive.showLogs";
 
 export type WebviewToExtensionMessage =
@@ -96,6 +117,15 @@ export type WebviewToExtensionMessage =
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "workspace:cancelScan";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "retrieval:search";
+      readonly payload: {
+        readonly query: string;
+        readonly maxResults?: number;
+        readonly maxTokens?: number;
+      };
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -133,6 +163,11 @@ export type ExtensionToWebviewMessage =
         readonly currentRoot: string | null;
         readonly message: string;
       };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "retrieval:result";
+      readonly payload: RetrievalSearchResponse;
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -214,6 +249,34 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
         message: { protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" },
       };
 
+    case "retrieval:search": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["query"] !== "string" || payload["query"].trim() === "") {
+        return { ok: false, reason: "retrieval:search requires a non-empty string payload.query." };
+      }
+      const maxResults =
+        typeof payload["maxResults"] === "number" && Number.isFinite(payload["maxResults"])
+          ? Math.max(1, Math.min(25, Math.round(payload["maxResults"])))
+          : undefined;
+      const maxTokens =
+        typeof payload["maxTokens"] === "number" && Number.isFinite(payload["maxTokens"])
+          ? Math.max(128, Math.min(16000, Math.round(payload["maxTokens"])))
+          : undefined;
+
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "retrieval:search",
+          payload: {
+            query: payload["query"],
+            ...(maxResults !== undefined ? { maxResults } : {}),
+            ...(maxTokens !== undefined ? { maxTokens } : {}),
+          },
+        },
+      };
+    }
+
     case "diagnostics:ping": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["nonce"] !== "string" || payload["nonce"].trim() === "") {
@@ -266,6 +329,7 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
   return (
     type === "state:snapshot" ||
     type === "scan:progress" ||
+    type === "retrieval:result" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

@@ -16,6 +16,8 @@ import { registerVscodeWorkspaceWatcher } from "./extension/vscodeWorkspaceWatch
 import { createLogger } from "./logging/logger.js";
 import { CodeParserService } from "./parser/codeParserService.js";
 import { createDefaultWasmAssetPaths } from "./parser/treeSitterRuntime.js";
+import { HybridRetriever } from "./retrieval/hybridRetriever.js";
+import { resolveRipgrepBinary } from "./retrieval/ripgrepSearcher.js";
 import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
 import { PersistentIndexer } from "./storage/persistentIndexer.js";
 import { openManagedSqliteDatabase } from "./storage/sqliteDatabase.js";
@@ -128,6 +130,14 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  const retriever = new HybridRetriever({
+    getRoots: getVscodeWorkspaceRoots,
+    getScannerSettings: () => hiveService.getSettings().scanner,
+    getRepository: () => repository,
+    logger,
+    rgBinaryPath: resolveRipgrepBinary(path.join(context.extensionUri.fsPath, "dist")),
+  });
+
   const commandExecutor = createBridgeCommandExecutor({
     outputChannel,
     logger,
@@ -141,6 +151,32 @@ export function activate(context: vscode.ExtensionContext): void {
         await scanScheduler.scheduleScan("webview");
       },
       cancelScan: () => scanScheduler.cancelActiveScan(),
+    },
+    retrievalActions: {
+      search: async ({ query, maxResults, maxTokens }) => {
+        const result = await retriever.retrieve(query, {
+          ...(maxResults !== undefined ? { maxResults } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        });
+        return {
+          query: result.query.normalized,
+          intent: result.query.intent,
+          insufficientEvidence: result.insufficientEvidence,
+          insufficiencyReason: result.insufficiencyReason,
+          totalTokens: result.totalTokens,
+          durationMs: result.durationMs,
+          evidence: result.evidence.map((e) => ({
+            relativePath: e.relativePath,
+            startLine: e.startLine,
+            endLine: e.endLine,
+            symbolName: e.symbolName,
+            method: e.matchedMethods.join("+"),
+            score: e.score,
+            rankingExplanation: e.rankingExplanation,
+            snippet: e.snippet,
+          })),
+        };
+      },
     },
     logger,
   });
@@ -160,6 +196,7 @@ export function activate(context: vscode.ExtensionContext): void {
   registerHiveCommands(context, {
     viewProvider,
     scanScheduler,
+    retriever,
     outputChannel,
     logger,
   });

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import type { BridgeCommandId } from "../contracts/messages.js";
 import type { CommandExecutor } from "../core/messageRouter.js";
 import type { Logger } from "../logging/logger.js";
+import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
 import type { ScanScheduler } from "../workspace/scanScheduler.js";
 import { HIVE_SIDEBAR_VIEW_ID, type HiveViewProvider } from "./hiveViewProvider.js";
 
@@ -13,6 +14,7 @@ export interface BridgeCommandDependencies {
 export interface CommandDependencies extends BridgeCommandDependencies {
   readonly viewProvider: HiveViewProvider;
   readonly scanScheduler: ScanScheduler;
+  readonly retriever?: HybridRetriever;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -106,5 +108,31 @@ export function registerHiveCommands(
   register("hive.cancelScan", () => {
     const cancelled = deps.scanScheduler.cancelActiveScan();
     logger.info("Executed hive.cancelScan", { cancelled });
+  });
+
+  register("hive.searchCode", async () => {
+    if (deps.retriever === undefined) {
+      logger.warn("Executed hive.searchCode without configured retriever");
+      return;
+    }
+    const query =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Search symbols, file paths, dependencies, or code snippets",
+            placeHolder: "e.g. HiveService, src/storage/migrations.ts, calls parseWebviewMessage",
+          })
+        : undefined;
+    if (query === undefined || query.trim() === "") {
+      return;
+    }
+    const result = await deps.retriever.retrieve(query);
+    logger.info("Executed hive.searchCode", {
+      query: result.query.normalized,
+      intent: result.query.intent,
+      evidenceCount: result.evidence.length,
+      insufficientEvidence: result.insufficientEvidence,
+    });
+    deps.outputChannel.appendLine(result.formattedContext);
+    deps.outputChannel.show(true);
   });
 }

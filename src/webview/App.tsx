@@ -6,12 +6,14 @@ import {
   type DiagnosticEvent,
   type HiveSettings,
   type PlannedCapability,
+  type RetrievalSearchResponse,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
 import { CapabilitiesList } from "./components/CapabilitiesList.js";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
 import { Header, type ConnectionState } from "./components/Header.js";
 import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummaryCard.js";
+import { SearchCard } from "./components/SearchCard.js";
 import { WorkspaceCard } from "./components/WorkspaceCard.js";
 import { sendToExtension } from "./vscodeApi.js";
 
@@ -24,6 +26,8 @@ export function App(): JSX.Element {
   const [capabilities, setCapabilities] = useState<readonly PlannedCapability[]>([]);
   const [events, setEvents] = useState<readonly DiagnosticEvent[]>([]);
   const [liveProgress, setLiveProgress] = useState<LiveScanProgress | null>(null);
+  const [searchResult, setSearchResult] = useState<RetrievalSearchResponse | null>(null);
+  const [isSearching, setIsSearching] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [lastPingLatency, setLastPingLatency] = useState<string | null>(null);
 
@@ -52,6 +56,11 @@ export function App(): JSX.Element {
 
         case "scan:progress":
           setLiveProgress(data.payload);
+          return;
+
+        case "retrieval:result":
+          setIsSearching(false);
+          setSearchResult(data.payload);
           return;
 
         case "diagnostics:pong": {
@@ -108,6 +117,15 @@ export function App(): JSX.Element {
     sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "workspace:cancelScan" });
   }, []);
 
+  const handleSearch = useCallback((query: string) => {
+    setIsSearching(true);
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "retrieval:search",
+      payload: { query },
+    });
+  }, []);
+
   const handlePing = useCallback(() => {
     sendToExtension({
       protocolVersion: PROTOCOL_VERSION,
@@ -143,6 +161,12 @@ export function App(): JSX.Element {
         liveProgress={liveProgress}
         onScan={handleScan}
         onCancelScan={handleCancelScan}
+      />
+
+      <SearchCard
+        searchResult={searchResult}
+        isSearching={isSearching}
+        onSearch={handleSearch}
       />
 
       <CapabilitiesList capabilities={capabilities} />

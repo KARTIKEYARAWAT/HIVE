@@ -128,6 +128,50 @@ describe("HIVE Webview App", () => {
       })
     );
 
+    // Trigger code retrieval search and display retrieved evidence
+    fireEvent.change(screen.getByLabelText("Code retrieval query"), {
+      target: { value: "HiveService" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "retrieval:search",
+      payload: { query: "HiveService" },
+    });
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "retrieval:result",
+            payload: {
+              query: "HiveService",
+              intent: "symbol",
+              insufficientEvidence: false,
+              insufficiencyReason: null,
+              totalTokens: 25,
+              durationMs: 4,
+              evidence: [
+                {
+                  relativePath: "src/core/hiveService.ts",
+                  startLine: 10,
+                  endLine: 12,
+                  symbolName: "HiveService",
+                  method: "symbol_index+fts5",
+                  score: 1.25,
+                  rankingExplanation: 'Exact symbol match "HiveService"',
+                  snippet: "export class HiveService {}",
+                },
+              ],
+            },
+          },
+        })
+      );
+    });
+    expect(screen.getByText("src/core/hiveService.ts:L10-L12")).toBeTruthy();
+    expect(screen.getByText("export class HiveService {}")).toBeTruthy();
+
     // Handle protocol error banner
     act(() => {
       window.dispatchEvent(

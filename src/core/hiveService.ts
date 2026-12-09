@@ -12,7 +12,7 @@ export interface WorkspaceSnapshotProvider {
   getWorkspaceFolders(): readonly WorkspaceFolderSummary[];
 }
 
-export const PHASE_03_LABEL = "Phase 03 — SQLite Persistent Indexing";
+export const PHASE_04_LABEL = "Phase 04 — Hybrid Retrieval & Basic RAG";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -44,14 +44,15 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
     phase: "Phase 03",
     status: "active",
     description:
-      "Versioned SQLite + FTS5 schema, SHA-256 incremental indexing, transactional updates, and corruption recovery.",
+      "Versioned SQLite + FTS5 schema, SHA-256 incremental indexing, transactional updates, and cross-file resolution.",
   },
   {
-    id: "indexing",
-    name: "Search Retrieval",
-    phase: "Planned",
-    status: "planned",
-    description: "Ripgrep text search and hybrid symbol/FTS5 retrieval.",
+    id: "hybrid-retrieval",
+    name: "Hybrid Retrieval & RAG Context",
+    phase: "Phase 04",
+    status: "active",
+    description:
+      "Ripgrep, SQLite FTS5, Tree-sitter symbols, and relationship retrieval with token-aware context assembly.",
   },
   {
     id: "reasoning",
@@ -121,7 +122,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_03_LABEL,
+      phase: PHASE_04_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };
