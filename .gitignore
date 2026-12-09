@@ -1,0 +1,62 @@
+# Secrets, environment variables, and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*secret*.json
+secrets/
+
+# Datasets and large local data files
+data/
+datasets/
+*.csv
+*.tsv
+*.parquet
+*.sqlite
+*.db
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+
+# Logs and generated artifacts
+logs/
+*.log
+tmp/
+temp/
+out/
+output/
+outputs/
+build/
+dist/
+coverage/
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node.js / Frontend
+node_modules/
+.next/
+.nuxt/
+.vite/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
