@@ -69,9 +69,9 @@ Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e
 
 ### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 56 files, 26 queries)
 Measured after Phase 04 improvements (`OracleMaxP@5 = 0.355`):
-- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`, up from `0.291`)
+- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`, up from `0.291` Strict P@5; `RetP@5` decreased from `0.544` under comparable conditions because Pass-1 unique-file diversity spreads top-5 across distinct files on single-file queries while `bodyMatchedTerms` boosts bystander Ripgrep matches, increasing the unique-returned denominator toward `5`)
 - **Recall@5 / Recall@10**: `0.932` / `0.966` (up from CI baseline `0.860`/`0.920`)
-- **MRR / nDCG@5 / nDCG@10**: `0.932` / `0.896` / `0.910` (natural-language `R@5`: `0.938`, `MRR`: `0.875`, `nDCG@5`: `0.836`; dependency `R@5`: `1.000`, `MRR`: `1.000`)
+- **MRR / nDCG@5 / nDCG@10**: `0.955` / `0.906` / `0.921` (natural-language `R@5`: `0.938`, `MRR`: `0.938`, `nDCG@5`: `0.864`; dependency `R@5`: `1.000`, `MRR`: `1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
@@ -97,10 +97,10 @@ Measured after Phase 04 improvements (`OracleMaxP@5 = 0.355`):
 - **Configuration & Security**: `normalizeSettings` / `onDidChangeHiveSettings` handle validated settings; zero outbound network calls exist today. Remaining Phase 05 additions (intentionally out of scope now): `hive.llm.*` settings, streaming/abort bridge messages, system/history prompt token reservation, and Webview transport-error vs. transient-inference-error state separation.
 
 ## Known Issues & Limitations
-- Retrieval uses deterministic lexical/structural signals (Ripgrep `--sort=path`, SQLite FTS5, Tree-sitter symbols, static relationships, and conservative domain concept hints) without vector embeddings or semantic re-ranking; abstract conceptual paraphrases without overlapping stems/hints can still miss or rank lower (`HIVE natural_language` `MRR = 0.875`).
+- Retrieval uses deterministic lexical/structural signals (Ripgrep `--sort=path`, SQLite FTS5, Tree-sitter symbols, static relationships, and conservative domain concept hints) without vector embeddings or semantic re-ranking; abstract conceptual paraphrases without overlapping stems/hints can still miss or rank lower (`HIVE natural_language` `MRR = 0.938`).
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; cross-target builds via `--target=<platform>-<arch>` fail fast unless target binaries are staged manually or built on native OS runners. Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the 17-point live Extension Development Host (`F5`) Electron checklist in `README.md` remains a manual prerequisite before releasing.
+- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the 20-point live Extension Development Host (`F5`) Electron checklist in `README.md` remains a manual prerequisite before releasing.
 - Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 05+.
 
 ## Next Phase

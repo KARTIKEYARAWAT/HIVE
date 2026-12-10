@@ -127,11 +127,14 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 10. Run `HIVE: Search Codebase` from the Command Palette and confirm cited output renders in the `HIVE` Output Channel.
 11. Open cited source file paths and verify line ranges (`:Lstart-Lend`) match real source lines.
 12. Submit an unknown/out-of-scope query (e.g., `KubernetesOperatorReconciler`) and verify understandable insufficient-evidence feedback appears.
-13. Trigger malformed bridge payloads or backend errors and confirm an error alert displays without leaving **Search** frozen/disabled.
+13. Trigger malformed bridge payloads (via Webview Developer Tools `postMessage`) or invalid/error inputs and confirm an error alert displays without leaving **Search** frozen/disabled.
 14. Execute repeated consecutive searches and verify results update cleanly.
-15. Test with a multi-root workspace and confirm cross-root paths stay separated by root name.
-16. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution.
-17. Run window close / deactivate and confirm SQLite resources release cleanly without stale lock files.
+15. Test Webview bridge utility controls (**Refresh**, **Ping Host** latency display, **Settings** opening `hive.`, and **Logs** revealing Output Channel).
+16. Modify, rename, create, and delete a source file while open and confirm incremental watcher indexing updates search results without a manual full scan.
+17. Update `hive.*` settings (e.g., `hive.logLevel` or `hive.scanner.excludePatterns`) and verify live settings propagation triggers a compliant rescan.
+18. Verify sensitive files (`.env*`, `secrets/`, `*.key`) and excluded folders (`node_modules/`, `dist/`) increment exclusion counters and never appear in UI search results.
+19. Test with a multi-root workspace and confirm cross-root paths stay separated by root name.
+20. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution, and verify clean SQLite shutdown without stale lock files.
 
 ---
 

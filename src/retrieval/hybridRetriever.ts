@@ -44,6 +44,8 @@ export class HybridRetriever {
   async retrieve(rawQuery: string, options: RetrievalOptions = {}): Promise<RetrievalResult> {
     const startMs = Date.now();
     const query = normalizeQueryText(rawQuery, classifyQueryIntent);
+    const isCancelled = (): boolean =>
+      (options.signal?.aborted ?? false) || (options.cancellationToken?.isCancellationRequested ?? false);
 
     if (query.normalized.length === 0) {
       const formattedContext = formatEvidenceContext(query, [], true, "Query is empty.");
@@ -57,6 +59,22 @@ export class HybridRetriever {
         totalTokens: 0,
         durationMs: Math.max(0, Date.now() - startMs),
         formattedContext,
+      };
+    }
+
+    if (isCancelled()) {
+      const reason = "Retrieval was cancelled before execution.";
+      return {
+        query,
+        evidence: [],
+        insufficientEvidence: true,
+        insufficiencyReason: reason,
+        totalCandidatesFound: 0,
+        deduplicatedCount: 0,
+        totalTokens: 0,
+        durationMs: Math.max(0, Date.now() - startMs),
+        formattedContext: formatEvidenceContext(query, [], true, reason),
+        warnings: [reason],
       };
     }
 
@@ -97,6 +115,22 @@ export class HybridRetriever {
         : {}),
     });
     warnings.push(...rgOutput.diagnostics);
+
+    if (isCancelled() || rgOutput.cancelled) {
+      const reason = "Retrieval was cancelled.";
+      return {
+        query,
+        evidence: [],
+        insufficientEvidence: true,
+        insufficiencyReason: reason,
+        totalCandidatesFound: 0,
+        deduplicatedCount: 0,
+        totalTokens: 0,
+        durationMs: Math.max(0, Date.now() - startMs),
+        formattedContext: formatEvidenceContext(query, [], true, reason),
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
 
     const combined = [...sqliteCandidates, ...rgOutput.candidates];
     const deduped = rankAndDeduplicateCandidates(combined, query);

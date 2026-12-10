@@ -293,6 +293,14 @@ describe("HybridRetriever end-to-end search and RAG context assembly", () => {
     const exactOrderRepo = await retriever.retrieve("OrderRepository");
     expect(exactOrderRepo.evidence[0]?.relativePath).toBe("src/order/OrderRepository.ts");
 
+    // Pre-aborted or cancelled retrieval short-circuits cleanly without surfacing partial results
+    const aborted = new AbortController();
+    aborted.abort();
+    const cancelledRes = await retriever.retrieve("OrderRepository", { signal: aborted.signal });
+    expect(cancelledRes.evidence).toEqual([]);
+    expect(cancelledRes.insufficientEvidence).toBe(true);
+    expect(cancelledRes.insufficiencyReason).toContain("cancelled");
+
     parser.dispose();
     repo.close();
   });
