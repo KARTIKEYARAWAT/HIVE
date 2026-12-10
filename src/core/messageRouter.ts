@@ -4,6 +4,8 @@ import {
   type BridgeCommandId,
   type DiagnosticEvent,
   type ExtensionToWebviewMessage,
+  type NavigationOutcome,
+  type NavigationSourceReference,
   type RetrievalSearchResponse,
   type ScanState,
   type WebviewToExtensionMessage,
@@ -32,6 +34,10 @@ export interface RetrievalBridgeActions {
   }): Promise<RetrievalSearchResponse>;
 }
 
+export interface NavigationBridgeActions {
+  openReference(reference: NavigationSourceReference): Promise<NavigationOutcome>;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -49,6 +55,7 @@ export class MessageRouter {
   private readonly commandExecutor: CommandExecutor;
   private readonly scanActions: ScanBridgeActions | undefined;
   private readonly retrievalActions: RetrievalBridgeActions | undefined;
+  private readonly navigationActions: NavigationBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -57,12 +64,14 @@ export class MessageRouter {
     commandExecutor: CommandExecutor;
     scanActions?: ScanBridgeActions;
     retrievalActions?: RetrievalBridgeActions;
+    navigationActions?: NavigationBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
     this.commandExecutor = options.commandExecutor;
     this.scanActions = options.scanActions;
     this.retrievalActions = options.retrievalActions;
+    this.navigationActions = options.navigationActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -213,6 +222,37 @@ export class MessageRouter {
           type: "retrieval:result",
           payload: response,
         });
+        return;
+      }
+
+      case "navigation:open": {
+        if (this.navigationActions === undefined) {
+          await this.safePost(transport, {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "navigation:result",
+            payload: {
+              ok: false,
+              status: "error",
+              relativePath: message.payload.relativePath,
+              startLine: message.payload.startLine,
+              endLine: message.payload.endLine ?? message.payload.startLine,
+              startColumn: message.payload.startColumn ?? 1,
+              endColumn: message.payload.endColumn ?? 1,
+              symbolName: message.payload.symbolName ?? null,
+              message: "Source navigation is not configured in the extension host.",
+            },
+          });
+          return;
+        }
+        const outcome = await this.navigationActions.openReference(message.payload);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "navigation:result",
+          payload: outcome,
+        });
+        if (!outcome.ok) {
+          await this.sendDiagnosticEvent(transport, "warn", "extension", outcome.message);
+        }
         return;
       }
 

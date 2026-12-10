@@ -64,6 +64,10 @@
       {
         "command": "hive.searchCode",
         "title": "HIVE: Search Codebase"
+      },
+      {
+        "command": "hive.navigateToSymbol",
+        "title": "HIVE: Go to Indexed Symbol"
       }
     ],
     "configuration": {

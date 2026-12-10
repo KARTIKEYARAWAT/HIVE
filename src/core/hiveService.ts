@@ -12,7 +12,7 @@ export interface WorkspaceSnapshotProvider {
   getWorkspaceFolders(): readonly WorkspaceFolderSummary[];
 }
 
-export const PHASE_04_LABEL = "Phase 04 — Hybrid Retrieval & Basic RAG";
+export const PHASE_05_LABEL = "Phase 05 — VS Code Source Navigation";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -53,6 +53,14 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
     status: "active",
     description:
       "Ripgrep, SQLite FTS5, Tree-sitter symbols, and relationship retrieval with token-aware context assembly.",
+  },
+  {
+    id: "source-navigation",
+    name: "VS Code Source Navigation",
+    phase: "Phase 05",
+    status: "active",
+    description:
+      "Validated workspace-contained navigation to exact files, symbol ranges, columns, and ambiguous locations.",
   },
   {
     id: "reasoning",
@@ -122,7 +130,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_04_LABEL,
+      phase: PHASE_05_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };

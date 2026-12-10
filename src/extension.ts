@@ -5,6 +5,7 @@ import { HiveService } from "./core/hiveService.js";
 import { MessageRouter } from "./core/messageRouter.js";
 import { createBridgeCommandExecutor, registerHiveCommands } from "./extension/commands.js";
 import { HIVE_SIDEBAR_VIEW_ID, HiveViewProvider } from "./extension/hiveViewProvider.js";
+import { NavigationService } from "./extension/navigationService.js";
 import { OutputChannelSink } from "./extension/outputChannelSink.js";
 import {
   createVscodeWorkspaceProvider,
@@ -147,6 +148,12 @@ export function activate(context: vscode.ExtensionContext): void {
     ...(rgResolution.binaryPath !== null ? { rgBinaryPath: rgResolution.binaryPath } : {}),
   });
 
+  const navigationService = new NavigationService({
+    getRoots: getVscodeWorkspaceRoots,
+    getRepository: () => repository,
+    logger,
+  });
+
   const commandExecutor = createBridgeCommandExecutor({
     outputChannel,
     logger,
@@ -175,10 +182,14 @@ export function activate(context: vscode.ExtensionContext): void {
           totalTokens: result.totalTokens,
           durationMs: result.durationMs,
           evidence: result.evidence.map((e) => ({
+            rootName: e.rootName,
             relativePath: e.relativePath,
             startLine: e.startLine,
             endLine: e.endLine,
+            ...(e.startColumn !== undefined ? { startColumn: e.startColumn } : {}),
+            ...(e.endColumn !== undefined ? { endColumn: e.endColumn } : {}),
             symbolName: e.symbolName,
+            symbolKind: e.symbolKind,
             method: e.matchedMethods.join("+"),
             score: e.score,
             rankingExplanation: e.rankingExplanation,
@@ -186,6 +197,9 @@ export function activate(context: vscode.ExtensionContext): void {
           })),
         };
       },
+    },
+    navigationActions: {
+      openReference: (reference) => navigationService.navigateToReference(reference),
     },
     logger,
   });
@@ -206,6 +220,7 @@ export function activate(context: vscode.ExtensionContext): void {
     viewProvider,
     scanScheduler,
     retriever,
+    navigationService,
     outputChannel,
     logger,
   });

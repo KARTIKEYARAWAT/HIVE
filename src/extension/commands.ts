@@ -5,6 +5,7 @@ import type { Logger } from "../logging/logger.js";
 import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
 import type { ScanScheduler } from "../workspace/scanScheduler.js";
 import { HIVE_SIDEBAR_VIEW_ID, type HiveViewProvider } from "./hiveViewProvider.js";
+import type { NavigationService } from "./navigationService.js";
 
 export interface BridgeCommandDependencies {
   readonly outputChannel: vscode.OutputChannel;
@@ -15,6 +16,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly viewProvider: HiveViewProvider;
   readonly scanScheduler: ScanScheduler;
   readonly retriever?: HybridRetriever;
+  readonly navigationService?: NavigationService;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -134,5 +136,54 @@ export function registerHiveCommands(
     });
     deps.outputChannel.appendLine(result.formattedContext);
     deps.outputChannel.show(true);
+
+    if (
+      deps.navigationService !== undefined &&
+      result.evidence.length > 0 &&
+      typeof vscode.window.showQuickPick === "function"
+    ) {
+      const items = result.evidence.map((item, index) => ({
+        label: item.symbolName ?? item.relativePath,
+        description: `[${item.rootName}] ${item.relativePath}:L${item.startLine}-L${item.endLine}`,
+        detail: item.rankingExplanation,
+        index,
+      }));
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: "Select a retrieved reference to open in the editor (or Esc to dismiss)",
+      });
+      if (picked !== undefined) {
+        const chosen = result.evidence[picked.index];
+        if (chosen !== undefined) {
+          await deps.navigationService.navigateToReference({
+            rootName: chosen.rootName,
+            relativePath: chosen.relativePath,
+            startLine: chosen.startLine,
+            endLine: chosen.endLine,
+            ...(chosen.startColumn !== undefined ? { startColumn: chosen.startColumn } : {}),
+            ...(chosen.endColumn !== undefined ? { endColumn: chosen.endColumn } : {}),
+            symbolName: chosen.symbolName,
+            symbolKind: chosen.symbolKind,
+          });
+        }
+      }
+    }
+  });
+
+  register("hive.navigateToSymbol", async () => {
+    if (deps.navigationService === undefined) {
+      logger.warn("Executed hive.navigateToSymbol without configured navigation service");
+      return;
+    }
+    const query =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Enter an indexed symbol name to jump to",
+            placeHolder: "e.g. HiveService, parseWebviewMessage, process",
+          })
+        : undefined;
+    if (query === undefined || query.trim() === "") {
+      return;
+    }
+    await deps.navigationService.navigateToSymbol(query);
   });
 }
