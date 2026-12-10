@@ -1,16 +1,57 @@
 import { useState, type FormEvent, type JSX } from "react";
-import type { RetrievalSearchResponse } from "../../contracts/messages.js";
+import type {
+  NavigationOutcome,
+  NavigationSourceReference,
+  RetrievalEvidenceItem,
+  RetrievalSearchResponse,
+} from "../../contracts/messages.js";
+
+function fileBasename(relativePath: string): string {
+  const parts = relativePath.split("/");
+  return parts[parts.length - 1] ?? relativePath;
+}
+
+function toNavigationReference(item: RetrievalEvidenceItem): NavigationSourceReference {
+  return {
+    relativePath: item.relativePath,
+    startLine: item.startLine,
+    endLine: item.endLine,
+    ...(item.rootName !== undefined ? { rootName: item.rootName } : {}),
+    ...(item.startColumn !== undefined ? { startColumn: item.startColumn } : {}),
+    ...(item.endColumn !== undefined ? { endColumn: item.endColumn } : {}),
+    symbolName: item.symbolName,
+    ...(item.symbolKind !== undefined ? { symbolKind: item.symbolKind } : {}),
+  };
+}
+
+function detectAmbiguousSymbols(evidence: readonly RetrievalEvidenceItem[]): readonly string[] {
+  const counts = new Map<string, Set<string>>();
+  for (const item of evidence) {
+    if (item.symbolName === null || item.symbolName === "") continue;
+    const locKey = `${item.rootName ?? ""}:${item.relativePath}:${item.startLine}`;
+    const set = counts.get(item.symbolName) ?? new Set<string>();
+    set.add(locKey);
+    counts.set(item.symbolName, set);
+  }
+  return Array.from(counts.entries())
+    .filter(([, locs]) => locs.size > 1)
+    .map(([sym]) => sym);
+}
 
 interface SearchCardProps {
   readonly searchResult: RetrievalSearchResponse | null;
   readonly isSearching: boolean;
+  readonly navigationOutcome: NavigationOutcome | null;
   readonly onSearch: (query: string) => void;
+  readonly onNavigate: (reference: NavigationSourceReference) => void;
 }
 
 export function SearchCard({
   searchResult,
   isSearching,
+  navigationOutcome,
   onSearch,
+  onNavigate,
 }: SearchCardProps): JSX.Element {
   const [queryText, setQueryText] = useState("");
 
@@ -21,6 +62,9 @@ export function SearchCard({
       onSearch(trimmed);
     }
   };
+
+  const ambiguousSymbols =
+    searchResult !== null ? detectAmbiguousSymbols(searchResult.evidence) : [];
 
   return (
     <section
@@ -62,31 +106,88 @@ export function SearchCard({
         </p>
       )}
 
+      {ambiguousSymbols.length > 0 && (
+        <p className="mt-2 rounded border border-hive-border bg-hive-bg px-2 py-1 text-[11px] text-hive-muted">
+          Multiple matches found for{" "}
+          <strong className="font-medium text-hive-fg">{ambiguousSymbols.join(", ")}</strong> — select a result below to open.
+        </p>
+      )}
+
+      {navigationOutcome !== null && (
+        <div
+          role={navigationOutcome.ok ? "status" : "alert"}
+          className={`mt-2 rounded border px-2 py-1 text-[11px] ${
+            navigationOutcome.ok && navigationOutcome.status === "navigated"
+              ? "border-hive-border bg-hive-bg text-hive-muted"
+              : "border-hive-warn bg-hive-bg text-hive-warn"
+          }`}
+        >
+          <p>{navigationOutcome.message}</p>
+          {navigationOutcome.candidates !== undefined && navigationOutcome.candidates.length > 0 && (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {navigationOutcome.candidates.map((cand) => (
+                <button
+                  key={`${cand.rootName ?? ""}:${cand.relativePath}:${cand.startLine}`}
+                  type="button"
+                  onClick={() => onNavigate(cand)}
+                  className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent"
+                >
+                  {cand.rootName !== undefined ? `[${cand.rootName}] ` : ""}
+                  {cand.relativePath}:L{cand.startLine}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {searchResult !== null && searchResult.evidence.length > 0 && (
-        <ul className="mt-2 max-h-60 space-y-2 overflow-y-auto">
-          {searchResult.evidence.map((item) => (
-            <li
-              key={`${item.relativePath}:${item.startLine}-${item.endLine}`}
-              className="rounded border border-hive-border bg-hive-bg p-2"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="min-w-0 truncate font-medium text-hive-fg" title={item.relativePath}>
-                  {item.relativePath}:L{item.startLine}-L{item.endLine}
-                </span>
-                <span className="shrink-0 font-mono text-[10px] text-hive-muted">
-                  {item.method} ({item.score.toFixed(2)})
-                </span>
-              </div>
-              {item.symbolName !== null && (
-                <div className="mt-0.5 text-[11px] text-hive-muted">
-                  Symbol: <strong className="font-medium text-hive-fg">{item.symbolName}</strong>
-                </div>
-              )}
-              <pre className="mt-1 max-h-24 overflow-x-auto whitespace-pre-wrap rounded bg-hive-surface p-1.5 font-mono text-[10px] text-hive-fg">
-                {item.snippet}
-              </pre>
-            </li>
-          ))}
+        <ul className="mt-2 max-h-64 space-y-2 overflow-y-auto">
+          {searchResult.evidence.map((item) => {
+            const title = item.symbolName ?? fileBasename(item.relativePath);
+            const colSuffix = item.startColumn !== undefined ? `:${item.startColumn}` : "";
+            const lineLabel = `${item.relativePath}:L${item.startLine}-L${item.endLine}${colSuffix}`;
+            return (
+              <li
+                key={`${item.rootName ?? ""}:${item.relativePath}:${item.startLine}-${item.endLine}`}
+                className="rounded border border-hive-border bg-hive-bg"
+              >
+                <button
+                  type="button"
+                  onClick={() => onNavigate(toNavigationReference(item))}
+                  title={`Open ${lineLabel}`}
+                  className="block w-full rounded p-2 text-left hover:border-hive-accent hover:bg-hive-surface focus:outline-none focus:ring-1 focus:ring-hive-accent"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="min-w-0 truncate font-semibold text-hive-fg">
+                      {title}
+                      {item.symbolKind !== undefined && item.symbolKind !== null && (
+                        <span className="ml-1.5 font-normal text-hive-muted">({item.symbolKind})</span>
+                      )}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-hive-muted">
+                      {item.method} ({item.score.toFixed(2)})
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-hive-muted">
+                    <span className="min-w-0 truncate" title={lineLabel}>
+                      {item.rootName !== undefined && (
+                        <span className="mr-1 font-medium text-hive-fg">[{item.rootName}]</span>
+                      )}
+                      {lineLabel}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-hive-accent">Open</span>
+                  </div>
+                  <p className="mt-1 truncate text-[10px] text-hive-muted" title={item.rankingExplanation}>
+                    {item.rankingExplanation}
+                  </p>
+                  <pre className="mt-1 max-h-24 overflow-x-auto whitespace-pre-wrap rounded bg-hive-surface p-1.5 font-mono text-[10px] text-hive-fg">
+                    {item.snippet}
+                  </pre>
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

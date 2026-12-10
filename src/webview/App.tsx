@@ -5,6 +5,8 @@ import {
   type BridgeCommandId,
   type DiagnosticEvent,
   type HiveSettings,
+  type NavigationOutcome,
+  type NavigationSourceReference,
   type PlannedCapability,
   type RetrievalSearchResponse,
   type WorkspaceStatus,
@@ -27,6 +29,7 @@ export function App(): JSX.Element {
   const [events, setEvents] = useState<readonly DiagnosticEvent[]>([]);
   const [liveProgress, setLiveProgress] = useState<LiveScanProgress | null>(null);
   const [searchResult, setSearchResult] = useState<RetrievalSearchResponse | null>(null);
+  const [navigationOutcome, setNavigationOutcome] = useState<NavigationOutcome | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [lastPingLatency, setLastPingLatency] = useState<string | null>(null);
@@ -61,6 +64,11 @@ export function App(): JSX.Element {
         case "retrieval:result":
           setIsSearching(false);
           setSearchResult(data.payload);
+          setNavigationOutcome(null);
+          return;
+
+        case "navigation:result":
+          setNavigationOutcome(data.payload);
           return;
 
         case "diagnostics:pong": {
@@ -120,10 +128,19 @@ export function App(): JSX.Element {
 
   const handleSearch = useCallback((query: string) => {
     setIsSearching(true);
+    setNavigationOutcome(null);
     sendToExtension({
       protocolVersion: PROTOCOL_VERSION,
       type: "retrieval:search",
       payload: { query },
+    });
+  }, []);
+
+  const handleNavigate = useCallback((reference: NavigationSourceReference) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: reference,
     });
   }, []);
 
@@ -167,7 +184,9 @@ export function App(): JSX.Element {
       <SearchCard
         searchResult={searchResult}
         isSearching={isSearching}
+        navigationOutcome={navigationOutcome}
         onSearch={handleSearch}
+        onNavigate={handleNavigate}
       />
 
       <CapabilitiesList capabilities={capabilities} />
