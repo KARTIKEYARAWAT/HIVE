@@ -182,6 +182,7 @@ export function activate(context: vscode.ExtensionContext): void {
           totalTokens: result.totalTokens,
           durationMs: result.durationMs,
           evidence: result.evidence.map((e) => ({
+            ...(e.rootId !== undefined ? { rootId: e.rootId } : {}),
             rootName: e.rootName,
             relativePath: e.relativePath,
             startLine: e.startLine,

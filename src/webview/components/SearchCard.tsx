@@ -16,6 +16,7 @@ function toNavigationReference(item: RetrievalEvidenceItem): NavigationSourceRef
     relativePath: item.relativePath,
     startLine: item.startLine,
     endLine: item.endLine,
+    ...(item.rootId !== undefined ? { rootId: item.rootId } : {}),
     ...(item.rootName !== undefined ? { rootName: item.rootName } : {}),
     ...(item.startColumn !== undefined ? { startColumn: item.startColumn } : {}),
     ...(item.endColumn !== undefined ? { endColumn: item.endColumn } : {}),
@@ -28,7 +29,8 @@ function detectAmbiguousSymbols(evidence: readonly RetrievalEvidenceItem[]): rea
   const counts = new Map<string, Set<string>>();
   for (const item of evidence) {
     if (item.symbolName === null || item.symbolName === "") continue;
-    const locKey = `${item.rootName ?? ""}:${item.relativePath}:${item.startLine}`;
+    const rootKey = item.rootId ?? item.rootName ?? "";
+    const locKey = `${rootKey}:${item.relativePath}:${item.startLine}`;
     const set = counts.get(item.symbolName) ?? new Set<string>();
     set.add(locKey);
     counts.set(item.symbolName, set);
@@ -36,6 +38,36 @@ function detectAmbiguousSymbols(evidence: readonly RetrievalEvidenceItem[]): rea
   return Array.from(counts.entries())
     .filter(([, locs]) => locs.size > 1)
     .map(([sym]) => sym);
+}
+
+function collectDuplicateRootNames(
+  items: readonly { readonly rootId?: string; readonly rootName?: string }[]
+): ReadonlySet<string> {
+  const idsByName = new Map<string, Set<string>>();
+  for (const item of items) {
+    if (item.rootName === undefined) continue;
+    const ids = idsByName.get(item.rootName) ?? new Set<string>();
+    ids.add(item.rootId ?? item.rootName);
+    idsByName.set(item.rootName, ids);
+  }
+  return new Set(
+    Array.from(idsByName.entries())
+      .filter(([, ids]) => ids.size > 1)
+      .map(([name]) => name)
+  );
+}
+
+function formatRootBadge(
+  item: { readonly rootId?: string; readonly rootName?: string },
+  duplicateNames: ReadonlySet<string>
+): string | null {
+  if (item.rootName === undefined) {
+    return item.rootId !== undefined ? `[${item.rootId.slice(0, 6)}]` : null;
+  }
+  if (duplicateNames.has(item.rootName) && item.rootId !== undefined) {
+    return `[${item.rootName} · ${item.rootId.slice(0, 6)}]`;
+  }
+  return `[${item.rootName}]`;
 }
 
 interface SearchCardProps {
@@ -65,6 +97,12 @@ export function SearchCard({
 
   const ambiguousSymbols =
     searchResult !== null ? detectAmbiguousSymbols(searchResult.evidence) : [];
+  const duplicateEvidenceRootNames =
+    searchResult !== null ? collectDuplicateRootNames(searchResult.evidence) : new Set<string>();
+  const duplicateCandidateRootNames =
+    navigationOutcome?.candidates !== undefined
+      ? collectDuplicateRootNames(navigationOutcome.candidates)
+      : new Set<string>();
 
   return (
     <section
@@ -125,17 +163,20 @@ export function SearchCard({
           <p>{navigationOutcome.message}</p>
           {navigationOutcome.candidates !== undefined && navigationOutcome.candidates.length > 0 && (
             <div className="mt-1 flex flex-wrap gap-1">
-              {navigationOutcome.candidates.map((cand) => (
-                <button
-                  key={`${cand.rootName ?? ""}:${cand.relativePath}:${cand.startLine}`}
-                  type="button"
-                  onClick={() => onNavigate(cand)}
-                  className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent"
-                >
-                  {cand.rootName !== undefined ? `[${cand.rootName}] ` : ""}
-                  {cand.relativePath}:L{cand.startLine}
-                </button>
-              ))}
+              {navigationOutcome.candidates.map((cand) => {
+                const candBadge = formatRootBadge(cand, duplicateCandidateRootNames);
+                return (
+                  <button
+                    key={`${cand.rootId ?? cand.rootName ?? ""}:${cand.relativePath}:${cand.startLine}`}
+                    type="button"
+                    onClick={() => onNavigate(cand)}
+                    className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent"
+                  >
+                    {candBadge !== null ? `${candBadge} ` : ""}
+                    {cand.relativePath}:L{cand.startLine}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -147,9 +188,10 @@ export function SearchCard({
             const title = item.symbolName ?? fileBasename(item.relativePath);
             const colSuffix = item.startColumn !== undefined ? `:${item.startColumn}` : "";
             const lineLabel = `${item.relativePath}:L${item.startLine}-L${item.endLine}${colSuffix}`;
+            const itemBadge = formatRootBadge(item, duplicateEvidenceRootNames);
             return (
               <li
-                key={`${item.rootName ?? ""}:${item.relativePath}:${item.startLine}-${item.endLine}`}
+                key={`${item.rootId ?? item.rootName ?? ""}:${item.relativePath}:${item.startLine}-${item.endLine}`}
                 className="rounded border border-hive-border bg-hive-bg"
               >
                 <button
@@ -171,8 +213,8 @@ export function SearchCard({
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-hive-muted">
                     <span className="min-w-0 truncate" title={lineLabel}>
-                      {item.rootName !== undefined && (
-                        <span className="mr-1 font-medium text-hive-fg">[{item.rootName}]</span>
+                      {itemBadge !== null && (
+                        <span className="mr-1 font-medium text-hive-fg">{itemBadge}</span>
                       )}
                       {lineLabel}
                     </span>

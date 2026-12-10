@@ -234,6 +234,8 @@ export class MessageRouter {
               ok: false,
               status: "error",
               relativePath: message.payload.relativePath,
+              ...(message.payload.rootId !== undefined ? { rootId: message.payload.rootId } : {}),
+              ...(message.payload.rootName !== undefined ? { rootName: message.payload.rootName } : {}),
               startLine: message.payload.startLine,
               endLine: message.payload.endLine ?? message.payload.startLine,
               startColumn: message.payload.startColumn ?? 1,

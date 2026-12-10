@@ -11,6 +11,7 @@ import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
 import type { StoredSymbolRecord } from "../storage/types.js";
 import { isSensitiveRelativePath, normalizeFsPath, toPosixPath } from "../workspace/fileFilter.js";
 import type { WorkspaceRoot } from "../workspace/types.js";
+import { createStableWorkspaceRootId } from "./vscodeSettings.js";
 
 export interface EditorPositionLike {
   readonly line: number;
@@ -76,12 +77,31 @@ function createVscodeEditorHost(): EditorNavigationHost {
       if (typeof vscode.window.showQuickPick !== "function") {
         return undefined;
       }
-      const items = candidates.map((cand, index) => ({
-        label: cand.symbolName ?? path.posix.basename(cand.relativePath),
-        description: `${cand.rootName !== undefined ? `[${cand.rootName}] ` : ""}${cand.relativePath}:L${cand.startLine}`,
-        detail: `${cand.symbolKind ?? "reference"} (L${cand.startLine}-L${cand.endLine ?? cand.startLine})`,
-        index,
-      }));
+      const rootIdsByName = new Map<string, Set<string>>();
+      for (const cand of candidates) {
+        if (cand.rootName === undefined) continue;
+        const ids = rootIdsByName.get(cand.rootName) ?? new Set<string>();
+        ids.add(cand.rootId ?? cand.rootName);
+        rootIdsByName.set(cand.rootName, ids);
+      }
+      const items = candidates.map((cand, index) => {
+        const hasDuplicateName =
+          cand.rootName !== undefined && (rootIdsByName.get(cand.rootName)?.size ?? 0) > 1;
+        const rootPrefix =
+          cand.rootName !== undefined
+            ? hasDuplicateName && cand.rootId !== undefined
+              ? `[${cand.rootName} · ${cand.rootId.slice(0, 6)}] `
+              : `[${cand.rootName}] `
+            : cand.rootId !== undefined
+              ? `[${cand.rootId.slice(0, 6)}] `
+              : "";
+        return {
+          label: cand.symbolName ?? path.posix.basename(cand.relativePath),
+          description: `${rootPrefix}${cand.relativePath}:L${cand.startLine}`,
+          detail: `${cand.symbolKind ?? "reference"} (L${cand.startLine}-L${cand.endLine ?? cand.startLine})`,
+          index,
+        };
+      });
       const picked = await vscode.window.showQuickPick(items, {
         placeHolder: `Multiple workspace locations found for "${symbolLabel}". Choose one to open:`,
       });
@@ -134,6 +154,27 @@ async function fileExistsOnDisk(filePath: string): Promise<boolean> {
   }
 }
 
+function resolveRootsById(roots: readonly WorkspaceRoot[], rootId: string): readonly WorkspaceRoot[] {
+  const byDirectId = roots.filter((r) => r.id === rootId);
+  if (byDirectId.length > 0) {
+    return byDirectId;
+  }
+  return roots.filter((r) => createStableWorkspaceRootId(r.rootPath) === rootId);
+}
+
+function findContainingRoot(
+  roots: readonly WorkspaceRoot[],
+  filePath: string
+): WorkspaceRoot | undefined {
+  const matches = roots.filter((r) => isWithinDirectory(filePath, r.rootPath));
+  if (matches.length <= 1) {
+    return matches[0];
+  }
+  return [...matches].sort(
+    (a, b) => normalizeFsPath(b.rootPath).length - normalizeFsPath(a.rootPath).length
+  )[0];
+}
+
 function failureOutcome(
   status: NavigationStatus,
   ref: Partial<NavigationSourceReference>,
@@ -144,6 +185,7 @@ function failureOutcome(
     ok: false,
     status,
     relativePath: ref.relativePath ?? "",
+    ...(ref.rootId !== undefined ? { rootId: ref.rootId } : {}),
     ...(ref.rootName !== undefined ? { rootName: ref.rootName } : {}),
     startLine: Math.max(1, ref.startLine ?? 1),
     endLine: Math.max(1, ref.endLine ?? ref.startLine ?? 1),
@@ -212,50 +254,71 @@ export class NavigationService {
     }
 
     let targetRoot: WorkspaceRoot | undefined;
-    if (reference.rootName !== undefined && reference.rootName.trim() !== "") {
-      targetRoot = roots.find((r) => r.name === reference.rootName);
-      if (targetRoot === undefined) {
+    const requestedRootId =
+      typeof reference.rootId === "string" && reference.rootId.trim() !== ""
+        ? reference.rootId.trim()
+        : undefined;
+    const requestedRootName =
+      typeof reference.rootName === "string" && reference.rootName.trim() !== ""
+        ? reference.rootName.trim()
+        : undefined;
+
+    if (requestedRootId !== undefined) {
+      const matchedById = resolveRootsById(roots, requestedRootId);
+      if (matchedById.length === 0) {
         const outcome = failureOutcome(
           "invalid_reference",
           { ...reference, relativePath: safeRel },
-          `Workspace root "${reference.rootName}" is not open.`
+          `Workspace root "${requestedRootName ?? requestedRootId}" is not open.`
         );
         this.host.showErrorMessage?.(outcome.message);
         return outcome;
       }
-    } else if (roots.length === 1) {
-      targetRoot = roots[0];
-    } else {
-      // Multi-root workspace with omitted rootName: detect whether multiple roots contain relativePath
-      const existingInRoots: WorkspaceRoot[] = [];
-      for (const candidateRoot of roots) {
-        const joined = path.resolve(candidateRoot.rootPath, safeRel);
-        if (isWithinDirectory(joined, candidateRoot.rootPath) && (await fileExistsOnDisk(joined))) {
-          existingInRoots.push(candidateRoot);
-        }
-      }
-
-      if (existingInRoots.length > 1) {
-        const candidates: NavigationSourceReference[] = existingInRoots.map((root) => ({
+      if (matchedById.length > 1) {
+        const candidates: NavigationSourceReference[] = matchedById.map((root) => ({
           ...reference,
           relativePath: safeRel,
+          rootId: root.id,
           rootName: root.name,
         }));
-        const picked = await this.host.pickAmbiguousCandidate?.(safeRel, candidates);
-        if (picked !== undefined) {
-          return this.navigateToReference(picked);
-        }
         const outcome = failureOutcome(
           "ambiguous",
           { ...reference, relativePath: safeRel },
-          `Ambiguous multi-root file "${safeRel}" exists in ${existingInRoots.length} workspace roots (${existingInRoots.map((r) => r.name).join(", ")}).`,
+          `Workspace root identifier "${requestedRootId}" matched ${matchedById.length} open roots.`,
           candidates
         );
         this.host.showWarningMessage?.(outcome.message);
         return outcome;
       }
-
-      targetRoot = existingInRoots[0] ?? roots[0];
+      targetRoot = matchedById[0];
+    } else if (requestedRootName !== undefined) {
+      const matchingByName = roots.filter((r) => r.name === requestedRootName);
+      if (matchingByName.length === 0) {
+        const outcome = failureOutcome(
+          "invalid_reference",
+          { ...reference, relativePath: safeRel },
+          `Workspace root "${requestedRootName}" is not open.`
+        );
+        this.host.showErrorMessage?.(outcome.message);
+        return outcome;
+      }
+      if (matchingByName.length === 1) {
+        targetRoot = matchingByName[0];
+      } else {
+        const resolved = await this.disambiguateCandidateRoots(matchingByName, safeRel, reference);
+        if ("outcome" in resolved) {
+          return resolved.outcome;
+        }
+        targetRoot = resolved.root;
+      }
+    } else if (roots.length === 1) {
+      targetRoot = roots[0];
+    } else {
+      const resolved = await this.disambiguateCandidateRoots(roots, safeRel, reference);
+      if ("outcome" in resolved) {
+        return resolved.outcome;
+      }
+      targetRoot = resolved.root;
     }
 
     if (targetRoot === undefined) {
@@ -268,15 +331,17 @@ export class NavigationService {
       return outcome;
     }
 
+    const rootMetaRef = { rootId: targetRoot.id, rootName: targetRoot.name };
     const joinedAbsPath = path.resolve(targetRoot.rootPath, safeRel);
     if (!isWithinDirectory(joinedAbsPath, targetRoot.rootPath)) {
       const outcome = failureOutcome(
         "invalid_reference",
-        { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+        { ...reference, relativePath: safeRel, ...rootMetaRef },
         `Rejected path "${safeRel}" outside workspace root "${targetRoot.name}".`
       );
       this.logger.warn("Blocked path escape during navigation", {
         relativePath: safeRel,
+        rootId: targetRoot.id,
         rootName: targetRoot.name,
       });
       this.host.showErrorMessage?.(outcome.message);
@@ -286,37 +351,42 @@ export class NavigationService {
     if (!(await fileExistsOnDisk(joinedAbsPath))) {
       const outcome = failureOutcome(
         "missing_file",
-        { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+        { ...reference, relativePath: safeRel, ...rootMetaRef },
         `File "${safeRel}" could not be found in workspace root "${targetRoot.name}". It may have been deleted or moved.`
       );
       this.logger.warn("Navigation target file missing", {
         relativePath: safeRel,
+        rootId: targetRoot.id,
         rootName: targetRoot.name,
       });
       this.host.showErrorMessage?.(outcome.message);
       return outcome;
     }
 
-    // Resolve symlinks to ensure real target on disk cannot escape the workspace root
+    // Resolve symlinks to ensure real target on disk cannot escape root or touch sensitive files
     try {
       const [realRoot, realTarget] = await Promise.all([
         fs.realpath(targetRoot.rootPath),
         fs.realpath(joinedAbsPath),
       ]);
-      if (!isWithinDirectory(realTarget, realRoot)) {
+      const realRelPosix = toPosixPath(path.relative(realRoot, realTarget));
+      if (!isWithinDirectory(realTarget, realRoot) || isSensitiveRelativePath(realRelPosix)) {
         const outcome = failureOutcome(
           "invalid_reference",
-          { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+          { ...reference, relativePath: safeRel, ...rootMetaRef },
           `Blocked symlink navigation target "${safeRel}" resolving outside "${targetRoot.name}".`
         );
-        this.logger.warn("Blocked symlink escape during navigation", { relativePath: safeRel });
+        this.logger.warn("Blocked symlink escape or sensitive target during navigation", {
+          relativePath: safeRel,
+          rootId: targetRoot.id,
+        });
         this.host.showErrorMessage?.(outcome.message);
         return outcome;
       }
     } catch (error) {
       const outcome = failureOutcome(
         "error",
-        { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+        { ...reference, relativePath: safeRel, ...rootMetaRef },
         `Failed to verify source file "${safeRel}": ${error instanceof Error ? error.message : String(error)}`
       );
       this.host.showErrorMessage?.(outcome.message);
@@ -361,7 +431,7 @@ export class NavigationService {
     } catch (error) {
       const outcome = failureOutcome(
         "error",
-        { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+        { ...reference, relativePath: safeRel, ...rootMetaRef },
         `Failed to open "${safeRel}" in VS Code editor: ${error instanceof Error ? error.message : String(error)}`
       );
       this.host.showErrorMessage?.(outcome.message);
@@ -377,8 +447,7 @@ export class NavigationService {
     const endLineTextLen = doc.lineAt(clampedEndLine - 1).text.length;
     const staleColumnOverflow =
       !staleLineOverflow &&
-      (targetStartCol > startLineTextLen + 1 ||
-        (clampedStartLine === clampedEndLine && targetEndCol > endLineTextLen + 1));
+      (targetStartCol > startLineTextLen + 1 || targetEndCol > endLineTextLen + 1);
 
     const clampedStartCol = Math.min(startLineTextLen + 1, Math.max(1, targetStartCol));
     const clampedEndCol = Math.min(
@@ -398,7 +467,7 @@ export class NavigationService {
     } catch (error) {
       const outcome = failureOutcome(
         "error",
-        { ...reference, relativePath: safeRel, rootName: targetRoot.name },
+        { ...reference, relativePath: safeRel, ...rootMetaRef },
         `Could not reveal "${safeRel}" in editor: ${error instanceof Error ? error.message : String(error)}`
       );
       this.host.showErrorMessage?.(outcome.message);
@@ -424,6 +493,7 @@ export class NavigationService {
 
     this.logger.info("Navigated to source reference", {
       status,
+      rootId: targetRoot.id,
       rootName: targetRoot.name,
       relativePath: safeRel,
       startLine: clampedStartLine,
@@ -436,6 +506,7 @@ export class NavigationService {
       ok: true,
       status,
       relativePath: safeRel,
+      rootId: targetRoot.id,
       rootName: targetRoot.name,
       startLine: clampedStartLine,
       endLine: clampedEndLine,
@@ -444,6 +515,74 @@ export class NavigationService {
       symbolName: reference.symbolName ?? null,
       message,
     };
+  }
+
+  private async disambiguateCandidateRoots(
+    candidateRoots: readonly WorkspaceRoot[],
+    safeRel: string,
+    reference: NavigationSourceReference
+  ): Promise<{ readonly root: WorkspaceRoot } | { readonly outcome: NavigationOutcome }> {
+    const existingInRoots: WorkspaceRoot[] = [];
+    for (const candidateRoot of candidateRoots) {
+      const joined = path.resolve(candidateRoot.rootPath, safeRel);
+      if (isWithinDirectory(joined, candidateRoot.rootPath) && (await fileExistsOnDisk(joined))) {
+        existingInRoots.push(candidateRoot);
+      }
+    }
+
+    if (existingInRoots.length === 0) {
+      const outcome = failureOutcome(
+        "missing_file",
+        { ...reference, relativePath: safeRel },
+        reference.rootName !== undefined
+          ? `File "${safeRel}" could not be found in any open workspace root named "${reference.rootName}".`
+          : `File "${safeRel}" could not be found in any open workspace root.`
+      );
+      this.host.showErrorMessage?.(outcome.message);
+      return { outcome };
+    }
+
+    if (existingInRoots.length === 1 && existingInRoots[0] !== undefined) {
+      return { root: existingInRoots[0] };
+    }
+
+    const candidates: NavigationSourceReference[] = existingInRoots.map((root) => ({
+      ...reference,
+      relativePath: safeRel,
+      rootId: root.id,
+      rootName: root.name,
+    }));
+    const picked = await this.safePickAmbiguousCandidate(safeRel, candidates);
+    if (picked !== undefined && picked.rootId !== undefined) {
+      return { outcome: await this.navigateToReference(picked) };
+    }
+
+    const outcome = failureOutcome(
+      "ambiguous",
+      { ...reference, relativePath: safeRel },
+      `Ambiguous multi-root file "${safeRel}" exists in ${existingInRoots.length} workspace roots (${existingInRoots.map((r) => r.name).join(", ")}).`,
+      candidates
+    );
+    this.host.showWarningMessage?.(outcome.message);
+    return { outcome };
+  }
+
+  private async safePickAmbiguousCandidate(
+    symbolLabel: string,
+    candidates: readonly NavigationSourceReference[]
+  ): Promise<NavigationSourceReference | undefined> {
+    if (this.host.pickAmbiguousCandidate === undefined) {
+      return undefined;
+    }
+    try {
+      return await this.host.pickAmbiguousCandidate(symbolLabel, candidates);
+    } catch (error) {
+      this.logger.warn("Ambiguity candidate picker threw an error; returning ambiguous outcome", {
+        symbolLabel,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 
   /**
@@ -476,11 +615,12 @@ export class NavigationService {
       if (isSensitiveRelativePath(hit.relativePath)) {
         continue;
       }
-      const matchingRoot = roots.find((r) => isWithinDirectory(hit.filePath, r.rootPath));
+      const matchingRoot = findContainingRoot(roots, hit.filePath);
       if (matchingRoot === undefined || !(await fileExistsOnDisk(hit.filePath))) {
         continue;
       }
       validCandidates.push({
+        rootId: matchingRoot.id,
         rootName: matchingRoot.name,
         relativePath: toPosixPath(hit.relativePath),
         startLine: hit.symbol.startLine,
@@ -509,7 +649,7 @@ export class NavigationService {
       return this.navigateToReference(pool[0]);
     }
 
-    const picked = await this.host.pickAmbiguousCandidate?.(trimmed, pool);
+    const picked = await this.safePickAmbiguousCandidate(trimmed, pool);
     if (picked !== undefined) {
       return this.navigateToReference(picked);
     }

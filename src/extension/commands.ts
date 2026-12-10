@@ -142,12 +142,25 @@ export function registerHiveCommands(
       result.evidence.length > 0 &&
       typeof vscode.window.showQuickPick === "function"
     ) {
-      const items = result.evidence.map((item, index) => ({
-        label: item.symbolName ?? item.relativePath,
-        description: `[${item.rootName}] ${item.relativePath}:L${item.startLine}-L${item.endLine}`,
-        detail: item.rankingExplanation,
-        index,
-      }));
+      const rootIdsByName = new Map<string, Set<string>>();
+      for (const item of result.evidence) {
+        const set = rootIdsByName.get(item.rootName) ?? new Set<string>();
+        set.add(item.rootId ?? item.rootName);
+        rootIdsByName.set(item.rootName, set);
+      }
+      const items = result.evidence.map((item, index) => {
+        const hasDuplicateName = (rootIdsByName.get(item.rootName)?.size ?? 0) > 1;
+        const rootBadge =
+          hasDuplicateName && item.rootId !== undefined
+            ? `[${item.rootName} · ${item.rootId.slice(0, 6)}]`
+            : `[${item.rootName}]`;
+        return {
+          label: item.symbolName ?? item.relativePath,
+          description: `${rootBadge} ${item.relativePath}:L${item.startLine}-L${item.endLine}`,
+          detail: item.rankingExplanation,
+          index,
+        };
+      });
       const picked = await vscode.window.showQuickPick(items, {
         placeHolder: "Select a retrieved reference to open in the editor (or Esc to dismiss)",
       });
@@ -155,6 +168,7 @@ export function registerHiveCommands(
         const chosen = result.evidence[picked.index];
         if (chosen !== undefined) {
           await deps.navigationService.navigateToReference({
+            ...(chosen.rootId !== undefined ? { rootId: chosen.rootId } : {}),
             rootName: chosen.rootName,
             relativePath: chosen.relativePath,
             startLine: chosen.startLine,

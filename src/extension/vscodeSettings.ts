@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import * as vscode from "vscode";
 import { normalizeSettings } from "../config/settings.js";
 import type { HiveSettings, WorkspaceFolderSummary } from "../contracts/messages.js";
 import type { WorkspaceSnapshotProvider } from "../core/hiveService.js";
+import { normalizeFsPath } from "../workspace/fileFilter.js";
 import type { WorkspaceRoot } from "../workspace/types.js";
 
 const CONFIG_SECTION = "hive";
@@ -31,10 +33,18 @@ export function onDidChangeHiveSettings(
   });
 }
 
+export function createStableWorkspaceRootId(rootPath: string): string {
+  const normalized = normalizeFsPath(rootPath);
+  return createHash("sha256")
+    .update(["workspace", normalized].join("::"))
+    .digest("hex")
+    .slice(0, 24);
+}
+
 export function getVscodeWorkspaceRoots(): readonly WorkspaceRoot[] {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  return folders.map((folder, index) => ({
-    id: `${index}:${folder.uri.fsPath}`,
+  return folders.map((folder) => ({
+    id: createStableWorkspaceRootId(folder.uri.fsPath),
     name: folder.name,
     rootPath: folder.uri.fsPath,
   }));
