@@ -185,5 +185,5 @@ Metric definitions:
 - **Phase 01 — Workspace Scanner** (Completed)
 - **Phase 02 — Tree-sitter Code Intelligence** (Completed)
 - **Phase 03 — SQLite Persistent Indexing & Cross-File Relationships** (Completed)
-- **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed)
+- **Phase 04 — Hybrid Retrieval & Basic RAG** (Automated implementation & quality gates verified; live VS Code `F5` Electron validation pending)
 - **Phase 05+ — Local LLM Reasoning, Agent Orchestration & Local Voice** (Planned: Ollama, Google ADK, local speech)
