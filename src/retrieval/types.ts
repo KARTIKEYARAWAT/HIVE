@@ -29,6 +29,7 @@ export interface RetrievalCandidate {
   readonly id: string;
   readonly filePath: string;
   readonly relativePath: string;
+  readonly rootId?: string;
   readonly rootName: string;
   readonly startLine: number;
   readonly endLine: number;
@@ -50,6 +51,7 @@ export interface RetrievalCandidate {
 export interface RetrievedEvidence {
   readonly relativePath: string;
   readonly filePath: string;
+  readonly rootId?: string;
   readonly rootName: string;
   readonly startLine: number;
   readonly endLine: number;

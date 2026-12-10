@@ -2,7 +2,8 @@ import path from "node:path";
 import type { ScannerSettings } from "../contracts/messages.js";
 import type { SymbolKind } from "../parser/types.js";
 import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
-import { createFileFilter, toPosixPath } from "../workspace/fileFilter.js";
+import { createFileFilter, normalizeFsPath, toPosixPath } from "../workspace/fileFilter.js";
+import type { WorkspaceRoot } from "../workspace/types.js";
 import { expandNaturalLanguageConceptHints, stemQueryToken } from "./queryNormalizer.js";
 import type { NormalizedQuery, RetrievalCandidate } from "./types.js";
 
@@ -62,11 +63,42 @@ function buildFtsMatchQuery(query: NormalizedQuery): string | null {
   return unique.map((t) => `"${t}"*`).join(" OR ");
 }
 
-function rootNameFromWorkspaces(
+interface WorkspaceRootMeta {
+  readonly rootId: string;
+  readonly rootName: string;
+}
+
+function buildWorkspaceMetaMap(
+  repository: HiveIndexRepository,
+  roots: readonly WorkspaceRoot[] | undefined
+): ReadonlyMap<string, WorkspaceRootMeta> {
+  const rootByPath = new Map<string, WorkspaceRoot>();
+  if (roots !== undefined) {
+    for (const r of roots) {
+      const norm = normalizeFsPath(r.rootPath);
+      rootByPath.set(process.platform === "win32" ? norm.toLowerCase() : norm, r);
+    }
+  }
+
+  const map = new Map<string, WorkspaceRootMeta>();
+  for (const ws of repository.getAllWorkspaces()) {
+    const normWsPath = normalizeFsPath(ws.rootPath);
+    const matchedRoot = rootByPath.get(
+      process.platform === "win32" ? normWsPath.toLowerCase() : normWsPath
+    );
+    map.set(ws.id, {
+      rootId: matchedRoot?.id ?? ws.id,
+      rootName: matchedRoot?.name ?? ws.name,
+    });
+  }
+  return map;
+}
+
+function rootMetaFromWorkspaces(
   workspaceId: string,
-  wsNameMap: ReadonlyMap<string, string>
-): string {
-  return wsNameMap.get(workspaceId) ?? "workspace";
+  wsMetaMap: ReadonlyMap<string, WorkspaceRootMeta>
+): WorkspaceRootMeta {
+  return wsMetaMap.get(workspaceId) ?? { rootId: workspaceId, rootName: "workspace" };
 }
 
 function isFileAllowed(
@@ -95,17 +127,16 @@ export function retrieveFromSqliteIndex(options: {
   readonly query: NormalizedQuery;
   readonly scannerSettings: ScannerSettings;
   readonly includeDependencies: boolean;
+  readonly roots?: readonly WorkspaceRoot[];
 }): readonly RetrievalCandidate[] {
-  const { repository, query, scannerSettings, includeDependencies } = options;
+  const { repository, query, scannerSettings, includeDependencies, roots } = options;
   if (repository.isClosed()) {
     return [];
   }
 
   const db = repository.getConnection().getDatabase();
   const filter = createFileFilter(scannerSettings);
-  const wsNameMap = new Map(
-    repository.getAllWorkspaces().map((ws) => [ws.id, ws.name])
-  );
+  const wsMetaMap = buildWorkspaceMetaMap(repository, roots);
 
   const candidates: RetrievalCandidate[] = [];
 
@@ -198,11 +229,13 @@ export function retrieveFromSqliteIndex(options: {
           reasons.push(`Matches qualifier "${qualifier}"`);
         }
 
+        const rootMeta = rootMetaFromWorkspaces(String(row["workspace_id"]), wsMetaMap);
         candidates.push({
           id: `sym::${symId}`,
           filePath: String(row["file_path"]),
           relativePath: relPath,
-          rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
+          rootId: rootMeta.rootId,
+          rootName: rootMeta.rootName,
           startLine: Number(row["start_line"]),
           endLine: Number(row["end_line"]),
           ...(typeof row["start_column"] === "number" ? { startColumn: row["start_column"] } : {}),
@@ -248,11 +281,13 @@ export function retrieveFromSqliteIndex(options: {
         // SQLite bm25() returns negative scores where smaller (more negative) is better.
         const normalizedBm25 = Math.min(0.85, 0.5 + Math.min(0.35, Math.abs(bm25Raw) * 0.05));
 
+        const ftsRootMeta = rootMetaFromWorkspaces(String(row["workspace_id"]), wsMetaMap);
         candidates.push({
           id: `fts::${symId}`,
           filePath: String(row["file_path"]),
           relativePath: relPath,
-          rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
+          rootId: ftsRootMeta.rootId,
+          rootName: ftsRootMeta.rootName,
           startLine: Number(row["start_line"]),
           endLine: Number(row["end_line"]),
           ...(typeof row["start_column"] === "number" ? { startColumn: row["start_column"] } : {}),
@@ -315,11 +350,13 @@ export function retrieveFromSqliteIndex(options: {
       if (bestPathScore > 0) {
         const fileSymbols = repository.getSymbolsForFile(file.id);
         const topSymbol = fileSymbols[0];
+        const fileRootMeta = rootMetaFromWorkspaces(file.workspaceId, wsMetaMap);
         candidates.push({
           id: `path::${file.id}`,
           filePath: file.path,
           relativePath: file.relativePath,
-          rootName: rootNameFromWorkspaces(file.workspaceId, wsNameMap),
+          rootId: fileRootMeta.rootId,
+          rootName: fileRootMeta.rootName,
           startLine: topSymbol?.startLine ?? 1,
           endLine: topSymbol?.endLine ?? 35,
           ...(topSymbol !== undefined
@@ -411,11 +448,13 @@ export function retrieveFromSqliteIndex(options: {
           typeof row["target_rel"] === "string" ? row["target_rel"] : null;
         const contextLabel = `${relType} ${targetName}${targetRel !== null ? ` (${targetRel})` : ""} [${status}]`;
 
+        const srcRootMeta = rootMetaFromWorkspaces(String(row["workspace_id"]), wsMetaMap);
         candidates.push({
           id: `rel::src::${String(row["id"])}`,
           filePath: String(row["source_file_path"]),
           relativePath: sourceRel,
-          rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
+          rootId: srcRootMeta.rootId,
+          rootName: srcRootMeta.rootName,
           startLine,
           endLine,
           symbolId: typeof row["source_sym_id"] === "string" ? row["source_sym_id"] : null,
@@ -438,14 +477,16 @@ export function retrieveFromSqliteIndex(options: {
           isFileAllowed(targetRel, filter) &&
           typeof row["target_sym_id"] === "string"
         ) {
+          const tgtRootMeta = rootMetaFromWorkspaces(
+            String(row["target_workspace_id"] ?? row["workspace_id"]),
+            wsMetaMap
+          );
           candidates.push({
             id: `rel::tgt::${String(row["id"])}`,
             filePath: row["target_file_path"],
             relativePath: targetRel,
-            rootName: rootNameFromWorkspaces(
-              String(row["target_workspace_id"] ?? row["workspace_id"]),
-              wsNameMap
-            ),
+            rootId: tgtRootMeta.rootId,
+            rootName: tgtRootMeta.rootName,
             startLine: Number(row["ts_start"] ?? 1),
             endLine: Number(row["ts_end"] ?? 10),
             symbolId: row["target_sym_id"],

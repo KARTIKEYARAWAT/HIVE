@@ -385,6 +385,7 @@ export async function assembleContext(
     evidence.push({
       relativePath: cand.relativePath,
       filePath: cand.filePath,
+      ...(cand.rootId !== undefined ? { rootId: cand.rootId } : {}),
       rootName: cand.rootName,
       startLine: sliced.startLine,
       endLine: sliced.endLine,

@@ -573,6 +573,7 @@ export async function searchWithRipgrepDetailed(
           id: `rg::${hit.absPath}::${hit.startLine}`,
           filePath: hit.absPath,
           relativePath: hit.relPath,
+          rootId: root.id,
           rootName: root.name,
           startLine: hit.startLine,
           endLine: hit.startLine,

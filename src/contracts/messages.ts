@@ -79,6 +79,7 @@ export interface DiagnosticEvent {
 }
 
 export interface RetrievalEvidenceItem {
+  readonly rootId?: string;
   readonly rootName?: string;
   readonly relativePath: string;
   readonly startLine: number;
@@ -104,6 +105,7 @@ export interface RetrievalSearchResponse {
 }
 
 export interface NavigationSourceReference {
+  readonly rootId?: string;
   readonly rootName?: string;
   readonly relativePath: string;
   readonly startLine: number;
@@ -126,6 +128,7 @@ export interface NavigationOutcome {
   readonly ok: boolean;
   readonly status: NavigationStatus;
   readonly relativePath: string;
+  readonly rootId?: string;
   readonly rootName?: string;
   readonly startLine: number;
   readonly endLine: number;
@@ -363,9 +366,26 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       const endLine = endLineRaw !== undefined ? Math.max(startLine, endLineRaw) : undefined;
       const startColumn = parsePositiveInt(payload["startColumn"]);
       const endColumn = parsePositiveInt(payload["endColumn"]);
+      const rawRootId = payload["rootId"];
+      if (rawRootId !== undefined && typeof rawRootId !== "string") {
+        return { ok: false, reason: "navigation:open payload.rootId must be a string." };
+      }
+      if (typeof rawRootId === "string" && (rawRootId.includes("\0") || rawRootId.length > 512)) {
+        return { ok: false, reason: "navigation:open payload.rootId is invalid." };
+      }
+      const rootId =
+        typeof rawRootId === "string" && rawRootId.trim() !== "" ? rawRootId.trim() : undefined;
+
+      const rawRootName = payload["rootName"];
+      if (rawRootName !== undefined && typeof rawRootName !== "string") {
+        return { ok: false, reason: "navigation:open payload.rootName must be a string." };
+      }
+      if (typeof rawRootName === "string" && (rawRootName.includes("\0") || rawRootName.length > 512)) {
+        return { ok: false, reason: "navigation:open payload.rootName is invalid." };
+      }
       const rootName =
-        typeof payload["rootName"] === "string" && payload["rootName"].trim() !== ""
-          ? payload["rootName"].trim()
+        typeof rawRootName === "string" && rawRootName.trim() !== ""
+          ? rawRootName.trim()
           : undefined;
       const symbolName =
         payload["symbolName"] === undefined || payload["symbolName"] === null
@@ -394,6 +414,7 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
           payload: {
             relativePath: payload["relativePath"].trim().replace(/\\/g, "/"),
             startLine,
+            ...(rootId !== undefined ? { rootId } : {}),
             ...(rootName !== undefined ? { rootName } : {}),
             ...(endLine !== undefined ? { endLine } : {}),
             ...(startColumn !== undefined ? { startColumn } : {}),

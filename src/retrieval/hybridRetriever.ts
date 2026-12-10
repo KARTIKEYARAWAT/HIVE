@@ -92,6 +92,7 @@ export class HybridRetriever {
           query,
           scannerSettings,
           includeDependencies,
+          roots,
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);

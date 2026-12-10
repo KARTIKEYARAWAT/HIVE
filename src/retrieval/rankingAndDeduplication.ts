@@ -141,6 +141,10 @@ function compareCandidatesDeterministic(a: RetrievalCandidate, b: RetrievalCandi
   if (pathCmp !== 0) {
     return pathCmp;
   }
+  const rootCmp = compareStringsDeterministic(a.rootId ?? a.rootName, b.rootId ?? b.rootName);
+  if (rootCmp !== 0) {
+    return rootCmp;
+  }
   if (a.startLine !== b.startLine) {
     return a.startLine - b.startLine;
   }
@@ -390,6 +394,7 @@ export function rankAndDeduplicateCandidates(
     const preferredSymbolName = existing.symbolName ?? cand.symbolName;
     const preferredSymbolKind = existing.symbolKind ?? cand.symbolKind;
     const preferredSignature = existing.signature ?? cand.signature;
+    const preferredRootId = existing.rootId ?? cand.rootId;
     const nextStartLine = Math.min(existing.startLine, cand.startLine);
     const nextEndLine = Math.max(existing.endLine, cand.endLine);
     const preferredStartColumn =
@@ -417,6 +422,7 @@ export function rankAndDeduplicateCandidates(
 
     merged[mergedIntoIndex] = {
       ...existing,
+      ...(preferredRootId !== undefined ? { rootId: preferredRootId } : {}),
       startLine: nextStartLine,
       endLine: nextEndLine,
       ...(preferredStartColumn !== undefined ? { startColumn: preferredStartColumn } : {}),
