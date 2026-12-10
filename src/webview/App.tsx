@@ -84,6 +84,7 @@ export function App(): JSX.Element {
           return;
 
         case "error:protocol":
+          setIsSearching(false);
           setConnectionState("error");
           setLastError(`${data.payload.code}: ${data.payload.message}`);
           appendEvent({

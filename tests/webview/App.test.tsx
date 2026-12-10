@@ -261,5 +261,28 @@ describe("HIVE Webview App", () => {
 
     expect(screen.queryByText(/No matching symbols, files, or text evidence found/)).toBeNull();
     expect(screen.getByText("src/auth.ts:L1-L4")).toBeTruthy();
+
+    // Protocol error during an active search must unfreeze the Search button and display error alert
+    fireEvent.change(input, { target: { value: "brokenQuery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.getByRole("button", { name: "Searching..." })).toBeTruthy();
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "error:protocol",
+            payload: {
+              code: "HANDLER_ERROR",
+              message: "Simulated search failure.",
+            },
+          },
+        })
+      );
+    });
+
+    expect((screen.getByRole("button", { name: "Search" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("alert").textContent).toContain("Simulated search failure.");
   });
 });

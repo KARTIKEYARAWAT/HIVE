@@ -260,6 +260,29 @@ describe("Phase 04 Real-Repository Retrieval Evaluation (HIVE codebase)", () => 
           `  [Neg Miss] ${testCase.id} "${testCase.query}" top=${result.evidence[0]?.relativePath} score=${result.evidence[0]?.score} methods=${result.evidence[0]?.matchedMethods.join("+")} reasons=${result.evidence[0]?.rankingExplanation}`
         );
       }
+      if (process.env["HIVE_EVAL_DEBUG"] === "1" && testCase.expectedPaths.length > 0) {
+        const expectedSet = new Set(testCase.expectedPaths);
+        const top5 = result.evidence.slice(0, 5);
+        const foundPaths = new Set(result.evidence.slice(0, 10).map((e) => e.relativePath));
+        const missing = testCase.expectedPaths.filter((p) => !foundPaths.has(p));
+        const irrelevantInTop5 = top5.filter((e) => !expectedSet.has(e.relativePath));
+        if (missing.length > 0 || irrelevantInTop5.length > 0) {
+          console.info(
+            `  [Debug ${testCase.id}] intent=${result.query.intent} tokens=[${result.query.tokens.join(",")}] query="${testCase.query}"`
+          );
+          if (missing.length > 0) {
+            console.info(`    MISSING from top10: ${missing.join(", ")}`);
+          }
+          for (let i = 0; i < Math.min(6, result.evidence.length); i += 1) {
+            const ev = result.evidence[i];
+            if (ev === undefined) continue;
+            const mark = expectedSet.has(ev.relativePath) ? "OK" : "NO";
+            console.info(
+              `    #${i + 1} [${mark}] ${ev.relativePath}:L${ev.startLine} sym=${ev.symbolName ?? "-"} score=${ev.score} methods=${ev.matchedMethods.join("+")} | ${ev.rankingExplanation}`
+            );
+          }
+        }
+      }
       evaluated.push({ testCase, result });
     }
 

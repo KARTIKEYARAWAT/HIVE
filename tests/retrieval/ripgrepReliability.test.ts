@@ -255,4 +255,36 @@ describe("Ripgrep packaging diagnostics and process reliability", () => {
     repo.close();
     managed.close();
   });
+
+  it("handles missing/inaccessible roots and Ripgrep timeouts gracefully without crashing", async () => {
+    const dir = await createTempDir("hive-rg-timeout-");
+    for (let i = 0; i < 60; i += 1) {
+      await writeFile(
+        dir,
+        `src/mod_${i}.ts`,
+        `export function timeoutScanCandidate_${i}(): string { return "timeoutScanCandidate"; }\n`
+      );
+    }
+
+    const query = normalizeQueryText("timeoutScanCandidate", classifyQueryIntent);
+    const out = await searchWithRipgrepDetailed({
+      roots: [
+        { id: "missing", name: "MissingRoot", rootPath: path.join(dir, "nonexistent-dir") },
+        { id: "real", name: "RealRoot", rootPath: dir },
+      ],
+      query,
+      scannerSettings: DEFAULT_SCANNER_SETTINGS,
+      logger: createSilentLogger(),
+      timeoutMs: 1,
+    });
+
+    expect(out.diagnostics.some((d) => d.includes('Workspace root "MissingRoot" does not exist'))).toBe(
+      true
+    );
+    expect(out.cancelled).toBe(false);
+    // Under a 1ms timeout on 60 files, Ripgrep either times out cleanly with diagnostic or completes fast with valid hits
+    expect(
+      out.diagnostics.some((d) => d.includes("timed out after 1ms")) || out.candidates.length > 0
+    ).toBe(true);
+  });
 });

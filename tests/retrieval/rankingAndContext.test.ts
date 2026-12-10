@@ -238,6 +238,84 @@ describe("Ranking and deduplication quality", () => {
     const res = rankAndDeduplicateCandidates(candidates, query);
     expect(res.ranked[0]?.rankingReasons.some((r) => r.includes("Token coverage"))).toBe(true);
   });
+
+  it("preserves confirmed caller coverage via relationshipContext, supports inflected stems, and documents score contributions", () => {
+    // 1. Dependency caller whose own signature omits the callee string
+    const depQuery = normalizeQueryText("what calls parseWebviewMessage", classifyQueryIntent);
+    const callerCand: RetrievalCandidate = {
+      id: "rel::src::caller",
+      filePath: "/repo/src/core/router.ts",
+      relativePath: "src/core/router.ts",
+      rootName: "repo",
+      startLine: 10,
+      endLine: 20,
+      symbolId: "sym-caller",
+      symbolName: "handleRawMessage",
+      symbolKind: "method",
+      signature: "async handleRawMessage(raw: unknown)",
+      method: "relationship",
+      matchedMethods: ["relationship"],
+      score: 0.9425,
+      rankingReasons: ["Relationship (calls parseWebviewMessage [confirmed])"],
+      relationshipContext: ["calls parseWebviewMessage (src/contracts/messages.ts) [confirmed]"],
+    };
+
+    const depRes = rankAndDeduplicateCandidates([callerCand], depQuery);
+    expect(depRes.ranked[0]?.score).toBeGreaterThan(1.2);
+    expect(depRes.ranked[0]?.rankingReasons.some((r) => r.includes("Intent weight x1.30"))).toBe(
+      true
+    );
+
+    // 2. Inflected natural-language terms match uninflected symbols via stemQueryToken
+    const nlQuery = normalizeQueryText(
+      "how are search results ranked deduplicated and assembled within token budget",
+      classifyQueryIntent
+    );
+    expect(nlQuery.tokens).toContain("search");
+    expect(nlQuery.tokens).not.toContain("within");
+
+    const nlCand: RetrievalCandidate = {
+      id: "sym::rank",
+      filePath: "/repo/src/retrieval/rankingAndDeduplication.ts",
+      relativePath: "src/retrieval/rankingAndDeduplication.ts",
+      rootName: "repo",
+      startLine: 100,
+      endLine: 150,
+      symbolId: "sym-rank",
+      symbolName: "rankAndDeduplicateCandidates",
+      symbolKind: "function",
+      signature: "export function rankAndDeduplicateCandidates(raw, query)",
+      method: "symbol_index",
+      matchedMethods: ["symbol_index"],
+      score: 0.72,
+      rankingReasons: ["Partial symbol match"],
+    };
+    const lowNoiseCand: RetrievalCandidate = {
+      id: "noise::search",
+      filePath: "/repo/src/core/router.ts",
+      relativePath: "src/core/router.ts",
+      rootName: "repo",
+      startLine: 1,
+      endLine: 3,
+      symbolId: "sym-search",
+      symbolName: "search",
+      symbolKind: "method",
+      signature: "search()",
+      method: "symbol_index",
+      matchedMethods: ["symbol_index"],
+      score: 0.92,
+      rankingReasons: ["Exact symbol"],
+    };
+
+    const nlRes = rankAndDeduplicateCandidates([lowNoiseCand, nlCand], nlQuery);
+    const rankReasons = nlRes.ranked.find((c) => c.symbolId === "sym-rank")?.rankingReasons ?? [];
+    const searchReasons =
+      nlRes.ranked.find((c) => c.symbolId === "sym-search")?.rankingReasons ?? [];
+    // Lowercase generic word "search" inside 7-token NL query must NOT receive +0.16 Case-exact boost
+    expect(searchReasons.some((r) => r.includes("+0.16"))).toBe(false);
+    expect(searchReasons.some((r) => r.includes("x0.24"))).toBe(true);
+    expect(rankReasons.some((r) => r.includes("Token coverage"))).toBe(true);
+  });
 });
 
 describe("Context assembler token limits and evidence preservation", () => {
@@ -393,5 +471,184 @@ describe("Context assembler token limits and evidence preservation", () => {
     const files = out.evidence.map((e) => e.relativePath);
     expect(files.filter((f) => f === "src/monolith.ts")).toHaveLength(2);
     expect(files).toContain("src/secondary.ts");
+  });
+
+  it("handles large functions, Unicode identifiers, multiple windows, multi-root paths, sensitive/stale files, and unresolved uncertainty", async () => {
+    const rootA = await createTempDir("hive-ctx-roota-");
+    const rootB = await createTempDir("hive-ctx-rootb-");
+
+    // 100-line large function + second distant symbol in the same file + Unicode identifier
+    const largeLines = [
+      "export function computeLargeMatrix_日本語(input: number): number {",
+      ...Array.from({ length: 95 }, (_, idx) => `  const step_${idx} = input + ${idx};`),
+      "  return step_94;",
+      "}",
+      "// separator comment",
+      "export function tailSummary_αβ(): number { return 7; }",
+    ];
+    const largeFileA = await writeFile(rootA, "src/index.ts", largeLines.join("\n"));
+    const indexFileB = await writeFile(
+      rootB,
+      "src/index.ts",
+      "export function computeLargeMatrix_日本語(): string { return 'rootB'; }\n"
+    );
+    const deletedFile = await writeFile(rootA, "src/deleted.ts", "export const gone = 1;\n");
+    await fs.unlink(deletedFile);
+    const envFile = await writeFile(rootA, ".env", "API_SECRET=should_never_surface\n");
+
+    const logger = createSilentLogger();
+    const query = normalizeQueryText("computeLargeMatrix_日本語 tailSummary_αβ", classifyQueryIntent);
+
+    const out = await assembleContext(
+      [
+        // Sensitive .env must be blocked by assembleContext defense-in-depth
+        {
+          id: "sens",
+          filePath: envFile,
+          relativePath: ".env",
+          rootName: "RootA",
+          startLine: 1,
+          endLine: 1,
+          symbolId: null,
+          symbolName: null,
+          symbolKind: null,
+          signature: "API_SECRET",
+          method: "ripgrep",
+          matchedMethods: ["ripgrep"],
+          score: 1.5,
+          rankingReasons: ["Sensitive"],
+        },
+        // Stale deleted file must be skipped cleanly
+        {
+          id: "stale",
+          filePath: deletedFile,
+          relativePath: "src/deleted.ts",
+          rootName: "RootA",
+          startLine: 1,
+          endLine: 1,
+          symbolId: "s-stale",
+          symbolName: "gone",
+          symbolKind: "variable",
+          signature: "gone",
+          method: "symbol_index",
+          matchedMethods: ["symbol_index"],
+          score: 1.4,
+          rankingReasons: ["Stale"],
+        },
+        // Large function in RootA (> maxSnippetLines=40 -> must truncate cleanly within token budget)
+        {
+          id: "largeA",
+          filePath: largeFileA,
+          relativePath: "src/index.ts",
+          rootName: "RootA",
+          startLine: 1,
+          endLine: 98,
+          symbolId: "s-large",
+          symbolName: "computeLargeMatrix_日本語",
+          symbolKind: "function",
+          signature: "export function computeLargeMatrix_日本語(input: number): number",
+          method: "symbol_index",
+          matchedMethods: ["symbol_index"],
+          score: 1.3,
+          rankingReasons: ["Large fn"],
+        },
+        // Subsumed window inside RootA lines 1..40 -> must be skipped as duplicate coverage
+        {
+          id: "subsumed",
+          filePath: largeFileA,
+          relativePath: "src/index.ts",
+          rootName: "RootA",
+          startLine: 5,
+          endLine: 10,
+          symbolId: null,
+          symbolName: null,
+          symbolKind: null,
+          signature: "step_4",
+          method: "ripgrep",
+          matchedMethods: ["ripgrep"],
+          score: 1.25,
+          rankingReasons: ["Inside large fn"],
+        },
+        // Second non-overlapping function in RootA at line 100 -> must be preserved
+        {
+          id: "tailA",
+          filePath: largeFileA,
+          relativePath: "src/index.ts",
+          rootName: "RootA",
+          startLine: 100,
+          endLine: 100,
+          symbolId: "s-tail",
+          symbolName: "tailSummary_αβ",
+          symbolKind: "function",
+          signature: "export function tailSummary_αβ(): number",
+          method: "symbol_index",
+          matchedMethods: ["symbol_index"],
+          score: 1.2,
+          rankingReasons: ["Tail fn"],
+        },
+        // Same relative path `src/index.ts` in RootB -> must NOT be deduplicated against RootA
+        {
+          id: "rootB",
+          filePath: indexFileB,
+          relativePath: "src/index.ts",
+          rootName: "RootB",
+          startLine: 1,
+          endLine: 1,
+          symbolId: "s-rootb",
+          symbolName: "computeLargeMatrix_日本語",
+          symbolKind: "function",
+          signature: "export function computeLargeMatrix_日本語(): string",
+          method: "symbol_index",
+          matchedMethods: ["symbol_index"],
+          score: 1.1,
+          rankingReasons: ["RootB fn"],
+        },
+      ],
+      query,
+      {
+        maxResults: 6,
+        maxTokens: 900,
+        maxSnippetLines: 25,
+        logger,
+      }
+    );
+
+    expect(out.totalTokens).toBeLessThanOrEqual(900);
+    expect(out.evidence.some((e) => e.relativePath === ".env")).toBe(false);
+    expect(out.evidence.some((e) => e.relativePath === "src/deleted.ts")).toBe(false);
+    expect(out.evidence.filter((e) => e.rootName === "RootA")).toHaveLength(2);
+    expect(out.evidence.some((e) => e.rootName === "RootB" && e.relativePath === "src/index.ts")).toBe(
+      true
+    );
+    const largeEv = out.evidence.find((e) => e.symbolName === "computeLargeMatrix_日本語" && e.rootName === "RootA");
+    expect(largeEv?.truncated).toBe(true);
+    expect(largeEv?.snippet).toContain("computeLargeMatrix_日本語");
+
+    // Lone unresolved relationship candidate (< minConfidence 0.32) must flag insufficientEvidence and keep [unresolved] label
+    const unresolvedOnly = await assembleContext(
+      [
+        {
+          id: "rel-unres",
+          filePath: indexFileB,
+          relativePath: "src/index.ts",
+          rootName: "RootB",
+          startLine: 1,
+          endLine: 1,
+          symbolId: null,
+          symbolName: null,
+          symbolKind: null,
+          signature: null,
+          method: "relationship",
+          matchedMethods: ["relationship"],
+          score: 0.24,
+          rankingReasons: ["Relationship (calls dynamicMissing [unresolved])"],
+          relationshipContext: ["calls dynamicMissing [unresolved]"],
+        },
+      ],
+      query,
+      { logger }
+    );
+    expect(unresolvedOnly.insufficientEvidence).toBe(true);
+    expect(unresolvedOnly.evidence[0]?.rankingExplanation).toContain("[unresolved]");
   });
 });
