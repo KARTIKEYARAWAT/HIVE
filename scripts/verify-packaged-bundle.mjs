@@ -82,6 +82,25 @@ function waitForPostedMessage(predicate, timeoutMs = 4000) {
 
 const mockVscode = {
   ProgressLocation: { Window: 10 },
+  TextEditorRevealType: { Default: 0, InCenter: 2 },
+  Position: class {
+    constructor(line, character) {
+      this.line = line;
+      this.character = character;
+    }
+  },
+  Range: class {
+    constructor(start, end) {
+      this.start = start;
+      this.end = end;
+    }
+  },
+  Selection: class {
+    constructor(anchor, active) {
+      this.start = anchor;
+      this.end = active;
+    }
+  },
   Uri: {
     file: (p) => ({ scheme: "file", fsPath: p, toString: () => p }),
     joinPath: (u, ...segs) => {
@@ -99,6 +118,13 @@ const mockVscode = {
       viewProvider = provider;
       return { dispose: () => {} };
     },
+    showTextDocument: async (doc, opts) => ({
+      document: doc,
+      selection: opts?.selection,
+      revealRange: () => {},
+    }),
+    showQuickPick: async () => undefined,
+    showWarningMessage: async () => undefined,
     showErrorMessage: async () => undefined,
     showInformationMessage: async () => undefined,
     showInputBox: async () => "helloPkg",
@@ -121,6 +147,15 @@ const mockVscode = {
   workspace: {
     name: "PackagedSmokeWorkspace",
     workspaceFolders: [{ name: "SmokeRepo", uri: { scheme: "file", fsPath: wsDir } }],
+    openTextDocument: async (uri) => {
+      const text = fs.readFileSync(uri.fsPath, "utf8");
+      const lines = text.split(/\r?\n/);
+      return {
+        uri,
+        lineCount: lines.length,
+        lineAt: (idx) => ({ text: lines[idx] ?? "" }),
+      };
+    },
     getConfiguration: () => ({ get: () => undefined }),
     createFileSystemWatcher: () => ({
       onDidCreate: () => ({ dispose: () => {} }),
@@ -187,6 +222,7 @@ async function main() {
       "hive.scanWorkspace",
       "hive.cancelScan",
       "hive.searchCode",
+      "hive.navigateToSymbol",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -246,6 +282,24 @@ async function main() {
       throw new Error("hive.searchCode command did not append formatted retrieval context to OutputChannel.");
     }
 
+    const navPromise = waitForPostedMessage((m) => m.type === "navigation:result");
+    const firstEv = search1.payload.evidence[0];
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "navigation:open",
+      payload: {
+        rootName: firstEv.rootName,
+        relativePath: firstEv.relativePath,
+        startLine: firstEv.startLine,
+        endLine: firstEv.endLine,
+        symbolName: firstEv.symbolName,
+      },
+    });
+    const navRes = await navPromise;
+    if (!navRes.payload.ok || navRes.payload.relativePath !== "src/a.ts") {
+      throw new Error(`Packaged navigation:open failed: ${JSON.stringify(navRes.payload)}`);
+    }
+
     await ext.deactivate();
 
     // Simulate extension restart against same storageUri and verify retrieval still succeeds immediately
@@ -295,7 +349,7 @@ async function main() {
 
       const targetMarker = fs.readFileSync(path.resolve("dist/bin/.target"), "utf8").trim();
       console.log(
-        `[verify-packaged-bundle] OK: platform=${platformKey}, target=${targetMarker}, rg=${rgPlatformBin}, commands=${expectedCommands.length}, files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, bridgeSearches=3, restartPersisted=true`
+        `[verify-packaged-bundle] OK: platform=${platformKey}, target=${targetMarker}, rg=${rgPlatformBin}, commands=${expectedCommands.length}, files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, bridgeSearches=3, navVerified=true, restartPersisted=true`
       );
     } finally {
       db.close();

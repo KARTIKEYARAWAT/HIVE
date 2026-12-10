@@ -49,6 +49,39 @@ describe("parseWebviewMessage", () => {
         payload: { query: "HiveService", maxResults: 5, maxTokens: 1000 },
       },
     });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: {
+          rootName: "HIVE",
+          relativePath: "src/core/hiveService.ts",
+          startLine: 10,
+          endLine: 12,
+          startColumn: 2,
+          endColumn: 20,
+          symbolName: "HiveService",
+          symbolKind: "class",
+        },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: {
+          rootName: "HIVE",
+          relativePath: "src/core/hiveService.ts",
+          startLine: 10,
+          endLine: 12,
+          startColumn: 2,
+          endColumn: 20,
+          symbolName: "HiveService",
+          symbolKind: "class",
+        },
+      },
+    });
   });
 
   it("accepts valid diagnostics:ping and allowed command:execute messages", () => {
@@ -110,6 +143,27 @@ describe("parseWebviewMessage", () => {
         payload: { query: "   " },
       }).ok
     ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: { relativePath: "../outside/secret.ts", startLine: 1 },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: { relativePath: "file:///etc/passwd", startLine: 1 },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: { relativePath: "src/index.ts", startLine: 0 },
+      }).ok
+    ).toBe(false);
   });
 });
 
@@ -120,6 +174,23 @@ describe("isExtensionMessage", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "diagnostics:pong",
         payload: { nonce: "abc", respondedAt: "2026-12-09T00:00:00.000Z" },
+      })
+    ).toBe(true);
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:result",
+        payload: {
+          ok: true,
+          status: "navigated",
+          relativePath: "src/index.ts",
+          startLine: 1,
+          endLine: 1,
+          startColumn: 1,
+          endColumn: 1,
+          symbolName: null,
+          message: "Opened src/index.ts",
+        },
       })
     ).toBe(true);
 

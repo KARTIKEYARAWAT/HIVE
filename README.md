@@ -64,6 +64,11 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
    - Multi-channel candidate retrieval combining Ripgrep (`@vscode/ripgrep` with bounded root concurrency, active cancellation/timeout cleanup, stderr & exit-status diagnostics, and buffer caps), SQLite FTS5 (`symbols_fts`), Tree-sitter symbol index, file-path matching, and cross-file relationships.
    - Intent-weighted ranking, low multi-term coverage penalties, overlapping window preservation without merging distinct symbol IDs, configurable `TokenEstimator` context assembly with per-file diversity caps, match-preserving truncation, insufficient-evidence detection, and citation-formatted output.
 
+6. **VS Code Source Navigation (`src/extension/navigationService.ts`, `src/webview/components/SearchCard.tsx`)**
+   - Validated workspace-contained navigation enforcing strict relative-path checks, multi-root disambiguation, sensitive-file rejection, and canonical symlink boundary checks (`realpath`).
+   - Live SQLite symbol revalidation for edited/moved functions, classes, and nested symbols, document line/column clamping (`stale_adjusted`), centered reveal (`TextEditorRevealType.InCenter`), and exact range selection highlighting.
+   - Interactive click-to-navigate Webview result cards displaying title/symbol, file path, line/column range, code preview, relevance explanation, and ambiguity candidates, plus Command Palette navigation (`hive.navigateToSymbol` and `hive.searchCode` QuickPick).
+
 ---
 
 ## Available VS Code Commands & Settings
@@ -72,7 +77,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
 - `HIVE: Open Companion` (`hive.openView`) — Focuses the HIVE Activity Bar sidebar view.
 - `HIVE: Scan Workspace` (`hive.scanWorkspace`) — Runs a workspace scan with progress and cancellation support.
 - `HIVE: Cancel Workspace Scan` (`hive.cancelScan`) — Cancels an active scan.
-- `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, and prints cited evidence to the HIVE Output Channel.
+- `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, prints cited evidence to the HIVE Output Channel, and opens a QuickPick to navigate directly to a match.
+- `HIVE: Go to Indexed Symbol` (`hive.navigateToSymbol`) — Resolves an indexed workspace symbol (with ambiguity chooser when multiple matches exist) and jumps to its exact range in the editor.
 - `HIVE: Refresh Workspace Status` (`hive.refreshStatus`) — Refreshes workspace and scan summary state in the Webview.
 - `HIVE: Show Output Logs` (`hive.showLogs`) — Reveals the `HIVE` Output Channel.
 - `HIVE: Open Settings` (`hive.openSettings`) — Opens VS Code settings filtered to `hive.`.
@@ -188,5 +194,6 @@ Metric definitions:
 - **Phase 01 — Workspace Scanner** (Completed)
 - **Phase 02 — Tree-sitter Code Intelligence** (Completed)
 - **Phase 03 — SQLite Persistent Indexing & Cross-File Relationships** (Completed)
-- **Phase 04 — Hybrid Retrieval & Basic RAG** (Automated implementation & quality gates verified; live VS Code `F5` Electron validation pending)
-- **Phase 05+ — Local LLM Reasoning, Agent Orchestration & Local Voice** (Planned: Ollama, Google ADK, local speech)
+- **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed; automated evaluation & cross-platform CI verified)
+- **Phase 05 — VS Code Source Navigation** (Implemented; automated navigation, contract, bridge & Webview tests verified; live VS Code `F5` Electron walkthrough pending)
+- **Phase 06+ — Local LLM Reasoning, Agent Orchestration & Local Voice** (Planned: Ollama, Google ADK, local speech)

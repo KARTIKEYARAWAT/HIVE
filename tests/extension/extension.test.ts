@@ -49,6 +49,7 @@ describe("HIVE VS Code extension integration", () => {
     expect(__mockState.registeredCommands.has("hive.scanWorkspace")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.cancelScan")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.searchCode")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.navigateToSymbol")).toBe(true);
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith("**/*");
 
     // Resolve WebviewView
@@ -114,6 +115,26 @@ describe("HIVE VS Code extension integration", () => {
 
     await vscode.commands.executeCommand("hive.scanWorkspace");
     await vscode.commands.executeCommand("hive.cancelScan");
+
+    // Simulate Webview navigation:open against missing workspace file (safe error response, no throw)
+    mockView.webview.emitReceiveMessage({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: {
+        rootName: "HIVE",
+        relativePath: "src/nonexistentFile.ts",
+        startLine: 1,
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(mockView.webview.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:result",
+        payload: expect.objectContaining({ ok: false, status: "missing_file" }),
+      })
+    );
 
     for (const sub of context.subscriptions) {
       sub.dispose();

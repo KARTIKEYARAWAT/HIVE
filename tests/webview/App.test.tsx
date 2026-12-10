@@ -154,10 +154,14 @@ describe("HIVE Webview App", () => {
               durationMs: 4,
               evidence: [
                 {
+                  rootName: "HIVE",
                   relativePath: "src/core/hiveService.ts",
                   startLine: 10,
                   endLine: 12,
+                  startColumn: 1,
+                  endColumn: 26,
                   symbolName: "HiveService",
+                  symbolKind: "class",
                   method: "symbol_index+fts5",
                   score: 1.25,
                   rankingExplanation: 'Exact symbol match "HiveService"',
@@ -169,8 +173,26 @@ describe("HIVE Webview App", () => {
         })
       );
     });
-    expect(screen.getByText("src/core/hiveService.ts:L10-L12")).toBeTruthy();
+    expect(screen.getByText(/src\/core\/hiveService\.ts:L10-L12/)).toBeTruthy();
+    expect(screen.getByText('Exact symbol match "HiveService"')).toBeTruthy();
     expect(screen.getByText("export class HiveService {}")).toBeTruthy();
+
+    // Clicking the retrieved result dispatches navigation:open to the extension host
+    fireEvent.click(screen.getByRole("button", { name: /HiveService/ }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: {
+        rootName: "HIVE",
+        relativePath: "src/core/hiveService.ts",
+        startLine: 10,
+        endLine: 12,
+        startColumn: 1,
+        endColumn: 26,
+        symbolName: "HiveService",
+        symbolKind: "class",
+      },
+    });
 
     // Handle protocol error banner
     act(() => {
@@ -260,7 +282,44 @@ describe("HIVE Webview App", () => {
     });
 
     expect(screen.queryByText(/No matching symbols, files, or text evidence found/)).toBeNull();
-    expect(screen.getByText("src/auth.ts:L1-L4")).toBeTruthy();
+    expect(screen.getByText(/src\/auth\.ts:L1-L4/)).toBeTruthy();
+
+    // Ambiguous symbol navigation response displays clickable candidate chooser buttons
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "navigation:result",
+            payload: {
+              ok: false,
+              status: "ambiguous",
+              relativePath: "src/shared/processor.ts",
+              startLine: 1,
+              endLine: 1,
+              startColumn: 1,
+              endColumn: 1,
+              symbolName: "processTask",
+              message: "Ambiguous multi-root file found.",
+              candidates: [
+                { rootName: "Core", relativePath: "src/shared/processor.ts", startLine: 1 },
+                { rootName: "Billing", relativePath: "src/shared/processor.ts", startLine: 1 },
+              ],
+            },
+          },
+        })
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: /\[Billing\] src\/shared\/processor\.ts:L1/ }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: {
+        rootName: "Billing",
+        relativePath: "src/shared/processor.ts",
+        startLine: 1,
+      },
+    });
 
     // Protocol error during an active search must unfreeze the Search button and display error alert
     fireEvent.change(input, { target: { value: "brokenQuery" } });

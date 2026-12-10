@@ -37,6 +37,10 @@ export class MockUri {
     return `vscode-webview://mock/${this.path.replace(/^\/+/, "")}`;
   }
 
+  static file(fsPath: string): MockUri {
+    return new MockUri(fsPath);
+  }
+
   static joinPath(base: MockUri, ...segments: string[]): MockUri {
     const joined = [base.fsPath, ...segments].join("/");
     return new MockUri(joined);
@@ -132,6 +136,31 @@ export const ProgressLocation = {
   Notification: 15,
 };
 
+export const TextEditorRevealType = {
+  Default: 0,
+  InCenter: 2,
+};
+
+export class Position {
+  readonly line: number;
+  readonly character: number;
+  constructor(line: number, character: number) {
+    this.line = line;
+    this.character = character;
+  }
+}
+
+export class Range {
+  readonly start: Position;
+  readonly end: Position;
+  constructor(start: Position, end: Position) {
+    this.start = start;
+    this.end = end;
+  }
+}
+
+export class Selection extends Range {}
+
 export const __mockState = {
   registeredCommands,
   registeredViewProviders,
@@ -151,8 +180,12 @@ export const __mockState = {
     };
     window.createOutputChannel.mockClear();
     window.registerWebviewViewProvider.mockClear();
+    window.showTextDocument.mockClear();
+    window.showQuickPick.mockClear();
+    window.showWarningMessage.mockClear();
     window.showErrorMessage.mockClear();
     window.withProgress.mockClear();
+    workspace.openTextDocument.mockClear();
     commands.registerCommand.mockClear();
     commands.executeCommand.mockClear();
     workspace.createFileSystemWatcher.mockClear();
@@ -203,6 +236,14 @@ export const window = {
       };
     }
   ),
+  showTextDocument: vi.fn(async (doc: { uri?: MockUri }, options?: { selection?: Range }) => ({
+    document: doc,
+    selection: options?.selection,
+    revealRange: vi.fn(),
+  })),
+  showQuickPick: vi.fn(async () => undefined),
+  showInputBox: vi.fn(async () => undefined),
+  showWarningMessage: vi.fn(async () => undefined),
   showErrorMessage: vi.fn(async () => undefined),
   withProgress: vi.fn(
     async (
@@ -249,6 +290,11 @@ export const workspace = {
       uri: new MockUri("/workspace/HIVE"),
     },
   ],
+  openTextDocument: vi.fn(async (uri: MockUri) => ({
+    uri,
+    lineCount: 50,
+    lineAt: (idx: number) => ({ text: `mock line ${idx + 1} content` }),
+  })),
   getConfiguration: vi.fn((_section: string) => ({
     get: <T>(key: string): T | undefined => mockConfigValues[key] as T | undefined,
   })),

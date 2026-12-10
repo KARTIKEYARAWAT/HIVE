@@ -27,9 +27,21 @@ function createTestSetup() {
   });
 
   const executeBridgeCommand = vi.fn(async () => undefined);
+  const openReference = vi.fn(async (ref) => ({
+    ok: true,
+    status: "navigated" as const,
+    relativePath: ref.relativePath,
+    startLine: ref.startLine,
+    endLine: ref.endLine ?? ref.startLine,
+    startColumn: ref.startColumn ?? 1,
+    endColumn: ref.endColumn ?? 1,
+    symbolName: ref.symbolName ?? null,
+    message: `Opened ${ref.relativePath}:L${ref.startLine}`,
+  }));
   const router = new MessageRouter({
     hiveService,
     commandExecutor: { executeBridgeCommand },
+    navigationActions: { openReference },
     logger,
   });
 
@@ -41,7 +53,7 @@ function createTestSetup() {
     },
   };
 
-  return { router, transport, posted, logs, executeBridgeCommand };
+  return { router, transport, posted, logs, executeBridgeCommand, openReference };
 }
 
 describe("MessageRouter", () => {
@@ -120,6 +132,38 @@ describe("MessageRouter", () => {
       protocolVersion: PROTOCOL_VERSION,
       type: "error:protocol",
       payload: { code: "HANDLER_ERROR", message: "Host unavailable" },
+    });
+  });
+
+  it("forwards valid navigation:open requests and emits navigation:result", async () => {
+    const { router, transport, posted, openReference } = createTestSetup();
+
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: {
+          rootName: "HIVE",
+          relativePath: "src/core/hiveService.ts",
+          startLine: 15,
+          endLine: 20,
+          symbolName: "HiveService",
+        },
+      },
+      transport
+    );
+
+    expect(openReference).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rootName: "HIVE",
+        relativePath: "src/core/hiveService.ts",
+        startLine: 15,
+      })
+    );
+    expect(posted[0]).toMatchObject({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:result",
+      payload: { ok: true, status: "navigated" },
     });
   });
 });

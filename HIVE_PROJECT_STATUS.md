@@ -1,7 +1,7 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 04 — Hybrid Retrieval and Basic RAG** (Automated implementation & quality gates verified; live Electron Extension Development Host `F5` checklist remains manual before release sign-off)
+- **Phase 05 — VS Code Source Navigation** (Implemented & automated checks verified; live Electron Extension Development Host `F5` checklist remains manual before release sign-off)
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -15,6 +15,11 @@
   - Intent-weighted scoring, low multi-term coverage penalties, doc/test file weighting, distinct-symbol preservation, and cross-case identifier normalization (`src/retrieval/rankingAndDeduplication.ts`).
   - Token-aware context assembly (`src/retrieval/contextAssembler.ts`) with pluggable `TokenEstimator`, match-preserving truncation, per-file diversity caps, window-subsumption deduplication, sensitive-path re-checks, stale-file skipping, and insufficient-evidence detection.
   - Citation-preserving RAG formatter (`src/retrieval/evidenceFormatter.ts`), `hive.searchCode` VS Code command, `retrieval:search` / `retrieval:result` bridge messages, and Webview `SearchCard`.
+- **Phase 05**: VS Code Source Navigation milestone (`src/extension/navigationService.ts`, `src/contracts/messages.ts`, `src/core/messageRouter.ts`, `src/extension/commands.ts`, `src/webview/components/SearchCard.tsx`):
+  - Typed `navigation:open` / `navigation:result` bridge contracts rejecting traversal (`..`), absolute/scheme paths, sensitive files, and symlink escapes outside permitted workspace roots.
+  - Exact line and column navigation to files, functions, classes, and nested symbols with `TextEditorRevealType.InCenter` centering and range selection highlighting.
+  - Pre-navigation revalidation against live workspace files and `HiveIndexRepository` (`findSymbolsByName`) to handle moved symbol ranges, clamp stale line/column positions (`stale_adjusted`), surface clear errors for deleted/missing files (`missing_file`), and disambiguate multi-root or multi-match symbols (`ambiguous` + QuickPick / Webview candidate chooser).
+  - Enhanced `SearchCard` result items displaying symbol/result title, file path, line/column range, code snippet preview, and relevance explanation with click-to-open navigation, plus `hive.navigateToSymbol` and `hive.searchCode` QuickPick editor jumping.
 
 ## Existing Architecture
 ```text
@@ -67,11 +72,11 @@ Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e
 - **Combined MRR / nDCG@5 / nDCG@10**: `1.000` / `0.988` / `0.988` (`natural_language` `R@5=1.000`, `MRR=1.000`; `architectural` `R@5=1.000`, `MRR=1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `6/6`
 
-### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 56 files, 26 queries)
-Measured after Phase 04 improvements (`OracleMaxP@5 = 0.355`):
+### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 57 files, 26 queries)
+Measured after Phase 05 additions (`OracleMaxP@5 = 0.355`):
 - **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`, up from `0.291` Strict P@5; `RetP@5` decreased from `0.544` under comparable conditions because Pass-1 unique-file diversity spreads top-5 across distinct files on single-file queries while `bodyMatchedTerms` boosts bystander Ripgrep matches, increasing the unique-returned denominator toward `5`)
 - **Recall@5 / Recall@10**: `0.932` / `0.966` (up from CI baseline `0.860`/`0.920`)
-- **MRR / nDCG@5 / nDCG@10**: `0.955` / `0.906` / `0.921` (natural-language `R@5`: `0.938`, `MRR`: `0.938`, `nDCG@5`: `0.864`; dependency `R@5`: `1.000`, `MRR`: `1.000`)
+- **MRR / nDCG@5 / nDCG@10**: `0.955` / `0.905` / `0.919` (natural-language `R@5`: `0.938`, `MRR`: `0.938`, `nDCG@5`: `0.861`; dependency `R@5`: `1.000`, `MRR`: `1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
@@ -86,9 +91,9 @@ Measured after Phase 04 improvements (`OracleMaxP@5 = 0.355`):
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`24` test files, `79` tests).
+- `npm test`: Run Vitest suite (`25` test files, `83` tests).
 - `npm run build`: Build production extension bundle, Webview bundle, Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
-- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, commands, search round-trips, and SQLite persistence.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, 8 commands, search & navigation round-trips, and SQLite persistence.
 
 ## Phase 05 Prerequisite Readiness Audit (No Phase 05 Implemented)
 - **Retrieval Interface**: `HybridRetriever.retrieve(...)` returns typed `RetrievalResult` with `query`, `evidence`, `insufficientEvidence`, `totalTokens`, `durationMs`, and `formattedContext` cleanly decoupled from VS Code/DOM/LLM APIs.
@@ -104,8 +109,8 @@ Measured after Phase 04 improvements (`OracleMaxP@5 = 0.355`):
 - Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 05+.
 
 ## Next Phase
-- **Phase 05**: Local LLM inference & grounded explanation (Ollama integration consuming `HybridRetriever` context — scope to be defined at Phase 05 kickoff).
+- **Phase 06**: Local LLM inference & grounded explanation (Ollama integration consuming retrieval context and verified source references — scope to be defined at Phase 06 kickoff).
 
 ## Outstanding Decisions
-- Confirm default local Ollama model recommendations and streaming bridge protocol for Phase 05.
-- Confirm whether Phase 05 should support optional user-configurable context token budgets per model window.
+- Confirm default local Ollama model recommendations and streaming bridge protocol for Phase 06.
+- Confirm whether Phase 06 should support optional user-configurable context token budgets per model window.
