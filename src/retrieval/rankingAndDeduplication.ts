@@ -33,7 +33,7 @@ const INTENT_METHOD_WEIGHTS: Readonly<Record<QueryIntent, Readonly<Record<Retrie
     symbol_index: 1.3,
     fts5: 1.1,
     file_path: 0.85,
-    relationship: 0.95,
+    relationship: 0.65,
     ripgrep: 0.8,
   },
   file_path: {
@@ -258,7 +258,7 @@ export function rankAndDeduplicateCandidates(
     return pathCmp !== 0 ? pathCmp : a.startLine - b.startLine;
   });
 
-  const merged: RetrievalCandidate[] = [];
+  const merged: (RetrievalCandidate & { readonly _fusionAccum?: number })[] = [];
   const byCanonicalFile = new Map<string, number[]>();
 
   for (const cand of rescored) {
@@ -325,10 +325,17 @@ export function rankAndDeduplicateCandidates(
       },
       query
     );
-    const multiSignalBonus =
-      hasNewMethod && (mergedCoverage.total < 3 || mergedCoverage.ratio >= 0.35)
+
+    // Cap total accumulated multi-signal bonus at +0.18 and suppress weak-coverage fusion stacking
+    const prevFusion = existing._fusionAccum ?? 0;
+    const maxAdditionalFusion = Math.max(0, 0.18 - prevFusion);
+    const rawFusion =
+      hasNewMethod && (mergedCoverage.total < 3 || mergedCoverage.ratio >= 0.45)
         ? 0.12 * Math.max(0.25, mergedCoverage.ratio)
-        : 0;
+        : hasNewMethod && mergedCoverage.ratio >= 0.35
+          ? 0.04 * mergedCoverage.ratio
+          : 0;
+    const multiSignalBonus = Math.min(maxAdditionalFusion, rawFusion);
 
     const preferredSymbolId = existing.symbolId ?? cand.symbolId;
     const preferredSymbolName = existing.symbolName ?? cand.symbolName;
@@ -366,11 +373,14 @@ export function rankAndDeduplicateCandidates(
       rankingReasons: Array.from(
         new Set([...existing.rankingReasons, ...cand.rankingReasons, ...extraReasons])
       ),
+      _fusionAccum: prevFusion + multiSignalBonus,
       ...(mergedRelContext.length > 0 ? { relationshipContext: mergedRelContext } : {}),
     };
   }
 
-  merged.sort((a, b) => {
+  const cleanedMerged: RetrievalCandidate[] = merged.map(({ _fusionAccum: _, ...rest }) => rest);
+
+  cleanedMerged.sort((a, b) => {
     const scoreDiff = b.score - a.score;
     if (Math.abs(scoreDiff) > 1e-6) {
       return scoreDiff;
@@ -379,9 +389,26 @@ export function rankAndDeduplicateCandidates(
     return pathCmp !== 0 ? pathCmp : a.startLine - b.startLine;
   });
 
+  // Prune low-confidence noise tail after an exact file_path match so unrelated imports
+  // do not clutter the top 5 evidence slots.
+  const topCandidate = cleanedMerged[0];
+  let finalRanked = cleanedMerged;
+  if (
+    topCandidate !== undefined &&
+    query.intent === "file_path" &&
+    topCandidate.matchedMethods.includes("file_path") &&
+    topCandidate.score >= 1.2
+  ) {
+    finalRanked = cleanedMerged.filter(
+      (c) =>
+        normalizeFsPath(c.filePath).toLowerCase() ===
+          normalizeFsPath(topCandidate.filePath).toLowerCase() || c.score >= topCandidate.score * 0.72
+    );
+  }
+
   return {
-    ranked: merged,
+    ranked: finalRanked,
     totalBeforeDeduplication: rawCandidates.length,
-    deduplicatedCount: rawCandidates.length - merged.length,
+    deduplicatedCount: rawCandidates.length - finalRanked.length,
   };
 }

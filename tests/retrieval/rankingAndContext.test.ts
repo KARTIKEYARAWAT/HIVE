@@ -316,6 +316,75 @@ describe("Ranking and deduplication quality", () => {
     expect(searchReasons.some((r) => r.includes("x0.24"))).toBe(true);
     expect(rankReasons.some((r) => r.includes("Token coverage"))).toBe(true);
   });
+
+  it("caps multi-signal fusion bonus stacking on weak relevance and prunes tail noise after exact path hits", () => {
+    // Multi-signal fusion cap (<= +0.18 total, suppressed on low-coverage weak matches)
+    const nlQuery = normalizeQueryText(
+      "distributed tracing telemetry collector exporter pipeline",
+      classifyQueryIntent
+    );
+    const weakA: RetrievalCandidate = {
+      id: "w1",
+      filePath: "/repo/src/pipeline.ts",
+      relativePath: "src/pipeline.ts",
+      rootName: "repo",
+      startLine: 10,
+      endLine: 12,
+      symbolId: "sym-w",
+      symbolName: "pipeline",
+      symbolKind: "function",
+      signature: "function pipeline()",
+      method: "symbol_index",
+      matchedMethods: ["symbol_index"],
+      score: 0.62,
+      rankingReasons: ["Partial"],
+    };
+    const weakB: RetrievalCandidate = { ...weakA, id: "w2", method: "fts5", matchedMethods: ["fts5"], score: 0.55 };
+    const weakC: RetrievalCandidate = { ...weakA, id: "w3", method: "ripgrep", matchedMethods: ["ripgrep"], score: 0.50 };
+    const weakD: RetrievalCandidate = { ...weakA, id: "w4", method: "relationship", matchedMethods: ["relationship"], score: 0.50 };
+
+    const capped = rankAndDeduplicateCandidates([weakA, weakB, weakC, weakD], nlQuery);
+    // Coverage is 1/6 (low < 0.30) -> must stay clamped <= 0.29 despite 4 channels!
+    expect(capped.ranked[0]?.score).toBeLessThanOrEqual(0.29);
+
+    // Exact file_path match prunes unrelated low-score tail noise (< 72% of exact top file score)
+    const pathQuery = normalizeQueryText("src/extension/hiveViewProvider.ts", classifyQueryIntent);
+    const exactFile: RetrievalCandidate = {
+      id: "p1",
+      filePath: "/repo/src/extension/hiveViewProvider.ts",
+      relativePath: "src/extension/hiveViewProvider.ts",
+      rootName: "repo",
+      startLine: 1,
+      endLine: 10,
+      symbolId: "s-vp",
+      symbolName: "HiveViewProvider",
+      symbolKind: "class",
+      signature: "export class HiveViewProvider",
+      method: "file_path",
+      matchedMethods: ["file_path"],
+      score: 0.95,
+      rankingReasons: ["Exact path"],
+    };
+    const noisyPeer: RetrievalCandidate = {
+      id: "p2",
+      filePath: "/repo/src/contracts/messages.ts",
+      relativePath: "src/contracts/messages.ts",
+      rootName: "repo",
+      startLine: 1,
+      endLine: 5,
+      symbolId: "s-ext",
+      symbolName: "isExtensionMessage",
+      symbolKind: "function",
+      signature: "export function isExtensionMessage",
+      method: "fts5",
+      matchedMethods: ["fts5"],
+      score: 0.65,
+      rankingReasons: ["FTS extension"],
+    };
+    const pathRes = rankAndDeduplicateCandidates([exactFile, noisyPeer], pathQuery);
+    expect(pathRes.ranked).toHaveLength(1);
+    expect(pathRes.ranked[0]?.relativePath).toBe("src/extension/hiveViewProvider.ts");
+  });
 });
 
 describe("Context assembler token limits and evidence preservation", () => {

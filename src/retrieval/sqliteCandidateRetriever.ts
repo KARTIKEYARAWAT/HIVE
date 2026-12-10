@@ -164,9 +164,22 @@ export function retrieveFromSqliteIndex(options: {
         const symName = String(row["name"]);
         const exactMatch = symName.toLowerCase() === leafName.toLowerCase();
         const caseExact = symName === leafName;
-        let score = caseExact ? 0.92 : exactMatch ? 0.85 : 0.6;
+        const isLowercaseNlSubword =
+          query.intent === "hybrid" &&
+          query.tokens.length >= 4 &&
+          !/[A-Z_.]/.test(symName) &&
+          !/[A-Z_.]/.test(leafName);
+        let score = isLowercaseNlSubword
+          ? 0.62
+          : caseExact
+            ? 0.92
+            : exactMatch
+              ? 0.85
+              : 0.6;
         const reasons: string[] = [
-          exactMatch ? `Exact symbol match "${symName}"` : `Partial symbol match "${symName}"`,
+          exactMatch && !isLowercaseNlSubword
+            ? `Exact symbol match "${symName}"`
+            : `Partial symbol match "${symName}"`,
         ];
 
         if (qualifier !== undefined && String(row["signature"] ?? "").includes(qualifier)) {
@@ -245,10 +258,12 @@ export function retrieveFromSqliteIndex(options: {
   }
 
   // 3. File-path lookup
-  const pathCandidates = [...query.pathHints, ...query.tokens.filter((t) => t.length >= 3)].slice(
-    0,
-    6
-  );
+  // When explicit pathHints are present (e.g. "src/extension/hiveViewProvider.ts"), do not
+  // match individual parent directory tokens (like "extension") against unrelated file stems.
+  const pathCandidates =
+    query.pathHints.length > 0
+      ? query.pathHints.slice(0, 6)
+      : query.tokens.filter((t) => t.length >= 3).slice(0, 6);
   if (pathCandidates.length > 0) {
     const allFiles = repository.getAllFiles();
     for (const file of allFiles) {
