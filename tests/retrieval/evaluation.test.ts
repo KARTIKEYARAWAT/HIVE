@@ -11,6 +11,7 @@ import { PersistentIndexer } from "../../src/storage/persistentIndexer.js";
 import { openManagedSqliteDatabase } from "../../src/storage/sqliteDatabase.js";
 import { discoverWorkspaceFiles } from "../../src/workspace/workspaceDiscovery.js";
 import { EVALUATION_CORPUS_FILES, RETRIEVAL_EVAL_DATASET } from "./evalDataset.js";
+import { evaluateRetrievalBatch } from "./evalMetrics.js";
 
 const tempDirs: string[] = [];
 
@@ -22,8 +23,8 @@ afterAll(async () => {
   );
 });
 
-describe("Phase 04 Hybrid Retrieval Evaluation (44-question dataset)", () => {
-  it("measures Precision@5, Recall@5, Recall@10, MRR, latency, context size, and duplicates", async () => {
+describe("Phase 04 Synthetic Regression Retrieval Evaluation (50-question corpus)", () => {
+  it("measures strict Precision@5, Recall@5, Recall@10, MRR, nDCG@5/10, and per-category breakdown", async () => {
     const wsDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-eval-ws-"));
     const dbDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-eval-db-"));
     tempDirs.push(wsDir, dbDir);
@@ -52,81 +53,32 @@ describe("Phase 04 Hybrid Retrieval Evaluation (44-question dataset)", () => {
       logger,
     });
 
-    const positiveCases = RETRIEVAL_EVAL_DATASET.filter((c) => c.expectedPaths.length > 0);
-    const negativeCases = RETRIEVAL_EVAL_DATASET.filter((c) => c.expectedPaths.length === 0);
-
-    let sumPrecisionAt5 = 0;
-    let sumRecallAt5 = 0;
-    let sumRecallAt10 = 0;
-    let sumReciprocalRank = 0;
-    let totalContextTokens = 0;
-    let duplicateCount = 0;
-    const latenciesMs: number[] = [];
-
-    for (const testCase of positiveCases) {
+    const evaluated = [];
+    for (const testCase of RETRIEVAL_EVAL_DATASET) {
       const result = await retriever.retrieve(testCase.query, { maxResults: 10, maxTokens: 4000 });
-      latenciesMs.push(result.durationMs);
-      totalContextTokens += result.totalTokens;
-
-      const seenRanges = new Set<string>();
-      for (const item of result.evidence) {
-        const key = `${item.relativePath}:${item.startLine}-${item.endLine}`;
-        if (seenRanges.has(key)) {
-          duplicateCount += 1;
-        }
-        seenRanges.add(key);
-      }
-
-      const expectedSet = new Set(testCase.expectedPaths);
-      const top5Paths = result.evidence.slice(0, 5).map((e) => e.relativePath);
-      const top10Paths = result.evidence.slice(0, 10).map((e) => e.relativePath);
-
-      const hitsIn5 = top5Paths.filter((p) => expectedSet.has(p)).length;
-      const uniqueHitsIn5 = new Set(top5Paths.filter((p) => expectedSet.has(p))).size;
-      const uniqueHitsIn10 = new Set(top10Paths.filter((p) => expectedSet.has(p))).size;
-
-      const denom5 = Math.min(5, Math.max(1, result.evidence.length));
-      sumPrecisionAt5 += hitsIn5 / denom5;
-      sumRecallAt5 += uniqueHitsIn5 / expectedSet.size;
-      sumRecallAt10 += uniqueHitsIn10 / expectedSet.size;
-
-      const firstRelevantIdx = result.evidence.findIndex((e) => expectedSet.has(e.relativePath));
-      if (firstRelevantIdx !== -1) {
-        sumReciprocalRank += 1 / (firstRelevantIdx + 1);
-      }
+      evaluated.push({ testCase, result });
     }
 
-    let negativeCorrectCount = 0;
-    for (const negCase of negativeCases) {
-      const result = await retriever.retrieve(negCase.query, { maxResults: 10, maxTokens: 4000 });
-      latenciesMs.push(result.durationMs);
-      if (result.insufficientEvidence) {
-        negativeCorrectCount += 1;
-      }
-    }
-
-    const nPos = positiveCases.length;
-    const precisionAt5 = sumPrecisionAt5 / nPos;
-    const recallAt5 = sumRecallAt5 / nPos;
-    const recallAt10 = sumRecallAt10 / nPos;
-    const mrr = sumReciprocalRank / nPos;
-    const meanTokens = totalContextTokens / nPos;
-    const sortedLatencies = [...latenciesMs].sort((a, b) => a - b);
-    const meanLatencyMs = latenciesMs.reduce((a, b) => a + b, 0) / latenciesMs.length;
-    const p95LatencyMs = sortedLatencies[Math.floor(sortedLatencies.length * 0.95)] ?? 0;
+    const summary = evaluateRetrievalBatch(evaluated);
 
     console.info(
-      `[Phase04 Eval] queries=${RETRIEVAL_EVAL_DATASET.length} (pos=${nPos}, neg=${negativeCases.length}) | Precision@5=${precisionAt5.toFixed(3)} | Recall@5=${recallAt5.toFixed(3)} | Recall@10=${recallAt10.toFixed(3)} | MRR=${mrr.toFixed(3)} | MeanLatency=${meanLatencyMs.toFixed(1)}ms | P95Latency=${p95LatencyMs}ms | MeanTokens=${meanTokens.toFixed(1)} | Duplicates=${duplicateCount} | NegInsufficient=${negativeCorrectCount}/${negativeCases.length}`
+      `[Synthetic Regression Eval] queries=${summary.totalQueries} (pos=${summary.positiveQueries}, neg=${summary.negativeQueries}) | StrictP@5=${summary.strictPrecisionAt5.toFixed(3)} | Recall@5=${summary.recallAt5.toFixed(3)} | Recall@10=${summary.recallAt10.toFixed(3)} | MRR=${summary.mrr.toFixed(3)} | nDCG@5=${summary.ndcgAt5.toFixed(3)} | nDCG@10=${summary.ndcgAt10.toFixed(3)} | MeanLatency=${summary.meanLatencyMs.toFixed(1)}ms | P95Latency=${summary.p95LatencyMs}ms | MeanTokens=${summary.meanTokens.toFixed(1)} | Duplicates=${summary.duplicateWindows} | NegInsufficient=${Math.round(summary.negativeInsufficientRate * summary.negativeQueries)}/${summary.negativeQueries}`
     );
+    for (const cat of summary.byCategory) {
+      console.info(
+        `  [Synthetic Cat: ${cat.category}] n=${cat.count} | StrictP@5=${cat.strictPrecisionAt5.toFixed(3)} | R@5=${cat.recallAt5.toFixed(3)} | R@10=${cat.recallAt10.toFixed(3)} | MRR=${cat.mrr.toFixed(3)} | nDCG@5=${cat.ndcgAt5.toFixed(3)} | InsuffAcc=${cat.insufficientAccuracy.toFixed(2)}`
+      );
+    }
 
     expect(RETRIEVAL_EVAL_DATASET.length).toBeGreaterThanOrEqual(40);
-    expect(duplicateCount).toBe(0);
-    expect(recallAt5).toBeGreaterThanOrEqual(0.85);
-    expect(recallAt10).toBeGreaterThanOrEqual(0.9);
-    expect(mrr).toBeGreaterThanOrEqual(0.8);
-    expect(negativeCorrectCount).toBe(negativeCases.length);
+    expect(summary.duplicateWindows).toBe(0);
+    expect(summary.recallAt5).toBeGreaterThanOrEqual(0.85);
+    expect(summary.recallAt10).toBeGreaterThanOrEqual(0.9);
+    expect(summary.mrr).toBeGreaterThanOrEqual(0.8);
+    expect(summary.ndcgAt5).toBeGreaterThanOrEqual(0.8);
+    expect(summary.negativeInsufficientRate).toBe(1);
 
     parser.dispose();
     repo.close();
-  });
+  }, 20_000);
 });

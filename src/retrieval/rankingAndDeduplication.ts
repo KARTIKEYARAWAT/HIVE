@@ -151,9 +151,23 @@ export function rankAndDeduplicateCandidates(
       reasons.push(`Token coverage +${coverage.boost.toFixed(2)}`);
     }
 
-    if (query.tokens.length >= 3 && coverage.ratio < 0.35 && cand.method !== "file_path") {
-      score *= 0.35;
+    const isStrictFilePathMatch = cand.method === "file_path" && query.intent === "file_path";
+    if (query.tokens.length >= 3 && coverage.ratio < 0.35 && !isStrictFilePathMatch) {
+      score *= coverage.ratio < 0.28 ? 0.24 : 0.32;
       reasons.push("Low multi-token coverage penalty");
+    } else if (
+      query.intent === "symbol" &&
+      query.identifierTokens.length === 1 &&
+      query.tokens.length >= 4 &&
+      coverage.ratio < 0.60 &&
+      !isStrictFilePathMatch
+    ) {
+      const targetId = query.identifierTokens[0]?.toLowerCase() ?? "";
+      const haystackLower = `${cand.relativePath} ${cand.symbolName ?? ""} ${cand.signature ?? ""}`.toLowerCase();
+      if (targetId !== "" && !haystackLower.includes(targetId)) {
+        score *= 0.32;
+        reasons.push("Partial split-identifier match penalty");
+      }
     }
 
     if (
@@ -257,7 +271,10 @@ export function rankAndDeduplicateCandidates(
       },
       query
     );
-    const multiSignalBonus = hasNewMethod ? 0.12 * Math.max(0.25, mergedCoverage.ratio) : 0;
+    const multiSignalBonus =
+      hasNewMethod && (query.tokens.length < 3 || mergedCoverage.ratio >= 0.35)
+        ? 0.12 * Math.max(0.25, mergedCoverage.ratio)
+        : 0;
 
     const preferredSymbolId = existing.symbolId ?? cand.symbolId;
     const preferredSymbolName = existing.symbolName ?? cand.symbolName;
@@ -268,6 +285,14 @@ export function rankAndDeduplicateCandidates(
       new Set([...(existing.relationshipContext ?? []), ...(cand.relationshipContext ?? [])])
     );
 
+    const rawMergedScore = Math.max(existing.score, cand.score) + multiSignalBonus;
+    const combinedScore =
+      query.tokens.length >= 3 &&
+      mergedCoverage.ratio < 0.30 &&
+      !combinedMethods.includes("file_path")
+        ? Math.min(rawMergedScore, 0.29)
+        : rawMergedScore;
+
     merged[mergedIntoIndex] = {
       ...existing,
       startLine: Math.min(existing.startLine, cand.startLine),
@@ -277,7 +302,7 @@ export function rankAndDeduplicateCandidates(
       symbolKind: preferredSymbolKind,
       signature: preferredSignature,
       matchedMethods: combinedMethods,
-      score: Math.max(existing.score, cand.score) + multiSignalBonus,
+      score: combinedScore,
       rankingReasons: Array.from(new Set([...existing.rankingReasons, ...cand.rankingReasons])),
       ...(mergedRelContext.length > 0 ? { relationshipContext: mergedRelContext } : {}),
     };

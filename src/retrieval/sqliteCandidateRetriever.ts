@@ -235,14 +235,22 @@ export function retrieveFromSqliteIndex(options: {
       let matchedHint = "";
       for (const hint of pathCandidates) {
         const hintLower = toPosixPath(hint).toLowerCase();
-        if (relLower === hintLower || baseLower === hintLower) {
+        const isExplicitPathHint = query.pathHints.includes(hint);
+        const baseStem = baseLower.replace(/\.[^.]+$/, "");
+        if (relLower === hintLower || baseLower === hintLower || baseStem === hintLower) {
           bestPathScore = Math.max(bestPathScore, 0.95);
           matchedHint = hint;
-        } else if (relLower.endsWith(`/${hintLower}`) || baseLower.includes(hintLower)) {
+        } else if (
+          isExplicitPathHint &&
+          (relLower.endsWith(`/${hintLower}`) || baseLower.includes(hintLower))
+        ) {
           bestPathScore = Math.max(bestPathScore, 0.78);
           matchedHint = hint;
-        } else if (query.pathHints.includes(hint) && relLower.includes(hintLower)) {
+        } else if (isExplicitPathHint && relLower.includes(hintLower)) {
           bestPathScore = Math.max(bestPathScore, 0.7);
+          matchedHint = hint;
+        } else if (hintLower.length >= 5 && baseLower.includes(hintLower)) {
+          bestPathScore = Math.max(bestPathScore, 0.48);
           matchedHint = hint;
         }
       }

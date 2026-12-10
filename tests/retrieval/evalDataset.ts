@@ -1,10 +1,6 @@
-export interface RetrievalEvalCase {
-  readonly id: string;
-  readonly query: string;
-  readonly category: "symbol" | "file_path" | "dependency" | "class_function" | "text" | "hybrid" | "negative";
-  /** Expected relative POSIX paths (empty for negative/no-evidence cases). */
-  readonly expectedPaths: readonly string[];
-}
+import type { EvalQueryCase } from "./evalMetrics.js";
+
+export type RetrievalEvalCase = EvalQueryCase;
 
 export const EVALUATION_CORPUS_FILES: Readonly<Record<string, string>> = {
   "src/auth/sessionManager.ts": [
@@ -174,9 +170,57 @@ export const RETRIEVAL_EVAL_DATASET: readonly RetrievalEvalCase[] = [
   { id: "q39", query: "persist java order id validation", category: "hybrid", expectedPaths: ["backend/com/acme/orders/OrderController.java"] },
   { id: "q40", query: "audit logger write event sink", category: "hybrid", expectedPaths: ["src/logging/auditLogger.ts"] },
 
-  // Negative / insufficient-evidence queries (4 -> total 44 questions!)
+  // Negative / insufficient-evidence queries (4)
   { id: "q41", query: "KubernetesHelmChartDeployer", category: "negative", expectedPaths: [] },
   { id: "q42", query: "nonexistentQuantumRouter99", category: "negative", expectedPaths: [] },
   { id: "q43", query: "GraphQLApolloFederationGateway", category: "negative", expectedPaths: [] },
   { id: "q44", query: "RedisPubSubClusterAdapter", category: "negative", expectedPaths: [] },
+
+  // Multi-file cross-layer, partial, ambiguous, and indirect dependency cases (6 -> total 50)
+  {
+    id: "q45",
+    query: "authentication session audit token verification",
+    category: "hybrid",
+    expectedPaths: [
+      "src/auth/sessionManager.ts",
+      "src/auth/jwtCodec.ts",
+      "src/logging/auditLogger.ts",
+    ],
+  },
+  {
+    id: "q46",
+    query: "tax amount calculation in billing ui panel",
+    category: "hybrid",
+    expectedPaths: [
+      "src/billing/invoiceCalculator.ts",
+      "src/ui/BillingSummaryPanel.tsx",
+    ],
+  },
+  {
+    id: "q47",
+    query: "sessionId",
+    category: "ambiguous",
+    expectedPaths: ["src/auth/sessionManager.ts"],
+  },
+  {
+    id: "q48",
+    query: "jwt signature verification with oauth refresh",
+    category: "partial",
+    expectedPaths: ["src/auth/jwtCodec.ts", "src/auth/sessionManager.ts"],
+  },
+  {
+    id: "q49",
+    query: "feature flag check for hybrid search",
+    category: "hybrid",
+    expectedPaths: ["src/config/featureFlags.ts"],
+  },
+  {
+    id: "q50",
+    query: "order persistence interface and controller validation",
+    category: "hybrid",
+    expectedPaths: [
+      "backend/com/acme/orders/OrderRepository.java",
+      "backend/com/acme/orders/OrderController.java",
+    ],
+  },
 ];
