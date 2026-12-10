@@ -1,0 +1,47 @@
+{
+  "benchmarkName": "HIVE Phase 04 Pinned External OSS Benchmark",
+  "version": "ext-oss-v1.0.0",
+  "offlineExecutionGuarantee": "Upstream source and test subsets are checked in verbatim for offline reproducible Vitest execution without runtime network calls.",
+  "repositories": {
+    "zustand": {
+      "languageStack": "TypeScript / React",
+      "repositoryUrl": "https://github.com/pmndrs/zustand",
+      "commitSha": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+      "license": "MIT",
+      "licenseFile": "tests/fixtures/external-repos/zustand/LICENSE",
+      "includedDirectories": [
+        "src/",
+        "tests/"
+      ],
+      "excludedDirectories": {
+        "node_modules/": "Third-party package dependencies excluded to index only project source.",
+        "dist/": "Compiled bundle output excluded per HIVE scanner boundaries.",
+        ".git/": "Git object metadata excluded.",
+        "docs/": "Markdown documentation excluded to evaluate code/test retrieval.",
+        "examples/": "Sample apps excluded to keep core library + unit test scope focused.",
+        "scripts/": "Build scripts excluded."
+      },
+      "preparationProcedure": "git clone --depth 1 https://github.com/pmndrs/zustand <tmp>; verified HEAD commit SHA e76346b36c1e29e4de747996748fda3b22cda6d9 and MIT LICENSE; copied LICENSE, src/, and tests/ unmodified."
+    },
+    "spring-petclinic": {
+      "languageStack": "Java / Spring Boot",
+      "repositoryUrl": "https://github.com/spring-projects/spring-petclinic",
+      "commitSha": "1a87d2987d2cb7bd4247859db286b068cad1c40c",
+      "license": "Apache-2.0",
+      "licenseFile": "tests/fixtures/external-repos/spring-petclinic/LICENSE.txt",
+      "includedDirectories": [
+        "src/main/java/",
+        "src/test/java/"
+      ],
+      "excludedDirectories": {
+        "target/": "Maven compiled classes/archives excluded.",
+        ".mvn/": "Maven wrapper jars/binaries excluded.",
+        ".git/": "Git object metadata excluded.",
+        "src/main/resources/": "HTML templates, CSS, images, and localization property assets excluded.",
+        "src/main/docker/": "Container definitions excluded."
+      },
+      "preparationProcedure": "git clone --depth 1 https://github.com/spring-projects/spring-petclinic <tmp>; verified HEAD commit SHA 1a87d2987d2cb7bd4247859db286b068cad1c40c and Apache-2.0 LICENSE.txt; copied LICENSE.txt, src/main/java/, and src/test/java/ unmodified."
+    }
+  },
+  "groundTruthReviewProcess": "All 34 queries and expectedPaths in queries.json were authored manually by inspecting upstream source declarations, imports, Spring controllers/repositories, middleware implementations, and negative out-of-domain concepts without running HIVE retrieval to generate labels."
+}

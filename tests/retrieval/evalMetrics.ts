@@ -12,6 +12,7 @@ export interface CategoryMetricsSummary {
   readonly category: string;
   readonly count: number;
   readonly strictPrecisionAt5: number;
+  readonly returnedPrecisionAt5: number;
   readonly recallAt5: number;
   readonly recallAt10: number;
   readonly mrr: number;
@@ -26,6 +27,8 @@ export interface OverallEvalSummary {
   readonly positiveQueries: number;
   readonly negativeQueries: number;
   readonly strictPrecisionAt5: number;
+  readonly returnedPrecisionAt5: number;
+  readonly oracleMaxStrictPrecisionAt5: number;
   readonly recallAt5: number;
   readonly recallAt10: number;
   readonly mrr: number;
@@ -89,6 +92,7 @@ export function evaluateRetrievalBatch(
       posCount: number;
       negCount: number;
       sumP5: number;
+      sumRetP5: number;
       sumR5: number;
       sumR10: number;
       sumMrr: number;
@@ -102,6 +106,8 @@ export function evaluateRetrievalBatch(
   let posCount = 0;
   let negCount = 0;
   let sumP5 = 0;
+  let sumRetP5 = 0;
+  let sumOracleMaxP5 = 0;
   let sumR5 = 0;
   let sumR10 = 0;
   let sumMrr = 0;
@@ -127,6 +133,7 @@ export function evaluateRetrievalBatch(
       posCount: 0,
       negCount: 0,
       sumP5: 0,
+      sumRetP5: 0,
       sumR5: 0,
       sumR10: 0,
       sumMrr: 0,
@@ -159,10 +166,13 @@ export function evaluateRetrievalBatch(
     const top10Paths = rankedPaths.slice(0, 10);
 
     // Strict Precision@5: always divide by k = 5 (unique relevant files in top 5 / 5)
+    // Returned Precision@5: unique relevant files in top 5 / unique returned files in top 5
+    const uniqueTop5 = new Set(top5Paths);
     const uniqueHitsIn5 = new Set(top5Paths.filter((p) => expectedSet.has(p))).size;
     const uniqueHitsIn10 = new Set(top10Paths.filter((p) => expectedSet.has(p))).size;
 
     const p5 = uniqueHitsIn5 / 5;
+    const retP5 = uniqueTop5.size > 0 ? uniqueHitsIn5 / uniqueTop5.size : 0;
     const r5 = uniqueHitsIn5 / expectedSet.size;
     const r10 = uniqueHitsIn10 / expectedSet.size;
     const firstIdx = rankedPaths.findIndex((p) => expectedSet.has(p));
@@ -171,6 +181,8 @@ export function evaluateRetrievalBatch(
     const ndcg10 = computeFileNdcgAtK(rankedPaths, expectedSet, 10);
 
     sumP5 += p5;
+    sumRetP5 += retP5;
+    sumOracleMaxP5 += Math.min(5, expectedSet.size) / 5;
     sumR5 += r5;
     sumR10 += r10;
     sumMrr += mrrVal;
@@ -178,6 +190,7 @@ export function evaluateRetrievalBatch(
     sumNdcg10 += ndcg10;
 
     bucket.sumP5 += p5;
+    bucket.sumRetP5 += retP5;
     bucket.sumR5 += r5;
     bucket.sumR10 += r10;
     bucket.sumMrr += mrrVal;
@@ -194,6 +207,7 @@ export function evaluateRetrievalBatch(
         category,
         count: b.count,
         strictPrecisionAt5: b.posCount > 0 ? b.sumP5 / denom : 0,
+        returnedPrecisionAt5: b.posCount > 0 ? b.sumRetP5 / denom : 0,
         recallAt5: b.posCount > 0 ? b.sumR5 / denom : 0,
         recallAt10: b.posCount > 0 ? b.sumR10 / denom : 0,
         mrr: b.posCount > 0 ? b.sumMrr / denom : 0,
@@ -214,6 +228,8 @@ export function evaluateRetrievalBatch(
     positiveQueries: posCount,
     negativeQueries: negCount,
     strictPrecisionAt5: sumP5 / posDenom,
+    returnedPrecisionAt5: sumRetP5 / posDenom,
+    oracleMaxStrictPrecisionAt5: sumOracleMaxP5 / posDenom,
     recallAt5: sumR5 / posDenom,
     recallAt10: sumR10 / posDenom,
     mrr: sumMrr / posDenom,

@@ -1,0 +1,228 @@
+{
+  "version": "ext-oss-v1.0.0",
+  "repositories": {
+    "zustand": [
+      {
+        "id": "ext-zu-01",
+        "query": "createJSONStorage",
+        "category": "symbol",
+        "expectedPaths": ["src/middleware/persist.ts"]
+      },
+      {
+        "id": "ext-zu-02",
+        "query": "useShallow",
+        "category": "symbol",
+        "expectedPaths": ["src/react/shallow.ts"]
+      },
+      {
+        "id": "ext-zu-03",
+        "query": "src/middleware/subscribeWithSelector.ts",
+        "category": "file_path",
+        "expectedPaths": ["src/middleware/subscribeWithSelector.ts"]
+      },
+      {
+        "id": "ext-zu-04",
+        "query": "function ssrSafe",
+        "category": "class_function",
+        "expectedPaths": ["src/middleware/ssrSafe.ts"]
+      },
+      {
+        "id": "ext-zu-05",
+        "query": "what calls createStore",
+        "category": "dependency",
+        "expectedPaths": ["src/vanilla.ts", "src/react.ts", "src/traditional.ts"]
+      },
+      {
+        "id": "ext-zu-06",
+        "query": "what calls shallow",
+        "category": "dependency",
+        "expectedPaths": ["src/vanilla/shallow.ts", "src/react/shallow.ts"]
+      },
+      {
+        "id": "ext-zu-07",
+        "query": "prevent mutating store state during server side rendering",
+        "category": "natural_language",
+        "expectedPaths": ["src/middleware/ssrSafe.ts"]
+      },
+      {
+        "id": "ext-zu-08",
+        "query": "compare map entries and iterables for equality",
+        "category": "natural_language",
+        "expectedPaths": ["src/vanilla/shallow.ts"]
+      },
+      {
+        "id": "ext-zu-09",
+        "query": "react hook subscribing to external store slice and state creator",
+        "category": "architectural",
+        "expectedPaths": ["src/react.ts", "src/vanilla.ts"]
+      },
+      {
+        "id": "ext-zu-10",
+        "query": "shallow",
+        "category": "ambiguous",
+        "expectedPaths": ["src/vanilla/shallow.ts", "src/react/shallow.ts", "src/shallow.ts"]
+      },
+      {
+        "id": "ext-zu-11",
+        "query": "persist",
+        "category": "ambiguous",
+        "expectedPaths": ["src/middleware/persist.ts", "tests/persistSync.test.tsx", "tests/persistAsync.test.tsx"]
+      },
+      {
+        "id": "ext-zu-12",
+        "query": "devtools middleware with graphql apollo cache normalization",
+        "category": "partial",
+        "expectedPaths": ["src/middleware/devtools.ts"]
+      },
+      {
+        "id": "ext-zu-13",
+        "query": "KubernetesOperatorReconciler",
+        "category": "negative",
+        "expectedPaths": []
+      },
+      {
+        "id": "ext-zu-14",
+        "query": "PostgresqlConnectionPool",
+        "category": "negative",
+        "expectedPaths": []
+      },
+      {
+        "id": "ext-zu-15",
+        "query": "SpringWebMvcDispatcherServlet",
+        "category": "negative",
+        "expectedPaths": []
+      }
+    ],
+    "spring-petclinic": [
+      {
+        "id": "ext-sp-01",
+        "query": "PetTypeFormatter",
+        "category": "symbol",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/PetTypeFormatter.java"]
+      },
+      {
+        "id": "ext-sp-02",
+        "query": "PetValidator",
+        "category": "symbol",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/PetValidator.java"]
+      },
+      {
+        "id": "ext-sp-03",
+        "query": "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java",
+        "category": "file_path",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java"]
+      },
+      {
+        "id": "ext-sp-04",
+        "query": "class CacheConfiguration",
+        "category": "class_function",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/system/CacheConfiguration.java"]
+      },
+      {
+        "id": "ext-sp-05",
+        "query": "what calls PetValidator",
+        "category": "dependency",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/owner/PetValidator.java",
+          "src/main/java/org/springframework/samples/petclinic/owner/PetController.java"
+        ]
+      },
+      {
+        "id": "ext-sp-06",
+        "query": "what uses VetRepository",
+        "category": "dependency",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/vet/VetRepository.java",
+          "src/main/java/org/springframework/samples/petclinic/vet/VetController.java"
+        ]
+      },
+      {
+        "id": "ext-sp-07",
+        "query": "reject blank pet name exceeding 30 characters or missing birth date",
+        "category": "natural_language",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/PetValidator.java"]
+      },
+      {
+        "id": "ext-sp-08",
+        "query": "enable jcache statistics customizer for vets cache",
+        "category": "natural_language",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/system/CacheConfiguration.java",
+          "src/main/java/org/springframework/samples/petclinic/vet/VetRepository.java"
+        ]
+      },
+      {
+        "id": "ext-sp-09",
+        "query": "find paginated owners by last name prefix across controller and repository",
+        "category": "architectural",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java",
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java"
+        ]
+      },
+      {
+        "id": "ext-sp-10",
+        "query": "endpoint throwing runtime exception to showcase error view",
+        "category": "architectural",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/system/CrashController.java"]
+      },
+      {
+        "id": "ext-sp-11",
+        "query": "setAllowedFields",
+        "category": "ambiguous",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java",
+          "src/main/java/org/springframework/samples/petclinic/owner/PetController.java",
+          "src/main/java/org/springframework/samples/petclinic/owner/VisitController.java"
+        ]
+      },
+      {
+        "id": "ext-sp-12",
+        "query": "findById",
+        "category": "ambiguous",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java"
+        ]
+      },
+      {
+        "id": "ext-sp-13",
+        "query": "owner lookup pagination with elasticsearch fulltext search",
+        "category": "partial",
+        "expectedPaths": [
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java",
+          "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java"
+        ]
+      },
+      {
+        "id": "ext-sp-14",
+        "query": "ReactUseSyncExternalStoreAdapter",
+        "category": "negative",
+        "expectedPaths": []
+      },
+      {
+        "id": "ext-sp-15",
+        "query": "ZustandDevtoolsMiddleware",
+        "category": "negative",
+        "expectedPaths": []
+      },
+      {
+        "id": "ext-sp-16",
+        "query": "GrpcProtobufServiceRegistry",
+        "category": "negative",
+        "expectedPaths": []
+      },
+      {
+        "id": "ext-sp-17",
+        "query": "parse and print PetType strings in Spring MVC formatter",
+        "category": "natural_language",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/PetTypeFormatter.java"]
+      },
+      {
+        "id": "ext-sp-18",
+        "query": "loadPetWithVisit",
+        "category": "symbol",
+        "expectedPaths": ["src/main/java/org/springframework/samples/petclinic/owner/VisitController.java"]
+      }
+    ]
+  }
+}

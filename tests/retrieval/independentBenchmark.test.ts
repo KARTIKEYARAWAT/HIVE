@@ -77,8 +77,8 @@ async function evaluateRepositoryFixture(
   return { fileCount: scan.files.length, evaluated, summary };
 }
 
-describe("Phase C Independent Retrieval Benchmark (TS/React + Java/Spring Boot)", () => {
-  it("evaluates retrieval generalization across independent pinned repositories", async () => {
+describe("Phase C Controlled Multi-Project Fixture Benchmark (Hand-authored TS/React + Java/Spring Boot)", () => {
+  it("evaluates retrieval across hand-authored controlled multi-file fixtures", async () => {
     const repos = benchmarkFixture.repositories as Readonly<Record<string, BenchmarkRepoFixture>>;
     const allEvaluated: { readonly testCase: EvalQueryCase; readonly result: Awaited<ReturnType<HybridRetriever["retrieve"]>> }[] = [];
 
@@ -86,7 +86,7 @@ describe("Phase C Independent Retrieval Benchmark (TS/React + Java/Spring Boot)"
       const { fileCount, evaluated, summary } = await evaluateRepositoryFixture(repoKey, fixture);
       allEvaluated.push(...evaluated);
       console.info(
-        `[Independent Repo: ${repoKey} (${benchmarkFixture.fixtureVersion}, files=${fileCount})] queries=${summary.totalQueries} | StrictP@5=${summary.strictPrecisionAt5.toFixed(3)} | Recall@5=${summary.recallAt5.toFixed(3)} | Recall@10=${summary.recallAt10.toFixed(3)} | MRR=${summary.mrr.toFixed(3)} | nDCG@5=${summary.ndcgAt5.toFixed(3)} | nDCG@10=${summary.ndcgAt10.toFixed(3)} | MeanLatency=${summary.meanLatencyMs.toFixed(1)}ms | P95=${summary.p95LatencyMs}ms | MeanTokens=${summary.meanTokens.toFixed(1)} | Duplicates=${summary.duplicateWindows} | NegInsuff=${Math.round(summary.negativeInsufficientRate * summary.negativeQueries)}/${summary.negativeQueries}`
+        `[Controlled Fixture: ${repoKey} (${benchmarkFixture.fixtureVersion}, files=${fileCount})] queries=${summary.totalQueries} | StrictP@5=${summary.strictPrecisionAt5.toFixed(3)} (OracleMax=${summary.oracleMaxStrictPrecisionAt5.toFixed(3)}, RetP@5=${summary.returnedPrecisionAt5.toFixed(3)}) | Recall@5=${summary.recallAt5.toFixed(3)} | Recall@10=${summary.recallAt10.toFixed(3)} | MRR=${summary.mrr.toFixed(3)} | nDCG@5=${summary.ndcgAt5.toFixed(3)} | nDCG@10=${summary.ndcgAt10.toFixed(3)} | MeanLatency=${summary.meanLatencyMs.toFixed(1)}ms | P95=${summary.p95LatencyMs}ms | MeanTokens=${summary.meanTokens.toFixed(1)} | Duplicates=${summary.duplicateWindows} | NegInsuff=${Math.round(summary.negativeInsufficientRate * summary.negativeQueries)}/${summary.negativeQueries}`
       );
       expect(summary.duplicateWindows).toBe(0);
       expect(summary.negativeInsufficientRate).toBe(1);
@@ -94,11 +94,11 @@ describe("Phase C Independent Retrieval Benchmark (TS/React + Java/Spring Boot)"
 
     const combined = evaluateRetrievalBatch(allEvaluated);
     console.info(
-      `[Independent Benchmark Combined (${benchmarkFixture.fixtureVersion})] queries=${combined.totalQueries} (pos=${combined.positiveQueries}, neg=${combined.negativeQueries}) | StrictP@5=${combined.strictPrecisionAt5.toFixed(3)} | Recall@5=${combined.recallAt5.toFixed(3)} | Recall@10=${combined.recallAt10.toFixed(3)} | MRR=${combined.mrr.toFixed(3)} | nDCG@5=${combined.ndcgAt5.toFixed(3)} | nDCG@10=${combined.ndcgAt10.toFixed(3)} | MeanLatency=${combined.meanLatencyMs.toFixed(1)}ms | P95=${combined.p95LatencyMs}ms | MeanTokens=${combined.meanTokens.toFixed(1)} | Duplicates=${combined.duplicateWindows} | NegInsuff=${Math.round(combined.negativeInsufficientRate * combined.negativeQueries)}/${combined.negativeQueries}`
+      `[Controlled Fixture Combined (${benchmarkFixture.fixtureVersion})] queries=${combined.totalQueries} (pos=${combined.positiveQueries}, neg=${combined.negativeQueries}) | StrictP@5=${combined.strictPrecisionAt5.toFixed(3)} (OracleMax=${combined.oracleMaxStrictPrecisionAt5.toFixed(3)}, RetP@5=${combined.returnedPrecisionAt5.toFixed(3)}) | Recall@5=${combined.recallAt5.toFixed(3)} | Recall@10=${combined.recallAt10.toFixed(3)} | MRR=${combined.mrr.toFixed(3)} | nDCG@5=${combined.ndcgAt5.toFixed(3)} | nDCG@10=${combined.ndcgAt10.toFixed(3)} | MeanLatency=${combined.meanLatencyMs.toFixed(1)}ms | P95=${combined.p95LatencyMs}ms | MeanTokens=${combined.meanTokens.toFixed(1)} | Duplicates=${combined.duplicateWindows} | NegInsuff=${Math.round(combined.negativeInsufficientRate * combined.negativeQueries)}/${combined.negativeQueries}`
     );
     for (const cat of combined.byCategory) {
       console.info(
-        `  [Independent Cat: ${cat.category}] n=${cat.count} | StrictP@5=${cat.strictPrecisionAt5.toFixed(3)} | R@5=${cat.recallAt5.toFixed(3)} | R@10=${cat.recallAt10.toFixed(3)} | MRR=${cat.mrr.toFixed(3)} | nDCG@5=${cat.ndcgAt5.toFixed(3)} | InsuffAcc=${cat.insufficientAccuracy.toFixed(2)}`
+        `  [Controlled Fixture Cat: ${cat.category}] n=${cat.count} | StrictP@5=${cat.strictPrecisionAt5.toFixed(3)} | RetP@5=${cat.returnedPrecisionAt5.toFixed(3)} | R@5=${cat.recallAt5.toFixed(3)} | R@10=${cat.recallAt10.toFixed(3)} | MRR=${cat.mrr.toFixed(3)} | nDCG@5=${cat.ndcgAt5.toFixed(3)} | InsuffAcc=${cat.insufficientAccuracy.toFixed(2)}`
       );
     }
 
