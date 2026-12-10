@@ -149,8 +149,28 @@ export class HybridRetriever {
         ? { minConfidenceScore: options.minConfidenceScore }
         : {}),
       ...(options.tokenEstimator !== undefined ? { tokenEstimator: options.tokenEstimator } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.cancellationToken !== undefined
+        ? { cancellationToken: options.cancellationToken }
+        : {}),
       logger: this.logger,
     });
+
+    if (isCancelled() || (assembled.cancelled ?? false)) {
+      const reason = "Retrieval was cancelled.";
+      return {
+        query,
+        evidence: [],
+        insufficientEvidence: true,
+        insufficiencyReason: reason,
+        totalCandidatesFound: 0,
+        deduplicatedCount: 0,
+        totalTokens: 0,
+        durationMs: Math.max(0, Date.now() - startMs),
+        formattedContext: formatEvidenceContext(query, [], true, reason),
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
 
     const formattedContext = formatEvidenceContext(
       query,

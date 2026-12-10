@@ -293,13 +293,50 @@ describe("HybridRetriever end-to-end search and RAG context assembly", () => {
     const exactOrderRepo = await retriever.retrieve("OrderRepository");
     expect(exactOrderRepo.evidence[0]?.relativePath).toBe("src/order/OrderRepository.ts");
 
-    // Pre-aborted or cancelled retrieval short-circuits cleanly without surfacing partial results
+    // Pre-aborted retrieval short-circuits cleanly without surfacing partial results
     const aborted = new AbortController();
     aborted.abort();
     const cancelledRes = await retriever.retrieve("OrderRepository", { signal: aborted.signal });
     expect(cancelledRes.evidence).toEqual([]);
     expect(cancelledRes.insufficientEvidence).toBe(true);
     expect(cancelledRes.insufficiencyReason).toContain("cancelled");
+
+    // Deterministic cancellation triggered *during* asynchronous context assembly (AbortSignal + CancellationToken)
+    const midAssemblyAbort = new AbortController();
+    let abortEstimatorCalls = 0;
+    const midAbortRes = await retriever.retrieve("OrderRepository", {
+      signal: midAssemblyAbort.signal,
+      tokenEstimator: (text) => {
+        abortEstimatorCalls += 1;
+        midAssemblyAbort.abort();
+        return Math.ceil(text.length / 4);
+      },
+    });
+    expect(abortEstimatorCalls).toBeGreaterThan(0);
+    expect(midAbortRes.evidence).toEqual([]);
+    expect(midAbortRes.insufficientEvidence).toBe(true);
+    expect(midAbortRes.totalTokens).toBe(0);
+    expect(midAbortRes.insufficiencyReason).toContain("cancelled");
+
+    let tokenCancelled = false;
+    let tokenEstimatorCalls = 0;
+    const midTokenRes = await retriever.retrieve("OrderRepository", {
+      cancellationToken: {
+        get isCancellationRequested() {
+          return tokenCancelled;
+        },
+      },
+      tokenEstimator: (text) => {
+        tokenEstimatorCalls += 1;
+        tokenCancelled = true;
+        return Math.ceil(text.length / 4);
+      },
+    });
+    expect(tokenEstimatorCalls).toBeGreaterThan(0);
+    expect(midTokenRes.evidence).toEqual([]);
+    expect(midTokenRes.insufficientEvidence).toBe(true);
+    expect(midTokenRes.totalTokens).toBe(0);
+    expect(midTokenRes.insufficiencyReason).toContain("cancelled");
 
     parser.dispose();
     repo.close();

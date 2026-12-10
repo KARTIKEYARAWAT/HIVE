@@ -122,18 +122,18 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 5. Verify workspace folder discovery reflects single-root and multi-root folders accurately.
 6. Click **Scan Workspace** (or run `HIVE: Scan Workspace`) and verify initial indexing counts populate.
 7. Trigger cancellation via `HIVE: Cancel Workspace Scan` (or Cancel button) mid-scan and verify clean cancellation state.
-8. Reload the window (`Developer: Reload Window`) and verify persisted SQLite state survives extension restart.
+8. Reload the window (`Developer: Reload Window`), confirm **Workspace Scanner** returns `ready` with indexed counts while warm re-indexing skips unchanged files in the `HIVE` Output Channel, and verify Search returns persisted results.
 9. Submit queries in the Webview **Code Retrieval** panel and verify evidence cards render.
 10. Run `HIVE: Search Codebase` from the Command Palette and confirm cited output renders in the `HIVE` Output Channel.
 11. Open cited source file paths and verify line ranges (`:Lstart-Lend`) match real source lines.
 12. Submit an unknown/out-of-scope query (e.g., `KubernetesOperatorReconciler`) and verify understandable insufficient-evidence feedback appears.
-13. Trigger malformed bridge payloads (via Webview Developer Tools `postMessage`) or invalid/error inputs and confirm an error alert displays without leaving **Search** frozen/disabled.
+13. Trigger a backend retrieval warning (e.g., temporarily set `hive.scanner.excludePatterns` to `["[unclosed-glob"]` and search, or submit empty/whitespace input) and confirm the Search button never stays frozen/disabled.
 14. Execute repeated consecutive searches and verify results update cleanly.
 15. Test Webview bridge utility controls (**Refresh**, **Ping Host** latency display, **Settings** opening `hive.`, and **Logs** revealing Output Channel).
 16. Modify, rename, create, and delete a source file while open and confirm incremental watcher indexing updates search results without a manual full scan.
 17. Update `hive.*` settings (e.g., `hive.logLevel` or `hive.scanner.excludePatterns`) and verify live settings propagation triggers a compliant rescan.
-18. Verify sensitive files (`.env*`, `secrets/`, `*.key`) and excluded folders (`node_modules/`, `dist/`) increment exclusion counters and never appear in UI search results.
-19. Test with a multi-root workspace and confirm cross-root paths stay separated by root name.
+18. Verify sensitive files (`.env*`, `secrets/`, `*.key`) and excluded folders (`node_modules/`, `dist/`) increment **Excluded** / **Sensitive skipped** counters and never appear in UI search results.
+19. Test with a multi-root workspace and confirm **WorkspaceCard** lists all root folders while search retrieves files across roots (UI evidence cards render repo-relative paths while `RetrievalResult.evidence` retains `rootName` internally).
 20. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution, and verify clean SQLite shutdown without stale lock files.
 
 ---

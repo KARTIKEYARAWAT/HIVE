@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import type { Logger } from "../logging/logger.js";
 import { isSensitiveRelativePath, normalizeFsPath } from "../workspace/fileFilter.js";
 import type {
+  CancellationTokenLike,
   NormalizedQuery,
   RetrievalCandidate,
   RetrievedEvidence,
@@ -31,6 +32,8 @@ export interface ContextAssemblyOptions {
   readonly maxResultsPerFile?: number;
   readonly minConfidenceScore?: number;
   readonly tokenEstimator?: TokenEstimator;
+  readonly signal?: AbortSignal;
+  readonly cancellationToken?: CancellationTokenLike;
   readonly logger: Logger;
 }
 
@@ -39,6 +42,7 @@ export interface ContextAssemblyOutput {
   readonly totalTokens: number;
   readonly insufficientEvidence: boolean;
   readonly insufficiencyReason: string | null;
+  readonly cancelled?: boolean;
 }
 
 function findBestMatchOffset(line: string, query: NormalizedQuery): number {
@@ -234,7 +238,19 @@ export async function assembleContext(
   const maxTokensPerFile = Math.max(64, Math.floor(maxTokens * 0.55));
   const minConfidence = options.minConfidenceScore ?? DEFAULT_MIN_CONFIDENCE;
   const estimator = options.tokenEstimator ?? estimateTokens;
+  const isCancelled = (): boolean =>
+    (options.signal?.aborted ?? false) || (options.cancellationToken?.isCancellationRequested ?? false);
   const logger = options.logger.child("contextAssembler");
+
+  if (isCancelled()) {
+    return {
+      evidence: [],
+      totalTokens: 0,
+      insufficientEvidence: true,
+      insufficiencyReason: "Retrieval was cancelled.",
+      cancelled: true,
+    };
+  }
 
   if (query.normalized.length === 0) {
     return {
@@ -292,7 +308,10 @@ export async function assembleContext(
   const tryAppendCandidate = async (
     cand: RetrievalCandidate,
     perFileLimit: number
-  ): Promise<"added" | "deferred" | "exhausted" | "skipped"> => {
+  ): Promise<"added" | "deferred" | "exhausted" | "skipped" | "cancelled"> => {
+    if (isCancelled()) {
+      return "cancelled";
+    }
     if (evidence.length >= maxResults) {
       return "exhausted";
     }
@@ -317,6 +336,9 @@ export async function assembleContext(
     }
 
     const lines = await loadFileLines(cand.filePath, cand.relativePath);
+    if (isCancelled()) {
+      return "cancelled";
+    }
     if (lines === null || lines.length === 0) {
       return "skipped";
     }
@@ -337,6 +359,9 @@ export async function assembleContext(
       query,
       estimator
     );
+    if (isCancelled()) {
+      return "cancelled";
+    }
 
     if (sliced.snippet.length === 0 || sliced.tokens > remainingBudget) {
       return evidence.length === 0 ? "exhausted" : "skipped";
@@ -387,6 +412,15 @@ export async function assembleContext(
   // Pass 1: maximize unique file coverage (1 snippet per file) before backfilling secondary windows
   for (const cand of candidates) {
     const status = await tryAppendCandidate(cand, 1);
+    if (status === "cancelled" || isCancelled()) {
+      return {
+        evidence: [],
+        totalTokens: 0,
+        insufficientEvidence: true,
+        insufficiencyReason: "Retrieval was cancelled.",
+        cancelled: true,
+      };
+    }
     if (status === "deferred") {
       deferred.push(cand);
     } else if (status === "exhausted") {
@@ -400,9 +434,28 @@ export async function assembleContext(
       break;
     }
     const status = await tryAppendCandidate(cand, maxPerFile);
+    if (status === "cancelled" || isCancelled()) {
+      return {
+        evidence: [],
+        totalTokens: 0,
+        insufficientEvidence: true,
+        insufficiencyReason: "Retrieval was cancelled.",
+        cancelled: true,
+      };
+    }
     if (status === "exhausted") {
       break;
     }
+  }
+
+  if (isCancelled()) {
+    return {
+      evidence: [],
+      totalTokens: 0,
+      insufficientEvidence: true,
+      insufficiencyReason: "Retrieval was cancelled.",
+      cancelled: true,
+    };
   }
 
   const topScore = evidence[0]?.score ?? 0;
