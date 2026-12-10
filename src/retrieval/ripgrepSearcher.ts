@@ -10,6 +10,7 @@ import {
   toPosixPath,
 } from "../workspace/fileFilter.js";
 import type { WorkspaceRoot } from "../workspace/types.js";
+import { stemQueryToken } from "./queryNormalizer.js";
 import type { CancellationTokenLike, NormalizedQuery, RetrievalCandidate } from "./types.js";
 
 const DEFAULT_RG_TIMEOUT_MS = 3000;
@@ -174,12 +175,27 @@ function buildRipgrepPattern(query: NormalizedQuery): {
     return { pattern: query.quotedPhrases[0], fixedStrings: true };
   }
 
-  const allTerms = [...query.identifierTokens, ...query.tokens]
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
-  const specificTerms = allTerms.filter((t) => !GENERIC_SYNTAX_WORDS.has(t.toLowerCase()));
-  const chosen = specificTerms.length > 0 ? specificTerms : allTerms;
-  const uniqueTerms = Array.from(new Set(chosen)).slice(0, 8);
+  const expanded: string[] = [];
+  const allowStemming = query.intent === "hybrid" || query.intent === "text";
+  for (const raw of [...query.identifierTokens, ...query.tokens]) {
+    const t = raw.trim();
+    if (t.length < 2 || GENERIC_SYNTAX_WORDS.has(t.toLowerCase())) {
+      continue;
+    }
+    expanded.push(t);
+    if (allowStemming) {
+      const stem = stemQueryToken(t);
+      if (stem.length >= 4 && stem !== t.toLowerCase() && !GENERIC_SYNTAX_WORDS.has(stem)) {
+        expanded.push(stem);
+      }
+    }
+  }
+
+  const fallback =
+    expanded.length > 0
+      ? expanded
+      : [...query.identifierTokens, ...query.tokens].map((t) => t.trim()).filter((t) => t.length >= 2);
+  const uniqueTerms = Array.from(new Set(fallback)).slice(0, 10);
   if (uniqueTerms.length === 0) {
     return null;
   }
@@ -287,7 +303,7 @@ export async function searchWithRipgrepDetailed(
   }
 
   const rgBinary = resolution.binaryPath;
-  const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS);
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS);
   const maxOutputBytes = Math.max(1024, options.maxOutputBytes ?? DEFAULT_MAX_STDOUT_BYTES);
   const concurrency = Math.max(
     1,

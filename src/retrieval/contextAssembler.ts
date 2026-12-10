@@ -13,7 +13,7 @@ const DEFAULT_MAX_TOKENS = 4000;
 const DEFAULT_MAX_SNIPPET_LINES = 40;
 const DEFAULT_PADDING_LINES = 2;
 const DEFAULT_MIN_CONFIDENCE = 0.32;
-const DEFAULT_MAX_RESULTS_PER_FILE = 3;
+const DEFAULT_MAX_RESULTS_PER_FILE = 2;
 
 /**
  * Heuristic character-based token estimate (~4 characters per token).

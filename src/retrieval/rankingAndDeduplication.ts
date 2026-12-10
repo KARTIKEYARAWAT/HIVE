@@ -1,6 +1,25 @@
-import { splitIdentifierParts } from "./queryNormalizer.js";
+import { splitIdentifierParts, stemQueryToken } from "./queryNormalizer.js";
 import type { NormalizedQuery, QueryIntent, RetrievalCandidate, RetrievalMethod } from "./types.js";
 import { normalizeFsPath } from "../workspace/fileFilter.js";
+
+const DEPENDENCY_SYNTAX_STOP: ReadonlySet<string> = new Set([
+  "calls",
+  "called",
+  "caller",
+  "callers",
+  "imports",
+  "imported",
+  "exports",
+  "exported",
+  "extends",
+  "implements",
+  "inherits",
+  "references",
+  "depend",
+  "depends",
+  "dependency",
+  "dependencies",
+]);
 
 const INTENT_METHOD_WEIGHTS: Readonly<Record<QueryIntent, Readonly<Record<RetrievalMethod, number>>>> = {
   symbol: {
@@ -35,15 +54,15 @@ const INTENT_METHOD_WEIGHTS: Readonly<Record<QueryIntent, Readonly<Record<Retrie
     ripgrep: 1.2,
     fts5: 1.05,
     symbol_index: 0.95,
-    file_path: 0.8,
-    relationship: 0.8,
+    file_path: 0.85,
+    relationship: 0.65,
   },
   hybrid: {
-    symbol_index: 1.15,
-    fts5: 1.1,
-    ripgrep: 1.0,
-    relationship: 1.05,
-    file_path: 1.0,
+    symbol_index: 1.2,
+    fts5: 1.15,
+    ripgrep: 1.05,
+    relationship: 0.78,
+    file_path: 1.05,
   },
 };
 
@@ -60,22 +79,36 @@ function rangesOverlapOrAdjacent(
 function computeTokenCoverage(
   candidate: RetrievalCandidate,
   query: NormalizedQuery
-): { readonly ratio: number; readonly boost: number } {
-  if (query.tokens.length === 0) {
-    return { ratio: 0, boost: 0 };
+): { readonly matched: number; readonly total: number; readonly ratio: number; readonly boost: number } {
+  const effectiveTokens =
+    query.intent === "dependency"
+      ? query.tokens.filter((t) => !DEPENDENCY_SYNTAX_STOP.has(t))
+      : query.tokens;
+  const tokensToCheck = effectiveTokens.length > 0 ? effectiveTokens : query.tokens;
+
+  if (tokensToCheck.length === 0) {
+    return { matched: 0, total: 0, ratio: 0, boost: 0 };
   }
-  const rawHaystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""}`;
+  const relText = candidate.relationshipContext?.join(" ") ?? "";
+  const rawHaystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""} ${relText}`;
   const lowerHaystack = rawHaystack.toLowerCase();
-  const splitTerms = new Set(splitIdentifierParts(rawHaystack));
+  const splitParts = splitIdentifierParts(rawHaystack);
+  const splitTerms = new Set(splitParts);
+  const splitStems = new Set(splitParts.map(stemQueryToken));
 
   let matched = 0;
-  for (const token of query.tokens) {
-    if (lowerHaystack.includes(token) || splitTerms.has(token)) {
+  for (const token of tokensToCheck) {
+    const stem = stemQueryToken(token);
+    if (
+      lowerHaystack.includes(token) ||
+      splitTerms.has(token) ||
+      (stem.length >= 4 && (lowerHaystack.includes(stem) || splitStems.has(stem)))
+    ) {
       matched += 1;
     }
   }
-  const ratio = matched / query.tokens.length;
-  return { ratio, boost: ratio * 0.2 };
+  const ratio = matched / tokensToCheck.length;
+  return { matched, total: tokensToCheck.length, ratio, boost: ratio * 0.2 };
 }
 
 function isTestFilePath(relativePath: string): boolean {
@@ -115,15 +148,19 @@ export function rankAndDeduplicateCandidates(
     query.tokens.includes("docs") ||
     query.tokens.includes("readme") ||
     query.tokens.includes("markdown");
+  const explicitCodeIdentifiers = query.identifierTokens.filter((tok) => {
+    const isMixedOrDelimited = /[A-Z_]/.test(tok) || tok.includes(".");
+    return isMixedOrDelimited || query.intent === "symbol" || query.intent === "class_function";
+  });
   const exactTargets = new Set(
-    query.identifierTokens.flatMap((tok) => {
+    explicitCodeIdentifiers.flatMap((tok) => {
       const parts = tok.split(".");
       const leaf = parts[parts.length - 1] ?? tok;
       return [tok.toLowerCase(), leaf.toLowerCase()];
     })
   );
   const rawExactTargets = new Set(
-    query.identifierTokens.flatMap((tok) => {
+    explicitCodeIdentifiers.flatMap((tok) => {
       const parts = tok.split(".");
       const leaf = parts[parts.length - 1] ?? tok;
       return [tok, leaf];
@@ -133,40 +170,53 @@ export function rankAndDeduplicateCandidates(
   const rescored: RetrievalCandidate[] = rawCandidates.map((cand) => {
     const weight = weights[cand.method];
     let score = cand.score * weight;
-    const reasons = [...cand.rankingReasons];
+    const reasons = [...cand.rankingReasons, `Intent weight x${weight.toFixed(2)} (${query.intent}/${cand.method})`];
 
     if (cand.symbolName !== null) {
       if (rawExactTargets.has(cand.symbolName)) {
         score += 0.16;
-        reasons.push(`Case-exact identifier boost "${cand.symbolName}"`);
+        reasons.push(`Case-exact identifier "${cand.symbolName}" +0.16`);
       } else if (exactTargets.has(cand.symbolName.toLowerCase())) {
         score += 0.1;
-        reasons.push(`Case-insensitive identifier boost "${cand.symbolName}"`);
+        reasons.push(`Case-insensitive identifier "${cand.symbolName}" +0.10`);
       }
     }
 
     const coverage = computeTokenCoverage(cand, query);
     if (coverage.boost > 0) {
       score += coverage.boost;
-      reasons.push(`Token coverage +${coverage.boost.toFixed(2)}`);
+      reasons.push(`Token coverage ${coverage.matched}/${coverage.total} +${coverage.boost.toFixed(2)}`);
     }
 
     const isStrictFilePathMatch = cand.method === "file_path" && query.intent === "file_path";
-    if (query.tokens.length >= 3 && coverage.ratio < 0.35 && !isStrictFilePathMatch) {
-      score *= coverage.ratio < 0.28 ? 0.24 : 0.32;
-      reasons.push("Low multi-token coverage penalty");
+    const isConfirmedRelationship =
+      cand.method === "relationship" &&
+      (cand.relationshipContext?.some((c) => c.includes("[confirmed]")) ?? false);
+
+    if (
+      coverage.total >= 3 &&
+      (coverage.ratio < 0.3 || (coverage.ratio < 0.35 && coverage.matched <= 1)) &&
+      !isStrictFilePathMatch &&
+      !(query.intent === "dependency" && isConfirmedRelationship && coverage.matched >= 1)
+    ) {
+      const factor = coverage.ratio < 0.28 || coverage.matched <= 1 ? 0.24 : 0.32;
+      score *= factor;
+      reasons.push(`Low coverage (${coverage.matched}/${coverage.total}) x${factor.toFixed(2)}`);
+    } else if (coverage.total >= 3 && coverage.ratio < 0.35 && !isStrictFilePathMatch) {
+      score *= 0.65;
+      reasons.push(`Partial coverage (${coverage.matched}/${coverage.total}) x0.65`);
     } else if (
       query.intent === "symbol" &&
       query.identifierTokens.length === 1 &&
       query.tokens.length >= 4 &&
-      coverage.ratio < 0.60 &&
+      coverage.ratio < 0.6 &&
       !isStrictFilePathMatch
     ) {
       const targetId = query.identifierTokens[0]?.toLowerCase() ?? "";
       const haystackLower = `${cand.relativePath} ${cand.symbolName ?? ""} ${cand.signature ?? ""}`.toLowerCase();
       if (targetId !== "" && !haystackLower.includes(targetId)) {
         score *= 0.32;
-        reasons.push("Partial split-identifier match penalty");
+        reasons.push("Partial split-identifier x0.32");
       }
     }
 
@@ -178,17 +228,17 @@ export function rankAndDeduplicateCandidates(
         cand.symbolKind === "method")
     ) {
       score += 0.1;
-      reasons.push(`Matches ${cand.symbolKind} declaration intent`);
+      reasons.push(`Declaration intent (${cand.symbolKind}) +0.10`);
     }
 
     if (!queryMentionsTest && isTestFilePath(cand.relativePath)) {
       score *= 0.85;
-      reasons.push("Down-ranked test file for non-test query");
+      reasons.push("Test file penalty x0.85");
     }
 
     if (!queryMentionsDoc && isDocOrGeneratedPath(cand.relativePath)) {
       score *= 0.88;
-      reasons.push("Down-ranked docs/generated file for non-doc query");
+      reasons.push("Docs/generated penalty x0.88");
     }
 
     return {
@@ -263,16 +313,20 @@ export function rankAndDeduplicateCandidates(
       new Set<RetrievalMethod>([...existing.matchedMethods, ...cand.matchedMethods])
     );
     const hasNewMethod = combinedMethods.length > existing.matchedMethods.length;
+    const mergedRelContext = Array.from(
+      new Set([...(existing.relationshipContext ?? []), ...(cand.relationshipContext ?? [])])
+    );
     const mergedCoverage = computeTokenCoverage(
       {
         ...existing,
         symbolName: existing.symbolName ?? cand.symbolName,
         signature: existing.signature ?? cand.signature,
+        relationshipContext: mergedRelContext,
       },
       query
     );
     const multiSignalBonus =
-      hasNewMethod && (query.tokens.length < 3 || mergedCoverage.ratio >= 0.35)
+      hasNewMethod && (mergedCoverage.total < 3 || mergedCoverage.ratio >= 0.35)
         ? 0.12 * Math.max(0.25, mergedCoverage.ratio)
         : 0;
 
@@ -281,17 +335,23 @@ export function rankAndDeduplicateCandidates(
     const preferredSymbolKind = existing.symbolKind ?? cand.symbolKind;
     const preferredSignature = existing.signature ?? cand.signature;
 
-    const mergedRelContext = Array.from(
-      new Set([...(existing.relationshipContext ?? []), ...(cand.relationshipContext ?? [])])
-    );
+    const isConfirmedMergedDependency =
+      query.intent === "dependency" &&
+      mergedRelContext.some((c) => c.includes("[confirmed]")) &&
+      mergedCoverage.matched >= 1;
 
     const rawMergedScore = Math.max(existing.score, cand.score) + multiSignalBonus;
     const combinedScore =
-      query.tokens.length >= 3 &&
-      mergedCoverage.ratio < 0.30 &&
-      !combinedMethods.includes("file_path")
+      mergedCoverage.total >= 3 &&
+      mergedCoverage.ratio < 0.3 &&
+      !combinedMethods.includes("file_path") &&
+      !isConfirmedMergedDependency
         ? Math.min(rawMergedScore, 0.29)
         : rawMergedScore;
+    const extraReasons =
+      multiSignalBonus > 0
+        ? [`Multi-signal fusion (${combinedMethods.join("+")}) +${multiSignalBonus.toFixed(2)}`]
+        : [];
 
     merged[mergedIntoIndex] = {
       ...existing,
@@ -303,7 +363,9 @@ export function rankAndDeduplicateCandidates(
       signature: preferredSignature,
       matchedMethods: combinedMethods,
       score: combinedScore,
-      rankingReasons: Array.from(new Set([...existing.rankingReasons, ...cand.rankingReasons])),
+      rankingReasons: Array.from(
+        new Set([...existing.rankingReasons, ...cand.rankingReasons, ...extraReasons])
+      ),
       ...(mergedRelContext.length > 0 ? { relationshipContext: mergedRelContext } : {}),
     };
   }

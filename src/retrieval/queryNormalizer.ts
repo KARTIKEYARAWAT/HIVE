@@ -2,19 +2,21 @@ import type { NormalizedQuery, QueryIntent } from "./types.js";
 
 const STOP_WORDS: ReadonlySet<string> = new Set([
   "a",
+  "after",
   "an",
   "and",
   "are",
   "as",
   "at",
   "be",
+  "before",
+  "between",
   "by",
   "can",
   "defined",
   "do",
   "does",
   "explain",
-  "file",
   "files",
   "find",
   "for",
@@ -30,19 +32,61 @@ const STOP_WORDS: ReadonlySet<string> = new Set([
   "of",
   "on",
   "or",
-  "search",
   "show",
   "that",
   "the",
   "this",
+  "through",
   "to",
+  "used",
+  "using",
+  "via",
   "what",
   "where",
   "which",
   "who",
   "why",
   "with",
+  "within",
+  "without",
 ]);
+
+/**
+ * Computes a conservative lower-case stem (>= 4 chars) for inflected English/code words
+ * (e.g. "deduplicated" -> "deduplicat", "assembled" -> "assembl", "executions" -> "execut")
+ * without collapsing distinct short identifiers.
+ */
+export function stemQueryToken(token: string): string {
+  const lower = token.toLowerCase().trim();
+  if (lower.length < 5) {
+    return lower;
+  }
+  const rules: readonly [RegExp, string][] = [
+    [/ization$/, "iz"],
+    [/ations?$/, "at"],
+    [/tion$/, "t"],
+    [/ated$/, "at"],
+    [/ating$/, "at"],
+    [/ied$/, "y"],
+    [/ies$/, "y"],
+    [/ed$/, ""],
+    [/ing$/, ""],
+    [/ers?$/, "er"],
+    [/s$/, ""],
+  ];
+  for (const [pattern, replacement] of rules) {
+    if (pattern.test(lower)) {
+      if (pattern.source === "s$" && /(ss|us|is)$/.test(lower)) {
+        continue;
+      }
+      const candidate = lower.replace(pattern, replacement);
+      if (candidate.length >= 4) {
+        return candidate;
+      }
+    }
+  }
+  return lower;
+}
 
 const CODE_PATH_EXTENSION_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|java|json|md|yml|yaml)$/i;
 

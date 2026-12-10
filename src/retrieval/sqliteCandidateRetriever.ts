@@ -3,6 +3,7 @@ import type { ScannerSettings } from "../contracts/messages.js";
 import type { SymbolKind } from "../parser/types.js";
 import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
 import { createFileFilter, toPosixPath } from "../workspace/fileFilter.js";
+import { stemQueryToken } from "./queryNormalizer.js";
 import type { NormalizedQuery, RetrievalCandidate } from "./types.js";
 
 function sanitizeFtsTerm(term: string): string {
@@ -34,12 +35,19 @@ const GENERIC_SYNTAX_WORDS: ReadonlySet<string> = new Set([
 ]);
 
 function buildFtsMatchQuery(query: NormalizedQuery): string | null {
-  const allTerms = [...query.identifierTokens, ...query.tokens]
-    .map(sanitizeFtsTerm)
-    .filter((t) => t.length >= 2);
-  const specificTerms = allTerms.filter((t) => !GENERIC_SYNTAX_WORDS.has(t.toLowerCase()));
-  const chosen = specificTerms.length > 0 ? specificTerms : allTerms;
-  const unique = Array.from(new Set(chosen)).slice(0, 8);
+  const expanded: string[] = [];
+  for (const rawTerm of [...query.identifierTokens, ...query.tokens]) {
+    const clean = sanitizeFtsTerm(rawTerm);
+    if (clean.length < 2 || GENERIC_SYNTAX_WORDS.has(clean.toLowerCase())) {
+      continue;
+    }
+    expanded.push(clean);
+    const stem = sanitizeFtsTerm(stemQueryToken(clean));
+    if (stem.length >= 4 && stem !== clean.toLowerCase() && !GENERIC_SYNTAX_WORDS.has(stem)) {
+      expanded.push(stem);
+    }
+  }
+  const unique = Array.from(new Set(expanded)).slice(0, 12);
   if (unique.length === 0) {
     return null;
   }
@@ -94,13 +102,32 @@ export function retrieveFromSqliteIndex(options: {
   const candidates: RetrievalCandidate[] = [];
 
   // 1. Symbol exact + prefix/qualified lookup
-  const symbolSearchTerms = Array.from(
-    new Set(
-      [...query.identifierTokens, ...query.tokens]
-        .map((t) => t.trim())
-        .filter((t) => t.length >= 2)
-    )
-  ).slice(0, 8);
+  // Filter out generic syntax words so "what calls Foo" does not look up symbols named "calls"
+  // or split root subwords like "parse" when an explicit compound identifier ("parseWebviewMessage") exists.
+  const hasExplicitCompoundId = query.identifierTokens.some(
+    (t) => !GENERIC_SYNTAX_WORDS.has(t.toLowerCase()) && (/[A-Z_]/.test(t) || t.includes("."))
+  );
+  const rawSymbolPool =
+    hasExplicitCompoundId && (query.intent === "dependency" || query.intent === "symbol" || query.intent === "class_function")
+      ? query.identifierTokens
+      : [...query.identifierTokens, ...query.tokens];
+
+  const symbolTermsExpanded: string[] = [];
+  for (const rawTerm of rawSymbolPool) {
+    const trimmed = rawTerm.trim();
+    if (trimmed.length < 2 || GENERIC_SYNTAX_WORDS.has(trimmed.toLowerCase())) {
+      continue;
+    }
+    symbolTermsExpanded.push(trimmed);
+    if (!hasExplicitCompoundId) {
+      const stem = stemQueryToken(trimmed);
+      if (stem.length >= 4 && stem !== trimmed.toLowerCase()) {
+        symbolTermsExpanded.push(stem);
+      }
+    }
+  }
+
+  const symbolSearchTerms = Array.from(new Set(symbolTermsExpanded)).slice(0, 10);
 
   if (symbolSearchTerms.length > 0) {
     const seenSymbolIds = new Set<string>();
@@ -281,6 +308,8 @@ export function retrieveFromSqliteIndex(options: {
   // 4. Import / dependency & cross-file relationship retrieval
   if (includeDependencies && symbolSearchTerms.length > 0) {
     for (const term of symbolSearchTerms.slice(0, 4)) {
+      const dotParts = term.split(".");
+      const leafTerm = dotParts[dotParts.length - 1] ?? term;
       const relRows = db.all(
         `SELECT r.id, r.relationship_type, r.resolution_status, r.confidence,
                 r.target_name, r.start_line,
@@ -297,13 +326,15 @@ export function retrieveFromSqliteIndex(options: {
          LEFT JOIN symbols ts ON ts.id = r.target_symbol_id
          WHERE r.relationship_type != 'contains'
            AND (
-             LOWER(r.target_name) LIKE LOWER(?)
+             LOWER(r.target_name) = LOWER(?)
+             OR (r.relationship_type != 'imports' AND LOWER(r.target_name) LIKE LOWER(?))
+             OR (r.relationship_type = 'imports' AND LOWER(r.target_name) LIKE LOWER(?))
              OR LOWER(COALESCE(ss.name, '')) = LOWER(?)
              OR LOWER(COALESCE(ts.name, '')) = LOWER(?)
            )
          ORDER BY r.confidence DESC
-         LIMIT 20`,
-        [`%${term}%`, term, term]
+         LIMIT 25`,
+        [leafTerm, `%${leafTerm}%`, `%/${leafTerm}%`, leafTerm, leafTerm]
       );
 
       for (const row of relRows) {
@@ -324,8 +355,11 @@ export function retrieveFromSqliteIndex(options: {
         const endLine =
           typeof row["ss_end"] === "number" ? row["ss_end"] : startLine + 5;
 
+        const relWeight =
+          relType === "imports" && query.intent !== "dependency" ? 0.85 : 1.0;
         const baseRelScore =
-          status === "confirmed" ? 0.8 + confidence * 0.15 : status === "ambiguous" ? 0.5 : 0.24;
+          (status === "confirmed" ? 0.8 + confidence * 0.15 : status === "ambiguous" ? 0.5 : 0.24) *
+          relWeight;
 
         const sourceSymName =
           typeof row["source_sym_name"] === "string" ? row["source_sym_name"] : null;
