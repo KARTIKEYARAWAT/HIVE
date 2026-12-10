@@ -3,17 +3,23 @@ import Module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { clearTimeout, setTimeout } from "node:timers";
 
 const require = createRequire(import.meta.url);
 
-const rgBin = process.platform === "win32" ? "dist/bin/rg.exe" : "dist/bin/rg";
+const platformKey = `${process.platform}-${process.arch}`;
+const rgFile = process.platform === "win32" ? "rg.exe" : "rg";
+const rgBin = `dist/bin/${rgFile}`;
+const rgPlatformBin = `dist/bin/${platformKey}/${rgFile}`;
 
 const requiredDistFiles = [
   "dist/extension.js",
   "dist/webview.js",
   "dist/webview.css",
   "dist/node-sqlite3-wasm.wasm",
+  "dist/bin/.target",
   rgBin,
+  rgPlatformBin,
   "dist/wasm/tree-sitter.wasm",
   "dist/wasm/tree-sitter-javascript.wasm",
   "dist/wasm/tree-sitter-typescript.wasm",
@@ -40,6 +46,34 @@ fs.writeFileSync(
 
 const registeredCommands = new Map();
 const logs = [];
+let viewProvider;
+let receiveMessageHandler;
+const postedMessages = [];
+const postListeners = [];
+
+function waitForPostedMessage(predicate, timeoutMs = 4000) {
+  const existing = postedMessages.find(predicate);
+  if (existing !== undefined) {
+    return Promise.resolve(existing);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `Timed out after ${timeoutMs}ms waiting for expected webview postMessage. Seen: ${JSON.stringify(postedMessages)}`
+        )
+      );
+    }, timeoutMs);
+    const handler = (msg) => {
+      if (predicate(msg)) {
+        clearTimeout(timer);
+        resolve(msg);
+      }
+    };
+    postListeners.push(handler);
+  });
+}
+
 const mockVscode = {
   ProgressLocation: { Window: 10 },
   Uri: {
@@ -55,8 +89,13 @@ const mockVscode = {
       show: () => {},
       dispose: () => {},
     }),
-    registerWebviewViewProvider: () => ({ dispose: () => {} }),
+    registerWebviewViewProvider: (_viewId, provider) => {
+      viewProvider = provider;
+      return { dispose: () => {} };
+    },
     showErrorMessage: async () => undefined,
+    showInformationMessage: async () => undefined,
+    showInputBox: async () => "helloPkg",
     withProgress: async (_opts, task) =>
       task(
         { report: () => {} },
@@ -89,6 +128,32 @@ const mockVscode = {
   },
 };
 
+function createFakeWebviewView() {
+  return {
+    visible: true,
+    onDidDispose: () => ({ dispose: () => {} }),
+    onDidChangeVisibility: () => ({ dispose: () => {} }),
+    show: () => {},
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "https://test-csp.vscode-cdn.net",
+      asWebviewUri: (uri) => ({ toString: () => `https://file+.vscode-resource.vscode-cdn.net${uri.fsPath}` }),
+      onDidReceiveMessage: (handler) => {
+        receiveMessageHandler = handler;
+        return { dispose: () => {} };
+      },
+      postMessage: async (msg) => {
+        postedMessages.push(msg);
+        for (const listener of [...postListeners]) {
+          listener(msg);
+        }
+        return true;
+      },
+    },
+  };
+}
+
 const origLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
   if (request === "vscode") {
@@ -108,8 +173,69 @@ async function main() {
     };
 
     ext.activate(context);
+    const fakeView = createFakeWebviewView();
+    viewProvider.resolveWebviewView(fakeView);
+    if (
+      !fakeView.webview.html.includes("default-src 'none'") ||
+      !fakeView.webview.html.includes("webview.js") ||
+      !fakeView.webview.html.includes("webview.css")
+    ) {
+      throw new Error("Packaged Webview HTML missing expected CSP or bundled script/style references.");
+    }
+
     await registeredCommands.get("hive.scanWorkspace")();
-    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    const search1Promise = waitForPostedMessage(
+      (m) => m.type === "retrieval:result" && m.payload.query === "helloPkg"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "retrieval:search",
+      payload: { query: "helloPkg" },
+    });
+    const search1 = await search1Promise;
+
+    const search2Promise = waitForPostedMessage(
+      (m) => m.type === "retrieval:result" && m.payload.query === "CompletelyMissingSymbol999"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "retrieval:search",
+      payload: { query: "CompletelyMissingSymbol999" },
+    });
+    const search2 = await search2Promise;
+
+    await registeredCommands.get("hive.searchCode")();
+
+    if (!search1.payload.evidence.some((e) => e.relativePath === "src/a.ts")) {
+      throw new Error("Packaged retrieval:search did not return src/a.ts for helloPkg.");
+    }
+    if (!search2.payload.insufficientEvidence) {
+      throw new Error("Packaged negative search did not mark insufficientEvidence=true.");
+    }
+    if (!logs.some((line) => line.includes("HIVE Retrieval Context") && line.includes("src/a.ts"))) {
+      throw new Error("hive.searchCode command did not append formatted retrieval context to OutputChannel.");
+    }
+
+    await ext.deactivate();
+
+    // Simulate extension restart against same storageUri and verify retrieval still succeeds immediately
+    postedMessages.length = 0;
+    postListeners.length = 0;
+    ext.activate(context);
+    viewProvider.resolveWebviewView(createFakeWebviewView());
+    const restartPromise = waitForPostedMessage(
+      (m) => m.type === "retrieval:result" && m.payload.query === "helloPkg"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "retrieval:search",
+      payload: { query: "helloPkg" },
+    });
+    const afterRestartResult = await restartPromise;
+    if (!afterRestartResult.payload.evidence.some((e) => e.relativePath === "src/a.ts")) {
+      throw new Error("Packaged retrieval failed after simulated restart from persisted SQLite DB.");
+    }
     await ext.deactivate();
 
     const dbFile = path.join(storageDir, "hive-index.sqlite");
@@ -139,7 +265,7 @@ async function main() {
       }
 
       console.log(
-        `[verify-packaged-bundle] OK: files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}`
+        `[verify-packaged-bundle] OK: files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, bridgeSearches=3, restartPersisted=true`
       );
     } finally {
       db.close();

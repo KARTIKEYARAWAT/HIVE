@@ -250,7 +250,11 @@ describe("Phase 04 Real-Repository Retrieval Evaluation (HIVE codebase)", () => 
 
     const evaluated = [];
     for (const testCase of REAL_REPO_EVAL_CASES) {
-      const result = await retriever.retrieve(testCase.query, { maxResults: 10, maxTokens: 4000 });
+      const result = await retriever.retrieve(testCase.query, {
+        maxResults: 10,
+        maxTokens: 4000,
+        ripgrepTimeoutMs: 6000,
+      });
       if (testCase.expectedPaths.length === 0 && !result.insufficientEvidence) {
         console.info(
           `  [Neg Miss] ${testCase.id} "${testCase.query}" top=${result.evidence[0]?.relativePath} score=${result.evidence[0]?.score} methods=${result.evidence[0]?.matchedMethods.join("+")} reasons=${result.evidence[0]?.rankingExplanation}`

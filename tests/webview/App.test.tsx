@@ -191,4 +191,75 @@ describe("HIVE Webview App", () => {
     expect(screen.getByText("Bridge Error")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("INVALID_MESSAGE");
   });
+
+  it("handles searching state, insufficient-evidence warning, and repeated searches cleanly", () => {
+    render(<App />);
+
+    const input = screen.getByLabelText("Code retrieval query") as HTMLInputElement;
+    expect((screen.getByRole("button", { name: "Search" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(input, { target: { value: "MissingThing" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.getByRole("button", { name: "Searching..." })).toBeTruthy();
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "retrieval:result",
+            payload: {
+              query: "MissingThing",
+              intent: "symbol",
+              insufficientEvidence: true,
+              insufficiencyReason: 'No matching symbols, files, or text evidence found for "MissingThing".',
+              totalTokens: 0,
+              durationMs: 2,
+              evidence: [],
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByRole("button", { name: "Search" })).toBeTruthy();
+    expect(screen.getByText(/No matching symbols, files, or text evidence found/)).toBeTruthy();
+
+    // Repeated search clears insufficient-evidence state upon receiving valid evidence
+    fireEvent.change(input, { target: { value: "verifySignature" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "retrieval:result",
+            payload: {
+              query: "verifySignature",
+              intent: "symbol",
+              insufficientEvidence: false,
+              insufficiencyReason: null,
+              totalTokens: 18,
+              durationMs: 3,
+              evidence: [
+                {
+                  relativePath: "src/auth.ts",
+                  startLine: 1,
+                  endLine: 4,
+                  symbolName: "verifySignature",
+                  method: "symbol_index",
+                  score: 1.15,
+                  rankingExplanation: "Exact match",
+                  snippet: "export function verifySignature() {}",
+                },
+              ],
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.queryByText(/No matching symbols, files, or text evidence found/)).toBeNull();
+    expect(screen.getByText("src/auth.ts:L1-L4")).toBeTruthy();
+  });
 });

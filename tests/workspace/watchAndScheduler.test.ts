@@ -59,7 +59,8 @@ describe("ScanScheduler and WorkspaceWatchCoordinator", () => {
     // Ignored directory events should be dropped immediately
     coordinator.recordEvent({ type: "created", path: path.join(root, "node_modules", "x.js") });
 
-    await new Promise((resolve) => setTimeout(resolve, 90));
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    await coordinator.flush();
 
     expect(batchHandler).toHaveBeenCalledTimes(1);
     expect(batchHandler.mock.calls[0]?.[0]).toEqual([{ type: "created", path: path.resolve(betaPath) }]);

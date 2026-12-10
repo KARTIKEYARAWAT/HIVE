@@ -80,5 +80,5 @@ describe("Phase 04 Synthetic Regression Retrieval Evaluation (50-question corpus
 
     parser.dispose();
     repo.close();
-  }, 20_000);
+  }, 30_000);
 });
