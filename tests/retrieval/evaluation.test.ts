@@ -72,10 +72,12 @@ describe("Phase 04 Synthetic Regression Retrieval Evaluation (50-question corpus
 
     expect(RETRIEVAL_EVAL_DATASET.length).toBeGreaterThanOrEqual(40);
     expect(summary.duplicateWindows).toBe(0);
-    expect(summary.recallAt5).toBeGreaterThanOrEqual(0.85);
-    expect(summary.recallAt10).toBeGreaterThanOrEqual(0.9);
-    expect(summary.mrr).toBeGreaterThanOrEqual(0.8);
-    expect(summary.ndcgAt5).toBeGreaterThanOrEqual(0.8);
+    expect(summary.strictPrecisionAt5).toBeGreaterThanOrEqual(0.22);
+    expect(summary.returnedPrecisionAt5).toBeGreaterThanOrEqual(0.8);
+    expect(summary.recallAt5).toBeGreaterThanOrEqual(0.95);
+    expect(summary.recallAt10).toBeGreaterThanOrEqual(0.95);
+    expect(summary.mrr).toBeGreaterThanOrEqual(0.95);
+    expect(summary.ndcgAt5).toBeGreaterThanOrEqual(0.95);
     expect(summary.negativeInsufficientRate).toBe(1);
 
     parser.dispose();

@@ -43,5 +43,5 @@
       "preparationProcedure": "git clone --depth 1 https://github.com/spring-projects/spring-petclinic <tmp>; verified HEAD commit SHA 1a87d2987d2cb7bd4247859db286b068cad1c40c and Apache-2.0 LICENSE.txt; copied LICENSE.txt, src/main/java/, and src/test/java/ unmodified."
     }
   },
-  "groundTruthReviewProcess": "All 34 queries and expectedPaths in queries.json were authored manually by inspecting upstream source declarations, imports, Spring controllers/repositories, middleware implementations, and negative out-of-domain concepts without running HIVE retrieval to generate labels."
+  "groundTruthReviewProcess": "All 33 queries (15 for zustand, 18 for spring-petclinic) and expectedPaths in queries.json were authored manually by inspecting upstream source declarations, imports, Spring controllers/repositories, middleware implementations, and negative out-of-domain concepts without running HIVE retrieval to generate labels."
 }

@@ -298,10 +298,12 @@ describe("Phase 04 Real-Repository Retrieval Evaluation (HIVE codebase)", () => 
     }
 
     expect(summary.duplicateWindows).toBe(0);
-    expect(summary.recallAt5).toBeGreaterThanOrEqual(0.8);
-    expect(summary.recallAt10).toBeGreaterThanOrEqual(0.85);
-    expect(summary.mrr).toBeGreaterThanOrEqual(0.8);
-    expect(summary.ndcgAt5).toBeGreaterThanOrEqual(0.78);
+    expect(summary.strictPrecisionAt5).toBeGreaterThanOrEqual(0.29);
+    expect(summary.returnedPrecisionAt5).toBeGreaterThanOrEqual(0.42);
+    expect(summary.recallAt5).toBeGreaterThanOrEqual(0.88);
+    expect(summary.recallAt10).toBeGreaterThanOrEqual(0.92);
+    expect(summary.mrr).toBeGreaterThanOrEqual(0.88);
+    expect(summary.ndcgAt5).toBeGreaterThanOrEqual(0.85);
     expect(summary.negativeInsufficientRate).toBe(1);
 
     parser.dispose();

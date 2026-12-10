@@ -105,7 +105,11 @@ describe("Phase C Controlled Multi-Project Fixture Benchmark (Hand-authored TS/R
     expect(combined.totalQueries).toBe(30);
     expect(combined.duplicateWindows).toBe(0);
     expect(combined.negativeInsufficientRate).toBe(1);
-    expect(combined.recallAt10).toBeGreaterThanOrEqual(0.75);
-    expect(combined.mrr).toBeGreaterThanOrEqual(0.75);
+    expect(combined.strictPrecisionAt5).toBeGreaterThanOrEqual(0.28);
+    expect(combined.returnedPrecisionAt5).toBeGreaterThanOrEqual(0.55);
+    expect(combined.recallAt5).toBeGreaterThanOrEqual(0.9);
+    expect(combined.recallAt10).toBeGreaterThanOrEqual(0.9);
+    expect(combined.mrr).toBeGreaterThanOrEqual(0.9);
+    expect(combined.ndcgAt5).toBeGreaterThanOrEqual(0.9);
   }, 45_000);
 });

@@ -206,4 +206,94 @@ describe("HybridRetriever end-to-end search and RAG context assembly", () => {
     parser.dispose();
     repo.close();
   });
+
+  it("retrieves multi-layer NL feature descriptions deterministically while preserving exact lookup", async () => {
+    const wsDir = await createTempDir("hive-ret-nl-det-");
+    const dbDir = await createTempDir("hive-ret-nl-db-");
+    const logger = createSilentLogger();
+
+    await writeFile(
+      wsDir,
+      "src/order/OrderRepository.ts",
+      [
+        "export interface OrderRecord { readonly id: string; readonly totalCents: number; }",
+        "export class OrderRepository {",
+        "  findPendingByCustomer(customerId: string): OrderRecord[] {",
+        "    return customerId.length > 0 ? [] : [];",
+        "  }",
+        "}",
+      ].join("\n")
+    );
+    await writeFile(
+      wsDir,
+      "src/order/OrderService.ts",
+      [
+        'import { OrderRepository } from "./OrderRepository";',
+        "export class OrderService {",
+        "  constructor(private readonly repo: OrderRepository) {}",
+        "  calculateCheckoutTotal(customerId: string): number {",
+        "    const rows = this.repo.findPendingByCustomer(customerId);",
+        "    return rows.reduce((sum, item) => sum + item.totalCents, 0);",
+        "  }",
+        "}",
+      ].join("\n")
+    );
+    await writeFile(
+      wsDir,
+      "src/order/OrderController.ts",
+      [
+        'import { OrderService } from "./OrderService";',
+        "export class OrderController {",
+        "  constructor(private readonly service: OrderService) {}",
+        "  submitOrder(customerId: string): number {",
+        "    if (customerId.trim() === '') {",
+        "      throw new Error('Reject blank customer identifier exceeding retry window');",
+        "    }",
+        "    return this.service.calculateCheckoutTotal(customerId);",
+        "  }",
+        "}",
+      ].join("\n")
+    );
+
+    const dbPath = path.join(dbDir, "nl.sqlite");
+    const conn = openManagedSqliteDatabase({ dbPath, logger });
+    const repo = new HiveIndexRepository(conn);
+    const parser = new CodeParserService({ logger });
+    const indexer = new PersistentIndexer({ repository: repo, parserService: parser, logger });
+    const roots = [{ id: "nl-root", name: "OrderApp", rootPath: wsDir }];
+    const scan = await discoverWorkspaceFiles({ roots, settings: DEFAULT_SCANNER_SETTINGS, logger });
+    await indexer.syncWorkspace(roots, scan.files);
+
+    const retriever = new HybridRetriever({
+      getRoots: () => roots,
+      getScannerSettings: () => DEFAULT_SCANNER_SETTINGS,
+      getRepository: () => repo,
+      logger,
+    });
+
+    // Feature description & multi-concept NL query across body lines
+    const nlFirst = await retriever.retrieve("reject blank customer identifier exceeding retry window");
+    const nlSecond = await retriever.retrieve("reject blank customer identifier exceeding retry window");
+    expect(nlFirst.insufficientEvidence).toBe(false);
+    expect(nlFirst.evidence[0]?.relativePath).toBe("src/order/OrderController.ts");
+    // Exact repeatability across runs
+    expect(
+      nlFirst.evidence.map((e) => `${e.relativePath}:${e.startLine}-${e.endLine}:${e.score}`)
+    ).toEqual(
+      nlSecond.evidence.map((e) => `${e.relativePath}:${e.startLine}-${e.endLine}:${e.score}`)
+    );
+
+    // Cross-file controller -> service -> repository caller resolution
+    const depService = await retriever.retrieve("what uses OrderService");
+    const depPaths = new Set(depService.evidence.slice(0, 5).map((e) => e.relativePath));
+    expect(depPaths.has("src/order/OrderService.ts")).toBe(true);
+    expect(depPaths.has("src/order/OrderController.ts")).toBe(true);
+
+    // Exact lookup still pins top result cleanly
+    const exactOrderRepo = await retriever.retrieve("OrderRepository");
+    expect(exactOrderRepo.evidence[0]?.relativePath).toBe("src/order/OrderRepository.ts");
+
+    parser.dispose();
+    repo.close();
+  });
 });

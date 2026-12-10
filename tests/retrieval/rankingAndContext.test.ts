@@ -720,4 +720,85 @@ describe("Context assembler token limits and evidence preservation", () => {
     expect(unresolvedOnly.insufficientEvidence).toBe(true);
     expect(unresolvedOnly.evidence[0]?.rankingExplanation).toContain("[unresolved]");
   });
+
+  it("supports synonym-heavy NL coverage, enforces deterministic equal-score tie-breaking, and prioritizes distinct files in pass 1", async () => {
+    const dir = await createTempDir("hive-ctx-determinism-");
+    const ssrFile = await writeFile(
+      dir,
+      "src/ssrSafe.ts",
+      [
+        "export function guardMiddleware(isSSR: boolean): void {",
+        '  if (isSSR) { throw new Error("Cannot set store state in SSR"); }',
+        "}",
+      ].join("\n")
+    );
+    const altFileA = await writeFile(
+      dir,
+      "src/zFile.ts",
+      "export function storeHelperZ(): string { return 'store'; }\n"
+    );
+    const altFileB = await writeFile(
+      dir,
+      "src/aFile.ts",
+      "export function storeHelperA(): string { return 'store'; }\n"
+    );
+
+    // 1. Natural-language query ("server side rendering") matches ssr body token without false low-coverage collapse
+    const nlQuery = normalizeQueryText(
+      "prevent mutating store state during server side rendering",
+      classifyQueryIntent
+    );
+    const ssrCand: RetrievalCandidate = {
+      id: "rg::ssr",
+      filePath: ssrFile,
+      relativePath: "src/ssrSafe.ts",
+      rootName: "repo",
+      startLine: 2,
+      endLine: 2,
+      symbolId: null,
+      symbolName: null,
+      symbolKind: null,
+      signature: 'if (isSSR) { throw new Error("Cannot set store state in SSR"); }',
+      method: "ripgrep",
+      matchedMethods: ["ripgrep"],
+      score: 0.72,
+      rankingReasons: ["Ripgrep match"],
+      bodyMatchedTerms: ["ssr", "state", "store"],
+    };
+
+    const rankedNl = rankAndDeduplicateCandidates([ssrCand], nlQuery);
+    expect(rankedNl.ranked[0]?.score).toBeGreaterThan(0.5);
+
+    // 2. Permutation-invariant deterministic tie-breaking on identical scores
+    const tieA: RetrievalCandidate = {
+      id: "t-z",
+      filePath: altFileA,
+      relativePath: "src/zFile.ts",
+      rootName: "repo",
+      startLine: 1,
+      endLine: 1,
+      symbolId: "s-z",
+      symbolName: "storeHelperZ",
+      symbolKind: "function",
+      signature: "function storeHelperZ()",
+      method: "symbol_index",
+      matchedMethods: ["symbol_index"],
+      score: 0.9,
+      rankingReasons: ["Sym"],
+    };
+    const tieB: RetrievalCandidate = {
+      ...tieA,
+      id: "t-a",
+      filePath: altFileB,
+      relativePath: "src/aFile.ts",
+      symbolId: "s-a",
+      symbolName: "storeHelperA",
+      signature: "function storeHelperA()",
+    };
+    const symQuery = normalizeQueryText("store", classifyQueryIntent);
+    const forward = rankAndDeduplicateCandidates([tieA, tieB], symQuery);
+    const reversed = rankAndDeduplicateCandidates([tieB, tieA], symQuery);
+    expect(forward.ranked.map((c) => c.relativePath)).toEqual(["src/aFile.ts", "src/zFile.ts"]);
+    expect(reversed.ranked.map((c) => c.relativePath)).toEqual(["src/aFile.ts", "src/zFile.ts"]);
+  });
 });

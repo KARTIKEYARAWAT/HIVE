@@ -112,9 +112,11 @@ describe("Phase 2 Real External Repository Benchmark (pmndrs/zustand + spring-pr
     expect(combined.totalQueries).toBe(33);
     expect(combined.duplicateWindows).toBe(0);
     expect(combined.negativeInsufficientRate).toBe(1);
-    expect(combined.recallAt5).toBeGreaterThanOrEqual(0.75);
-    expect(combined.recallAt10).toBeGreaterThanOrEqual(0.82);
-    expect(combined.mrr).toBeGreaterThanOrEqual(0.8);
-    expect(combined.ndcgAt5).toBeGreaterThanOrEqual(0.75);
+    expect(combined.strictPrecisionAt5).toBeGreaterThanOrEqual(0.28);
+    expect(combined.returnedPrecisionAt5).toBeGreaterThanOrEqual(0.45);
+    expect(combined.recallAt5).toBeGreaterThanOrEqual(0.9);
+    expect(combined.recallAt10).toBeGreaterThanOrEqual(0.92);
+    expect(combined.mrr).toBeGreaterThanOrEqual(0.9);
+    expect(combined.ndcgAt5).toBeGreaterThanOrEqual(0.88);
   }, 45_000);
 });
