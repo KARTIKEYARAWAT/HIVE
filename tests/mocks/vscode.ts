@@ -182,6 +182,7 @@ export const __mockState = {
     window.registerWebviewViewProvider.mockClear();
     window.showTextDocument.mockClear();
     window.showQuickPick.mockClear();
+    window.showInputBox.mockClear();
     window.showWarningMessage.mockClear();
     window.showErrorMessage.mockClear();
     window.withProgress.mockClear();

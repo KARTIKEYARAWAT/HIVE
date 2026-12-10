@@ -2,10 +2,11 @@ import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "../../src/contracts/messages.js";
 import { activate, deactivate } from "../../src/extension.js";
 import { HIVE_SIDEBAR_VIEW_ID } from "../../src/extension/hiveViewProvider.js";
+import { createStableWorkspaceRootId } from "../../src/extension/vscodeSettings.js";
 import { __mockState, MockUri, createMockWebviewView } from "../mocks/vscode.js";
 
 const tempStorageDirs: string[] = [];
@@ -135,6 +136,62 @@ describe("HIVE VS Code extension integration", () => {
         payload: expect.objectContaining({ ok: false, status: "missing_file" }),
       })
     );
+
+    for (const sub of context.subscriptions) {
+      sub.dispose();
+    }
+    await deactivate();
+  });
+
+  it("disambiguates duplicate-named workspace folders cleanly via hive.navigateToSymbol QuickPick", async () => {
+    const dirA = await fs.mkdtemp(path.join(os.tmpdir(), "hive-ext-dupA-"));
+    const dirB = await fs.mkdtemp(path.join(os.tmpdir(), "hive-ext-dupB-"));
+    tempStorageDirs.push(dirA, dirB);
+
+    const subA = path.join(dirA, "src/shared");
+    const subB = path.join(dirB, "src/shared");
+    await fs.mkdir(subA, { recursive: true });
+    await fs.mkdir(subB, { recursive: true });
+    const fileA = path.join(subA, "entry.ts");
+    const fileB = path.join(subB, "entry.ts");
+    await fs.writeFile(fileA, "export function bootApp(): string { return 'A'; }\n", "utf8");
+    await fs.writeFile(fileB, "// b\nexport function bootApp(): string { return 'B'; }\n", "utf8");
+
+    (vscode.workspace as unknown as { workspaceFolders: readonly vscode.WorkspaceFolder[] }).workspaceFolders =
+      [
+        { name: "app", uri: new MockUri(dirA) },
+        { name: "app", uri: new MockUri(dirB) },
+      ] as unknown as readonly vscode.WorkspaceFolder[];
+
+    const context = await createMockContext();
+    activate(context);
+    await vscode.commands.executeCommand("hive.scanWorkspace");
+
+    const idB = createStableWorkspaceRootId(dirB);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    vi.mocked(vscode.window.showInputBox).mockResolvedValueOnce("bootApp");
+    vi.mocked(vscode.window.showQuickPick).mockImplementationOnce(async (items) => {
+      const arr = items as unknown as readonly {
+        readonly description?: string;
+        readonly index: number;
+      }[];
+      return (arr.find((item) => item.description?.includes(idB.slice(0, 6))) ?? arr[1]) as never;
+    });
+
+    await vscode.commands.executeCommand("hive.navigateToSymbol");
+
+    expect(vscode.window.showQuickPick).toHaveBeenCalledTimes(1);
+    const pickArgs = vi.mocked(vscode.window.showQuickPick).mock.calls[0]?.[0] as unknown as readonly {
+      readonly description?: string;
+    }[];
+    expect(pickArgs).toHaveLength(2);
+    expect(pickArgs[0]?.description).not.toBe(pickArgs[1]?.description);
+
+    const openedUri = vi.mocked(vscode.workspace.openTextDocument).mock.calls.at(-1)?.[0] as
+      | MockUri
+      | undefined;
+    expect(path.normalize(openedUri?.fsPath ?? "")).toBe(path.normalize(fileB));
 
     for (const sub of context.subscriptions) {
       sub.dispose();

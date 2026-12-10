@@ -55,6 +55,7 @@ describe("parseWebviewMessage", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "navigation:open",
         payload: {
+          rootId: "root-hive-1",
           rootName: "HIVE",
           relativePath: "src/core/hiveService.ts",
           startLine: 10,
@@ -71,6 +72,7 @@ describe("parseWebviewMessage", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "navigation:open",
         payload: {
+          rootId: "root-hive-1",
           rootName: "HIVE",
           relativePath: "src/core/hiveService.ts",
           startLine: 10,
@@ -162,6 +164,20 @@ describe("parseWebviewMessage", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "navigation:open",
         payload: { relativePath: "src/index.ts", startLine: 0 },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: { rootId: 42, relativePath: "src/index.ts", startLine: 1 },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "navigation:open",
+        payload: { rootName: { bad: true }, relativePath: "src/index.ts", startLine: 1 },
       }).ok
     ).toBe(false);
   });

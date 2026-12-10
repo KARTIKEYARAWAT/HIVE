@@ -143,6 +143,7 @@ describe("MessageRouter", () => {
         protocolVersion: PROTOCOL_VERSION,
         type: "navigation:open",
         payload: {
+          rootId: "ws-hive-1",
           rootName: "HIVE",
           relativePath: "src/core/hiveService.ts",
           startLine: 15,
@@ -155,6 +156,7 @@ describe("MessageRouter", () => {
 
     expect(openReference).toHaveBeenCalledWith(
       expect.objectContaining({
+        rootId: "ws-hive-1",
         rootName: "HIVE",
         relativePath: "src/core/hiveService.ts",
         startLine: 15,

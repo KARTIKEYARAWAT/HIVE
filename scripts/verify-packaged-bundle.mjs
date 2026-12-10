@@ -288,6 +288,7 @@ async function main() {
       protocolVersion: 1,
       type: "navigation:open",
       payload: {
+        ...(firstEv.rootId !== undefined ? { rootId: firstEv.rootId } : {}),
         rootName: firstEv.rootName,
         relativePath: firstEv.relativePath,
         startLine: firstEv.startLine,

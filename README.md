@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–04 completed (Extension Foundation, Workspace Scanner, Tree-sitter Code Intelligence, SQLite Persistent Indexing with cross-file relationships, and Hybrid Retrieval / Basic RAG). Local LLM inference, agent orchestration, and voice features are planned for subsequent phases and are not yet implemented.
+> **Current Stage:** Phases 00–04 completed and Phase 05 (VS Code Source Navigation) implemented with automated unit, integration, contract, UI, and packaged-bundle checks passing; live Desktop VS Code (`F5`) Electron validation remains manual. Phase 06 (Local LLM Inference & Grounded Explanation via Ollama) and subsequent agent orchestration/voice features are planned and not yet implemented.
 
 ---
 
@@ -65,7 +65,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
    - Intent-weighted ranking, low multi-term coverage penalties, overlapping window preservation without merging distinct symbol IDs, configurable `TokenEstimator` context assembly with per-file diversity caps, match-preserving truncation, insufficient-evidence detection, and citation-formatted output.
 
 6. **VS Code Source Navigation (`src/extension/navigationService.ts`, `src/webview/components/SearchCard.tsx`)**
-   - Validated workspace-contained navigation enforcing strict relative-path checks, multi-root disambiguation, sensitive-file rejection, and canonical symlink boundary checks (`realpath`).
+   - Validated workspace-contained navigation enforcing strict relative-path checks, stable `rootId` disambiguation (handling workspace folders with identical display names), sensitive-file rejection, and canonical symlink boundary checks (`realpath`).
    - Live SQLite symbol revalidation for edited/moved functions, classes, and nested symbols, document line/column clamping (`stale_adjusted`), centered reveal (`TextEditorRevealType.InCenter`), and exact range selection highlighting.
    - Interactive click-to-navigate Webview result cards displaying title/symbol, file path, line/column range, code preview, relevance explanation, and ambiguity candidates, plus Command Palette navigation (`hive.navigateToSymbol` and `hive.searchCode` QuickPick).
 
@@ -139,7 +139,7 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 16. Modify, rename, create, and delete a source file while open and confirm incremental watcher indexing updates search results without a manual full scan.
 17. Update `hive.*` settings (e.g., `hive.logLevel` or `hive.scanner.excludePatterns`) and verify live settings propagation triggers a compliant rescan.
 18. Verify sensitive files (`.env*`, `secrets/`, `*.key`) and excluded folders (`node_modules/`, `dist/`) increment **Excluded** / **Sensitive skipped** counters and never appear in UI search results.
-19. Test with a multi-root workspace and confirm **WorkspaceCard** lists all root folders while search retrieves files across roots (UI evidence cards render repo-relative paths while `RetrievalResult.evidence` retains `rootName` internally).
+19. Test with a multi-root workspace (including duplicate folder display names) and confirm **WorkspaceCard** lists all root folders while search and click-to-navigate open the exact root via `rootId` (displaying readable `[rootName]` badges cleanly).
 20. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution, and verify clean SQLite shutdown without stale lock files.
 
 ---
@@ -165,7 +165,7 @@ HIVE separates **four distinct retrieval evaluation suites** so synthetic or con
 1. **Synthetic Regression Benchmark** (`tests/retrieval/evaluation.test.ts` — 50 queries on an 11-file multi-language synthetic corpus).
 2. **Controlled Multi-Project Fixture Benchmark** (`tests/fixtures/independent-benchmark/benchmark-v1.json`, `tests/retrieval/independentBenchmark.test.ts` — 30 queries across hand-authored TypeScript/React and Java/Spring Boot fixtures; **not** independent external repositories).
 3. **Real External Repository Benchmark** (`tests/fixtures/external-repos/PROVENANCE.json`, `tests/retrieval/externalRepoBenchmark.test.ts` — 33 offline queries across pinned open-source slices from `pmndrs/zustand` @ `e76346b36c1e29e4de747996748fda3b22cda6d9` [MIT] and `spring-projects/spring-petclinic` @ `1a87d2987d2cb7bd4247859db286b068cad1c40c` [Apache-2.0]).
-4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's 56 `src/` files).
+4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's 57 `src/` files).
 
 Metric definitions:
 - **Strict Precision@5**: Unique relevant files in top 5 results divided strictly by `k = 5` (mathematically bounded by `min(5, |expected|) / 5` on single-file queries).
@@ -196,4 +196,5 @@ Metric definitions:
 - **Phase 03 — SQLite Persistent Indexing & Cross-File Relationships** (Completed)
 - **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed; automated evaluation & cross-platform CI verified)
 - **Phase 05 — VS Code Source Navigation** (Implemented; automated navigation, contract, bridge & Webview tests verified; live VS Code `F5` Electron walkthrough pending)
-- **Phase 06+ — Local LLM Reasoning, Agent Orchestration & Local Voice** (Planned: Ollama, Google ADK, local speech)
+- **Phase 06 — Local LLM Inference & Grounded Explanation** (Planned: Ollama local reasoning consuming verified retrieval evidence; not yet implemented)
+- **Phase 07+ — Agent Orchestration & Local Voice** (Planned: Google ADK, local speech)

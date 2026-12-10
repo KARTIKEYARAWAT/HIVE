@@ -344,4 +344,72 @@ describe("HIVE Webview App", () => {
     expect((screen.getByRole("button", { name: "Search" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.getByRole("alert").textContent).toContain("Simulated search failure.");
   });
+
+  it("propagates rootId and disambiguates duplicate-named workspace roots in SearchCard", () => {
+    render(<App />);
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "retrieval:result",
+            payload: {
+              query: "initialize",
+              intent: "symbol",
+              insufficientEvidence: false,
+              insufficiencyReason: null,
+              totalTokens: 32,
+              durationMs: 3,
+              evidence: [
+                {
+                  rootId: "root-fe-1111",
+                  rootName: "app",
+                  relativePath: "src/index.ts",
+                  startLine: 1,
+                  endLine: 3,
+                  symbolName: "initialize",
+                  symbolKind: "function",
+                  method: "symbol_index",
+                  score: 1.2,
+                  rankingExplanation: "Frontend init",
+                  snippet: "export function initialize() { return 'fe'; }",
+                },
+                {
+                  rootId: "root-be-2222",
+                  rootName: "app",
+                  relativePath: "src/index.ts",
+                  startLine: 1,
+                  endLine: 3,
+                  symbolName: "initialize",
+                  symbolKind: "function",
+                  method: "symbol_index",
+                  score: 1.1,
+                  rankingExplanation: "Backend init",
+                  snippet: "export function initialize() { return 'be'; }",
+                },
+              ],
+            },
+          },
+        })
+      );
+    });
+
+    // Ambiguity banner triggers across duplicate rootName + identical relativePath via rootId
+    expect(screen.getByText(/Multiple matches found for/)).toBeTruthy();
+    expect(screen.getByText("[app · root-f]")).toBeTruthy();
+    expect(screen.getByText("[app · root-b]")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("Backend init"));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: expect.objectContaining({
+        rootId: "root-be-2222",
+        rootName: "app",
+        relativePath: "src/index.ts",
+        startLine: 1,
+      }),
+    });
+  });
 });

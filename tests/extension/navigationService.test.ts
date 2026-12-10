@@ -10,6 +10,7 @@ import { CodeParserService } from "../../src/parser/codeParserService.js";
 import { HiveIndexRepository } from "../../src/storage/hiveIndexRepository.js";
 import { PersistentIndexer } from "../../src/storage/persistentIndexer.js";
 import { openManagedSqliteDatabase } from "../../src/storage/sqliteDatabase.js";
+import { HybridRetriever } from "../../src/retrieval/hybridRetriever.js";
 import { discoverWorkspaceFiles } from "../../src/workspace/workspaceDiscovery.js";
 
 const tempDirs: string[] = [];
@@ -48,6 +49,7 @@ function createMemoryEditorHost(
       const content = await fs.readFile(filePath, "utf8");
       const lines = content.split(/\r?\n/);
       return {
+        filePath,
         lineCount: lines.length,
         lineAt(index: number) {
           return { text: lines[index] ?? "" };
@@ -55,9 +57,9 @@ function createMemoryEditorHost(
       };
     },
     async showTextDocument(doc, selection) {
-      void doc;
+      const docPath = (doc as { readonly filePath?: string }).filePath ?? "opened";
       opened.push({
-        filePath: "opened",
+        filePath: docPath,
         startLine: selection.startLine,
         startCharacter: selection.startCharacter,
         endLine: selection.endLine,
@@ -361,5 +363,199 @@ describe("NavigationService (Phase 05 VS Code Source Navigation)", () => {
 
     parser.dispose();
     repo.close();
+  });
+
+  it("disambiguates two workspace roots with the same display name and identical relative paths via rootId", async () => {
+    const rootADir = await createTempDir("hive-dup-rootA-");
+    const rootBDir = await createTempDir("hive-dup-rootB-");
+    const dbDir = await createTempDir("hive-dup-db-");
+    const logger = createLogger("nav-dup", { write: () => undefined }, "debug");
+
+    const fileA = await writeFile(
+      rootADir,
+      "src/shared/index.ts",
+      "export function initialize(): string {\n  return 'frontend-app';\n}\n"
+    );
+    const fileB = await writeFile(
+      rootBDir,
+      "src/shared/index.ts",
+      "// comment line 1\nexport function initialize(): string {\n  return 'backend-app';\n}\n"
+    );
+
+    const roots = [
+      { id: "root-frontend-1", name: "app", rootPath: rootADir },
+      { id: "root-backend-2", name: "app", rootPath: rootBDir },
+    ];
+    const conn = openManagedSqliteDatabase({ dbPath: path.join(dbDir, "dup.sqlite"), logger });
+    const repo = new HiveIndexRepository(conn);
+    const parser = new CodeParserService({ logger });
+    const indexer = new PersistentIndexer({ repository: repo, parserService: parser, logger });
+    const scan = await discoverWorkspaceFiles({ roots, settings: DEFAULT_SCANNER_SETTINGS, logger });
+    await indexer.syncWorkspace(roots, scan.files);
+
+    // 1. HybridRetriever attaches distinct rootId values even when rootName is identical
+    const retriever = new HybridRetriever({
+      getRoots: () => roots,
+      getScannerSettings: () => DEFAULT_SCANNER_SETTINGS,
+      getRepository: () => repo,
+      logger,
+    });
+    const searchRes = await retriever.retrieve("initialize");
+    const evA = searchRes.evidence.find((e) => e.rootId === "root-frontend-1");
+    const evB = searchRes.evidence.find((e) => e.rootId === "root-backend-2");
+    expect(evA).toBeDefined();
+    expect(evB).toBeDefined();
+    expect(evA?.rootName).toBe("app");
+    expect(evB?.rootName).toBe("app");
+
+    // 2. Direct navigation uses rootId, not rootName, to open the exact requested root
+    const nonInteractive = createMemoryEditorHost();
+    const navDirect = new NavigationService({
+      getRoots: () => roots,
+      getRepository: () => repo,
+      logger,
+      editorHost: nonInteractive.host,
+    });
+
+    const openB = await navDirect.navigateToReference({
+      rootId: "root-backend-2",
+      rootName: "app",
+      relativePath: "src/shared/index.ts",
+      startLine: 2,
+      endLine: 4,
+      symbolName: "initialize",
+      symbolKind: "function",
+    });
+    expect(openB.ok).toBe(true);
+    expect(openB.rootId).toBe("root-backend-2");
+    expect(openB.rootName).toBe("app");
+    expect(nonInteractive.opened.at(-1)?.filePath).toBe(path.resolve(fileB));
+    expect(openB.startLine).toBe(2);
+
+    const openA = await navDirect.navigateToReference({
+      rootId: "root-frontend-1",
+      rootName: "app",
+      relativePath: "src/shared/index.ts",
+      startLine: 1,
+      symbolName: "initialize",
+    });
+    expect(openA.ok).toBe(true);
+    expect(openA.rootId).toBe("root-frontend-1");
+    expect(nonInteractive.opened.at(-1)?.filePath).toBe(path.resolve(fileA));
+
+    // 3. Omitting rootId when duplicate rootName matches multiple existing files refuses to guess silently
+    const noIdAmbig = await navDirect.navigateToReference({
+      rootName: "app",
+      relativePath: "src/shared/index.ts",
+      startLine: 1,
+    });
+    expect(noIdAmbig.ok).toBe(false);
+    expect(noIdAmbig.status).toBe("ambiguous");
+    expect(noIdAmbig.candidates?.map((c) => c.rootId)).toEqual(["root-frontend-1", "root-backend-2"]);
+
+    // 4. Unknown rootId does not fall back to rootName
+    const wrongId = await navDirect.navigateToReference({
+      rootId: "closed-root-id",
+      rootName: "app",
+      relativePath: "src/shared/index.ts",
+      startLine: 1,
+    });
+    expect(wrongId.ok).toBe(false);
+    expect(wrongId.status).toBe("invalid_reference");
+
+    // 5. Symbol QuickPick carries rootId and opens the selected duplicate-named root reliably
+    const pickerHost = createMemoryEditorHost((_label, candidates) =>
+      candidates.find((c) => c.rootId === "root-backend-2")
+    );
+    const navPick = new NavigationService({
+      getRoots: () => roots,
+      getRepository: () => repo,
+      logger,
+      editorHost: pickerHost.host,
+    });
+    const pickedRes = await navPick.navigateToSymbol("initialize");
+    expect(pickedRes.ok).toBe(true);
+    expect(pickedRes.status).toBe("navigated");
+    expect(pickedRes.rootId).toBe("root-backend-2");
+    expect(pickedRes.rootName).toBe("app");
+    expect(pickerHost.opened.at(-1)?.filePath).toBe(path.resolve(fileB));
+
+    // 6. Picker exception degrades gracefully to ambiguous instead of rejecting
+    const throwingHost: EditorNavigationHost = {
+      ...nonInteractive.host,
+      pickAmbiguousCandidate: async () => {
+        throw new Error("QuickPick dismissed abnormally");
+      },
+    };
+    const navThrow = new NavigationService({
+      getRoots: () => roots,
+      getRepository: () => repo,
+      logger,
+      editorHost: throwingHost,
+    });
+    const thrownSym = await navThrow.navigateToSymbol("initialize");
+    expect(thrownSym.ok).toBe(false);
+    expect(thrownSym.status).toBe("ambiguous");
+
+    // 7. After repository disposal, symbol lookup reports clean error while direct file navigation still works
+    repo.close();
+    const afterCloseSym = await navDirect.navigateToSymbol("initialize");
+    expect(afterCloseSym.ok).toBe(false);
+    expect(afterCloseSym.status).toBe("error");
+    const afterCloseDirect = await navDirect.navigateToReference({
+      rootId: "root-frontend-1",
+      relativePath: "src/shared/index.ts",
+      startLine: 1,
+    });
+    expect(afterCloseDirect.ok).toBe(true);
+
+    parser.dispose();
+  });
+
+  it("blocks intra-workspace symlinks to sensitive files and clamps multi-line stale column overflow", async () => {
+    const wsDir = await createTempDir("hive-nav-edge-ws-");
+    const logger = createLogger("nav-edge", { write: () => undefined }, "debug");
+    const envFile = await writeFile(wsDir, ".env", "SECRET=123\n");
+    await writeFile(wsDir, "src/short.ts", "const a = 1;\nconst b = 2;\n");
+
+    const { host } = createMemoryEditorHost();
+    const nav = new NavigationService({
+      getRoots: () => [{ id: "edge-1", name: "Edge", rootPath: wsDir }],
+      getRepository: () => undefined,
+      logger,
+      editorHost: host,
+    });
+
+    // Multi-line column overflow beyond endLine length clamps and reports stale_adjusted
+    const colClamp = await nav.navigateToReference({
+      rootId: "edge-1",
+      relativePath: "src/short.ts",
+      startLine: 1,
+      endLine: 2,
+      startColumn: 2,
+      endColumn: 250,
+    });
+    expect(colClamp.ok).toBe(true);
+    expect(colClamp.status).toBe("stale_adjusted");
+    expect(colClamp.endColumn).toBe("const b = 2;".length + 1);
+
+    // Intra-workspace symlink pointing to .env must be blocked
+    const envAlias = path.join(wsDir, "src/alias.ts");
+    let aliasCreated = false;
+    try {
+      await fs.symlink(envFile, envAlias);
+      aliasCreated = true;
+    } catch {
+      aliasCreated = false;
+    }
+    if (aliasCreated) {
+      const blockedAlias = await nav.navigateToReference({
+        rootId: "edge-1",
+        relativePath: "src/alias.ts",
+        startLine: 1,
+      });
+      expect(blockedAlias.ok).toBe(false);
+      expect(blockedAlias.status).toBe("invalid_reference");
+    }
   });
 });

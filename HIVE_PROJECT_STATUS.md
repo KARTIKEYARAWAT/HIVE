@@ -16,8 +16,8 @@
   - Token-aware context assembly (`src/retrieval/contextAssembler.ts`) with pluggable `TokenEstimator`, match-preserving truncation, per-file diversity caps, window-subsumption deduplication, sensitive-path re-checks, stale-file skipping, and insufficient-evidence detection.
   - Citation-preserving RAG formatter (`src/retrieval/evidenceFormatter.ts`), `hive.searchCode` VS Code command, `retrieval:search` / `retrieval:result` bridge messages, and Webview `SearchCard`.
 - **Phase 05**: VS Code Source Navigation milestone (`src/extension/navigationService.ts`, `src/contracts/messages.ts`, `src/core/messageRouter.ts`, `src/extension/commands.ts`, `src/webview/components/SearchCard.tsx`):
-  - Typed `navigation:open` / `navigation:result` bridge contracts rejecting traversal (`..`), absolute/scheme paths, sensitive files, and symlink escapes outside permitted workspace roots.
-  - Exact line and column navigation to files, functions, classes, and nested symbols with `TextEditorRevealType.InCenter` centering and range selection highlighting.
+  - Typed `navigation:open` / `navigation:result` bridge contracts carrying opaque `rootId` identifiers alongside readable `rootName` labels, rejecting traversal (`..`), absolute/scheme paths, sensitive files, intra-workspace sensitive symlinks, and external symlink escapes.
+  - Exact line and column navigation to files, functions, classes, and nested symbols with `TextEditorRevealType.InCenter` centering, range selection highlighting, `rootId`-pinned disambiguation across duplicate-named multi-root folders, `stale_adjusted` clamping, `missing_file` errors, and QuickPick / Webview candidate choosers.
   - Pre-navigation revalidation against live workspace files and `HiveIndexRepository` (`findSymbolsByName`) to handle moved symbol ranges, clamp stale line/column positions (`stale_adjusted`), surface clear errors for deleted/missing files (`missing_file`), and disambiguate multi-root or multi-match symbols (`ambiguous` + QuickPick / Webview candidate chooser).
   - Enhanced `SearchCard` result items displaying symbol/result title, file path, line/column range, code snippet preview, and relevance explanation with click-to-open navigation, plus `hive.navigateToSymbol` and `hive.searchCode` QuickPick editor jumping.
 
@@ -85,28 +85,28 @@ Measured after Phase 05 additions (`OracleMaxP@5 = 0.355`):
 - `tests/fixtures/`: Controlled multi-project fixtures (`independent-benchmark/`) and pinned external OSS slices (`external-repos/` with `PROVENANCE.json` and `queries.json`).
 - `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest`.
 - `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep + WASM bundles in `dist/` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
-- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, platform assets, `.target`, POSIX executable bits, 7 command registrations, Webview HTML/CSP, bridge validation/search round-trips, `hive.searchCode`, and persisted SQLite restart.
+- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, platform assets, `.target`, POSIX executable bits, 8 command registrations, Webview HTML/CSP, bridge validation/search/navigation round-trips, `hive.searchCode`, and persisted SQLite restart.
 
 ## Commands to Build and Test
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`25` test files, `83` tests).
+- `npm test`: Run Vitest suite (`25` test files, `87` tests).
 - `npm run build`: Build production extension bundle, Webview bundle, Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, 8 commands, search & navigation round-trips, and SQLite persistence.
 
-## Phase 05 Prerequisite Readiness Audit (No Phase 05 Implemented)
-- **Retrieval Interface**: `HybridRetriever.retrieve(...)` returns typed `RetrievalResult` with `query`, `evidence`, `insufficientEvidence`, `totalTokens`, `durationMs`, and `formattedContext` cleanly decoupled from VS Code/DOM/LLM APIs.
+## Phase 06 Prerequisite Readiness Audit (No Phase 06 Implemented)
+- **Retrieval & Navigation Foundations**: `HybridRetriever.retrieve(...)` returns typed `RetrievalResult` with `query`, `evidence`, `insufficientEvidence`, `totalTokens`, `durationMs`, and `formattedContext`, while `NavigationService` and `RetrievalEvidenceItem` (`rootId`, `rootName`, `startColumn`, `endColumn`) allow a future generator to attach click-to-source citations cleanly.
 - **Context Assembly**: `assembleContext(...)` enforces `maxTokens`, per-file diversity, subsumption deduplication, sensitive-file guards, and pluggable `TokenEstimator`.
-- **Extension & Bridge**: `MessageRouter` supports action injection (`scanActions`, `retrievalActions`) over validated `PROTOCOL_VERSION = 1` unions; Webview stays sandboxed behind `default-src 'none'` + nonce CSP without Node/network access.
-- **Configuration & Security**: `normalizeSettings` / `onDidChangeHiveSettings` handle validated settings; zero outbound network calls exist today. Remaining Phase 05 additions (intentionally out of scope now): `hive.llm.*` settings, streaming/abort bridge messages, system/history prompt token reservation, and Webview transport-error vs. transient-inference-error state separation.
+- **Extension & Bridge**: `MessageRouter` supports action injection (`scanActions`, `retrievalActions`, `navigationActions`) over validated `PROTOCOL_VERSION = 1` unions; Webview stays sandboxed behind `default-src 'none'` + nonce CSP without Node/network access.
+- **Configuration & Security**: `normalizeSettings` / `onDidChangeHiveSettings` handle validated settings; zero outbound network calls exist today. Remaining Phase 06 additions (intentionally out of scope now): `hive.llm.*` settings, streaming/abort bridge messages, system/history prompt token reservation, and Webview transport-error vs. transient-inference-error state separation.
 
 ## Known Issues & Limitations
 - Retrieval uses deterministic lexical/structural signals (Ripgrep `--sort=path`, SQLite FTS5, Tree-sitter symbols, static relationships, and conservative domain concept hints) without vector embeddings or semantic re-ranking; abstract conceptual paraphrases without overlapping stems/hints can still miss or rank lower (`HIVE natural_language` `MRR = 0.938`).
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; cross-target builds via `--target=<platform>-<arch>` fail fast unless target binaries are staged manually or built on native OS runners. Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
 - `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the 20-point live Extension Development Host (`F5`) Electron checklist in `README.md` remains a manual prerequisite before releasing.
-- Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 05+.
+- Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 06+.
 
 ## Next Phase
 - **Phase 06**: Local LLM inference & grounded explanation (Ollama integration consuming retrieval context and verified source references — scope to be defined at Phase 06 kickoff).
