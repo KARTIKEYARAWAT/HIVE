@@ -105,11 +105,11 @@ Measured after Phase 05 additions (`OracleMaxP@5 = 0.355`):
 - Retrieval uses deterministic lexical/structural signals (Ripgrep `--sort=path`, SQLite FTS5, Tree-sitter symbols, static relationships, and conservative domain concept hints) without vector embeddings or semantic re-ranking; abstract conceptual paraphrases without overlapping stems/hints can still miss or rank lower (`HIVE natural_language` `MRR = 0.938`).
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; cross-target builds via `--target=<platform>-<arch>` fail fast unless target binaries are staged manually or built on native OS runners. Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the 20-point live Extension Development Host (`F5`) Electron checklist in `README.md` remains a manual prerequisite before releasing.
-- Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 06+.
+- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the interactive 20-point Desktop VS Code Extension Development Host (`F5`) checklist in `README.md` remains manual and pending before release sign-off.
+- Local LLM inference and grounded explanation (Ollama) remain deferred to **Phase 06**; agent orchestration (Google ADK) and local voice remain deferred to **Phase 07+**.
 
 ## Next Phase
-- **Phase 06**: Local LLM inference & grounded explanation (Ollama integration consuming retrieval context and verified source references — scope to be defined at Phase 06 kickoff).
+- **Phase 06**: Local LLM inference & grounded explanation (Ollama integration consuming retrieval context and verified source references — scope to be defined at Phase 06 kickoff; **Phase 07+** covers Agent Orchestration & Local Voice).
 
 ## Outstanding Decisions
 - Confirm default local Ollama model recommendations and streaming bridge protocol for Phase 06.

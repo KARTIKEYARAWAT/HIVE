@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–04 completed and Phase 05 (VS Code Source Navigation) implemented with automated unit, integration, contract, UI, and packaged-bundle checks passing; live Desktop VS Code (`F5`) Electron validation remains manual. Phase 06 (Local LLM Inference & Grounded Explanation via Ollama) and subsequent agent orchestration/voice features are planned and not yet implemented.
+> **Current Stage:** Phases 00–04 completed and Phase 05 (VS Code Source Navigation) implemented with automated unit, integration, contract, UI, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 06** (Local LLM Inference & Grounded Explanation via Ollama) and **Phase 07+** (Agent Orchestration and Local Voice) are planned and not yet implemented.
 
 ---
 
@@ -183,7 +183,7 @@ Metric definitions:
 - **SQLite Journal Mode (`DELETE`)**: `node-sqlite3-wasm` uses a Node file-descriptor VFS without `-shm` shared-memory `mmap` support, so `PRAGMA journal_mode = WAL` falls back to `delete` journal mode. Multi-connection safety relies on `busy_timeout`, draining prepared statement reads cleanly, and serialized write transactions.
 - **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` declares all 12 platform binaries as `optionalDependencies`; `npm ci` installs **only** the build host's matching OS/CPU binary. Consequently, `--target=<platform>-<arch>` fails fast unless the target `@vscode/ripgrep-<platform>-<arch>` package is already staged; cross-OS `.vsix` releases must be built on native runners per platform (`win32-x64`, `linux-x64`, `darwin-arm64`, etc.). Windows ARM64 and Linux ARM64 remain unverified.
 - **Cross-File Semantic Scope**: Cross-file resolution is syntax-driven (static imports, re-exports, inheritance, and direct/namespace/class-static calls). Dynamic runtime dispatch, CommonJS `require(...)`, instance property type inference, and full compiler type-checking are not inferred as confirmed edges (`unresolved` or `ambiguous` is recorded instead); deeper semantic resolution belongs to future VS Code LSP integration.
-- **Retrieval Semantics**: Phase 04 is deterministic lexical + structural retrieval (no vector embeddings, semantic rerankers, or LLM calls).
+- **Retrieval & Navigation Semantics**: Phases 04–05 use deterministic lexical/structural retrieval and AST/SQLite symbol navigation (no vector embeddings, semantic rerankers, or LLM calls). Local LLM inference belongs to **Phase 06**, and agent orchestration / local voice belong to **Phase 07+**.
 - **Automated Mocks vs Live VS Code Desktop Verification**: Vitest tests (`tests/mocks/vscode.ts`) and `npm run verify:bundle` validate against a mocked VS Code API host; the interactive Electron Extension Development Host checklist above must still be verified manually inside Desktop VS Code (`F5`).
 
 ---
