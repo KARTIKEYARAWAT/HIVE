@@ -289,4 +289,152 @@ describe("CrossFileResolver and multi-file semantic resolution", () => {
     parser.dispose();
     repo.close();
   });
+
+  it("isolates same-name exports across modules, Python multi-level relative imports, Java inheritance/wildcard, dynamic import, and deletion/rename updates", async () => {
+    const wsDir = await createTempDir("hive-xref-edge-");
+    const dbDir = await createTempDir("hive-xref-edge-db-");
+    const dbPath = path.join(dbDir, "edge.sqlite");
+    const logger = createSilentLogger();
+
+    // 1. Same-name functions in separate TS modules + unimported caller + dynamic import/require
+    const modA = await writeProjectFile(
+      wsDir,
+      "src/modules/modA.ts",
+      "export function compute(): number { return 1; }\n"
+    );
+    await writeProjectFile(
+      wsDir,
+      "src/modules/modB.ts",
+      "export function compute(): number { return 2; }\n"
+    );
+    await writeProjectFile(
+      wsDir,
+      "src/modules/barrel.ts",
+      'export * from "./modA";\n'
+    );
+    const consumerFile = await writeProjectFile(
+      wsDir,
+      "src/modules/consumer.ts",
+      [
+        'import { compute } from "./barrel";',
+        "export function runA(): number { return compute(); }",
+        'export async function loadDynamic() { return import("./modB"); }',
+      ].join("\n")
+    );
+    const unimportedCaller = await writeProjectFile(
+      wsDir,
+      "src/modules/unimported.ts",
+      "export function strayCall(): number { return compute(); }\n"
+    );
+
+    // 2. Python multi-level package `from ..shared import format_msg`
+    await writeProjectFile(wsDir, "pypkg/__init__.py", "");
+    await writeProjectFile(
+      wsDir,
+      "pypkg/shared.py",
+      "def format_msg(x: str) -> str:\n    return x.upper()\n"
+    );
+    await writeProjectFile(wsDir, "pypkg/sub/__init__.py", "");
+    const pyNested = await writeProjectFile(
+      wsDir,
+      "pypkg/sub/runner.py",
+      [
+        "from ..shared import format_msg",
+        "def execute(val: str) -> str:",
+        "    return format_msg(val)",
+      ].join("\n")
+    );
+
+    // 3. Java multi-file class inheritance + wildcard package import
+    await writeProjectFile(
+      wsDir,
+      "java/org/example/BaseHandler.java",
+      "package org.example;\npublic class BaseHandler {}\n"
+    );
+    const javaChild = await writeProjectFile(
+      wsDir,
+      "java/org/sub/CustomHandler.java",
+      [
+        "package org.sub;",
+        "import org.example.*;",
+        "public class CustomHandler extends BaseHandler {}",
+      ].join("\n")
+    );
+
+    const conn = openManagedSqliteDatabase({ dbPath, logger });
+    const repo = new HiveIndexRepository(conn);
+    const parser = new CodeParserService({ logger });
+    const indexer = new PersistentIndexer({ repository: repo, parserService: parser, logger });
+
+    const roots = [{ id: "edge", name: "EdgeRepo", rootPath: wsDir }];
+    const scan = await discoverWorkspaceFiles({ roots, settings: DEFAULT_SCANNER_SETTINGS, logger });
+    await indexer.syncWorkspace(roots, scan.files);
+
+    // Consumer imports `compute` through `barrel` -> `export * from "./modA"`, so confirmed target must be modA.ts!
+    const storedConsumer = repo.getFileByPath(path.resolve(consumerFile));
+    const storedModA = repo.getFileByPath(path.resolve(modA));
+    const consumerRels = repo.getRelationshipsForFile(storedConsumer?.id ?? "");
+    const computeCall = consumerRels.find(
+      (r) => r.relationshipType === "calls" && r.targetName === "compute"
+    );
+    expect(computeCall?.resolutionStatus).toBe("confirmed");
+    expect(computeCall?.targetFileId).toBe(storedModA?.id);
+
+    // Unimported caller calling `compute()` must remain unresolved even though modA & modB both define `compute`
+    const storedUnimported = repo.getFileByPath(path.resolve(unimportedCaller));
+    const unimportedRels = repo.getRelationshipsForFile(storedUnimported?.id ?? "");
+    const strayCallRel = unimportedRels.find(
+      (r) => r.relationshipType === "calls" && r.targetName === "compute"
+    );
+    expect(strayCallRel?.resolutionStatus).toBe("unresolved");
+
+    // Python `from ..shared import format_msg`
+    const storedPyNested = repo.getFileByPath(path.resolve(pyNested));
+    const pyNestedRels = repo.getRelationshipsForFile(storedPyNested?.id ?? "");
+    expect(
+      pyNestedRels.find((r) => r.relationshipType === "calls" && r.targetName === "format_msg")
+        ?.resolutionStatus
+    ).toBe("confirmed");
+
+    // Java extends via wildcard `import org.example.*`
+    const storedJavaChild = repo.getFileByPath(path.resolve(javaChild));
+    const javaChildRels = repo.getRelationshipsForFile(storedJavaChild?.id ?? "");
+    expect(
+      javaChildRels.find((r) => r.relationshipType === "extends" && r.targetName === "BaseHandler")
+        ?.resolutionStatus
+    ).toBe("confirmed");
+
+    // Delete modA.ts and verify consumer's previously confirmed relationship becomes unresolved!
+    await fs.unlink(modA);
+    await indexer.applyWatchEvents([{ type: "deleted", path: modA }], roots, DEFAULT_SCANNER_SETTINGS);
+
+    const afterDeleteRels = repo.getRelationshipsForFile(storedConsumer?.id ?? "");
+    const brokenComputeCall = afterDeleteRels.find(
+      (r) => r.relationshipType === "calls" && r.targetName === "compute"
+    );
+    expect(brokenComputeCall?.resolutionStatus).toBe("unresolved");
+    expect(brokenComputeCall?.targetFileId).toBeNull();
+
+    // Recreate modA.ts (or simulate rename from missing modC -> modA) and confirm re-resolution recovers
+    const modANew = await writeProjectFile(
+      wsDir,
+      "src/modules/modA_renamed.ts",
+      "export function compute(): number { return 99; }\n"
+    );
+    await fs.rename(modANew, modA);
+    await indexer.applyWatchEvents(
+      [{ type: "renamed", oldPath: modANew, path: modA }],
+      roots,
+      DEFAULT_SCANNER_SETTINGS
+    );
+
+    const afterRestoreRels = repo.getRelationshipsForFile(storedConsumer?.id ?? "");
+    const restoredComputeCall = afterRestoreRels.find(
+      (r) => r.relationshipType === "calls" && r.targetName === "compute"
+    );
+    expect(restoredComputeCall?.resolutionStatus).toBe("confirmed");
+
+    parser.dispose();
+    repo.close();
+  });
 });

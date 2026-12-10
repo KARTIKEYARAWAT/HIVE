@@ -486,7 +486,10 @@ export class HiveIndexRepository {
     }
 
     const unresolvedRows = db.all(
-      "SELECT DISTINCT file_id FROM relationships WHERE resolution_status IN ('unresolved', 'ambiguous')"
+      `SELECT DISTINCT file_id
+       FROM relationships
+       WHERE resolution_status IN ('unresolved', 'ambiguous')
+          OR (target_file_id IS NULL AND relationship_type != 'contains')`
     );
     for (const row of unresolvedRows) {
       affected.add(String(row["file_id"]));

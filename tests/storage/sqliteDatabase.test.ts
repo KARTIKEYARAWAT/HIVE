@@ -35,7 +35,7 @@ describe("Managed SQLite database, PRAGMAs, migrations, and fault recovery", () 
       logger: createSilentLogger(),
     });
 
-    expect(conn.schemaVersion).toBe(2);
+    expect(conn.schemaVersion).toBe(SCHEMA_MIGRATIONS[SCHEMA_MIGRATIONS.length - 1]?.version);
     expect(conn.recoveredFromCorruption).toBe(false);
     expect(conn.pragmas.foreignKeys).toBe(true);
     expect(conn.pragmas.busyTimeoutMs).toBe(5000);
@@ -79,37 +79,40 @@ describe("Managed SQLite database, PRAGMAs, migrations, and fault recovery", () 
     const dbPath = path.join(dir, "migrate.sqlite");
     const logger = createSilentLogger();
 
+    const baseVersion = SCHEMA_MIGRATIONS[SCHEMA_MIGRATIONS.length - 1]?.version ?? 0;
     const conn1 = openManagedSqliteDatabase({ dbPath, logger });
-    expect(conn1.schemaVersion).toBe(2);
+    expect(conn1.schemaVersion).toBe(baseVersion);
     conn1.close();
 
-    // Apply v3 migration
-    const v3Migrations = [
+    // Apply next migration
+    const nextVersion = baseVersion + 1;
+    const nextMigrations = [
       ...SCHEMA_MIGRATIONS,
       {
-        version: 3,
+        version: nextVersion,
         name: "add_test_note_column",
         statements: ["ALTER TABLE workspaces ADD COLUMN notes TEXT;"],
       },
     ];
-    const conn2 = openManagedSqliteDatabase({ dbPath, logger, migrations: v3Migrations });
-    expect(conn2.schemaVersion).toBe(3);
+    const conn2 = openManagedSqliteDatabase({ dbPath, logger, migrations: nextMigrations });
+    expect(conn2.schemaVersion).toBe(nextVersion);
     conn2.close();
 
-    // Opening a v3 DB with only v1..v2 migrations must reject with INVALID_SCHEMA_VERSION
+    // Opening a newer DB with older migrations must reject with INVALID_SCHEMA_VERSION
     expect(() => openManagedSqliteDatabase({ dbPath, logger })).toThrow(/newer than supported version/i);
 
     // Failing migration must throw MIGRATION_FAILED and roll back
+    const badVersion = baseVersion + 2;
     const badMigration = [
-      ...v3Migrations,
+      ...nextMigrations,
       {
-        version: 4,
+        version: badVersion,
         name: "broken_sql",
         statements: ["CREATE TABLE bad_syntax_table (;;;"],
       },
     ];
     expect(() => openManagedSqliteDatabase({ dbPath, logger, migrations: badMigration })).toThrow(
-      /Migration v4/i
+      new RegExp(`Migration v${badVersion}`, "i")
     );
   });
 

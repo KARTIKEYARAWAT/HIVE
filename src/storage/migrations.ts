@@ -177,6 +177,43 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
       `CREATE INDEX IF NOT EXISTS idx_relationships_status ON relationships(resolution_status);`,
     ],
   },
+  {
+    version: 3,
+    name: "preserve_relationships_on_target_delete_v3",
+    statements: [
+      `CREATE TABLE relationships_v3 (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        source_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+        target_symbol_id TEXT REFERENCES symbols(id) ON DELETE SET NULL,
+        target_file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+        target_name TEXT NOT NULL,
+        relationship_type TEXT NOT NULL,
+        resolution_status TEXT NOT NULL DEFAULT 'confirmed',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        start_line INTEGER,
+        start_column INTEGER
+      );`,
+      `INSERT INTO relationships_v3 (
+        id, file_id, workspace_id, source_symbol_id, target_symbol_id,
+        target_file_id, target_name, relationship_type, resolution_status, confidence,
+        start_line, start_column
+      )
+      SELECT id, file_id, workspace_id, source_symbol_id, target_symbol_id,
+             target_file_id, target_name, relationship_type, resolution_status, confidence,
+             start_line, start_column
+      FROM relationships;`,
+      `DROP TABLE relationships;`,
+      `ALTER TABLE relationships_v3 RENAME TO relationships;`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_file ON relationships(file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_source ON relationships(source_symbol_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_target ON relationships(target_symbol_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_target_file ON relationships(target_file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_type ON relationships(relationship_type);`,
+      `CREATE INDEX IF NOT EXISTS idx_relationships_status ON relationships(resolution_status);`,
+    ],
+  },
 ];
 
 export function getAppliedSchemaVersion(db: Database): number {
