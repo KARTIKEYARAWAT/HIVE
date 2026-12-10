@@ -29,9 +29,15 @@ const requiredDistFiles = [
 ];
 
 for (const rel of requiredDistFiles) {
-  if (!fs.existsSync(path.resolve(rel))) {
+  const full = path.resolve(rel);
+  if (!fs.existsSync(full)) {
     throw new Error(`Missing packaged build artifact: ${rel}`);
   }
+}
+
+if (process.platform !== "win32") {
+  fs.accessSync(path.resolve(rgBin), fs.constants.X_OK);
+  fs.accessSync(path.resolve(rgPlatformBin), fs.constants.X_OK);
 }
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "HIVE Packaged Check (v3) #1 "));

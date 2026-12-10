@@ -31,6 +31,18 @@ function copyExecutable(src, dest, isWindowsBinary) {
 
 function copyRipgrepAssets() {
   const vscodeModulesDir = path.resolve("node_modules", "@vscode");
+  const targetIsWin = targetPlatform.startsWith("win32-");
+  const targetBinary = targetIsWin ? "rg.exe" : "rg";
+  const targetSrc = path.join(vscodeModulesDir, `ripgrep-${targetPlatform}`, "bin", targetBinary);
+
+  if (!existsSync(targetSrc)) {
+    const reason =
+      explicitTarget !== null
+        ? `Requested Ripgrep target "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`
+        : `Required host Ripgrep binary "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`;
+    throw new Error(`${reason} Reinstall dependencies with optionalDependencies enabled for "${targetPlatform}".`);
+  }
+
   const binOutDir = path.resolve("dist", "bin");
   mkdirSync(binOutDir, { recursive: true });
 
@@ -53,18 +65,6 @@ function copyRipgrepAssets() {
       copyExecutable(src, path.join(platformOutDir, binaryName), isWin);
       bundledTargets.push(platformArch);
     }
-  }
-
-  const targetIsWin = targetPlatform.startsWith("win32-");
-  const targetBinary = targetIsWin ? "rg.exe" : "rg";
-  const targetSrc = path.join(vscodeModulesDir, `ripgrep-${targetPlatform}`, "bin", targetBinary);
-
-  if (!existsSync(targetSrc)) {
-    const reason =
-      explicitTarget !== null
-        ? `Requested Ripgrep target "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`
-        : `Required host Ripgrep binary "@vscode/ripgrep-${targetPlatform}" was not found at ${targetSrc}.`;
-    throw new Error(`${reason} Reinstall dependencies with optionalDependencies enabled for "${targetPlatform}".`);
   }
 
   copyExecutable(targetSrc, path.join(binOutDir, targetBinary), targetIsWin);

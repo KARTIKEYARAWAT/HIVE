@@ -111,6 +111,20 @@ npm run verify:bundle
 2. Open this repository in VS Code and press `F5` (or launch with `code --extensionDevelopmentPath=/path/to/HIVE`).
 3. Click the **HIVE** icon in the Activity Bar to open the companion view.
 
+#### Live Extension Development Host Validation Checklist (Manual)
+
+Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, Webview HTML/CSP, bridge contracts, retrieval quality, and SQLite persistence against a mocked VS Code host, while CI verifies `ubuntu-latest`, `windows-latest`, and `macos-latest` (`darwin-arm64`). When validating interactive Electron rendering in Desktop VS Code (`F5`):
+
+1. Confirm HIVE activates without error notifications or OutputChannel `[ERROR]` entries.
+2. Confirm the **HIVE** Activity Bar icon opens the **HIVE Companion** sidebar cleanly.
+3. Confirm the Webview renders Workspace metadata, Scan Summary, Code Retrieval, and Diagnostics panels using active VS Code theme colors.
+4. Click **Scan Workspace** (or run `HIVE: Scan Workspace`) and verify progress updates and indexed counts populate.
+5. Reload the Extension Development Host window (`Developer: Reload Window`) and verify persisted SQLite state survives restart.
+6. Run `HIVE: Search Codebase` from the Command Palette and confirm cited context renders in the `HIVE` Output Channel.
+7. Submit valid queries in the Webview **Code Retrieval** box and verify source paths, line ranges, scores, and snippets match source files.
+8. Submit an unknown query (e.g., `NonexistentQuantumRouter99`) and confirm an understandable insufficient-evidence banner appears.
+9. Verify malformed bridge payloads or backend errors display an alert without freezing or locking the **Search** button, and repeated searches update cleanly.
+
 ---
 
 ## Development Scripts
@@ -119,16 +133,16 @@ npm run verify:bundle
 | --- | --- |
 | `npm run lint` | Run ESLint across `src/`, `tests/`, `esbuild.config.mjs`, and `scripts/`. |
 | `npm run typecheck` | Run strict TypeScript type-checking (`tsc --noEmit`). |
-| `npm test` | Run the Vitest unit, integration, storage, parser, retrieval, and Webview suite. |
+| `npm test` | Run the Vitest unit, integration, storage, parser, retrieval, benchmark, and Webview suite. |
 | `npm run build` | Build `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, WASM assets, and Ripgrep binaries (supports `--target=<platform>-<arch>`). |
-| `npm run verify:bundle` | Smoke-test the compiled `dist/extension.js` bundle, Webview HTML/CSP, `retrieval:search` bridge round-trip, and persisted SQLite restart. |
+| `npm run verify:bundle` | Smoke-test the compiled `dist/extension.js` bundle, binary permissions, Webview HTML/CSP, `retrieval:search` bridge round-trip, and persisted SQLite restart. |
 | `npm run watch` | Rebuild extension and Webview bundles on file changes. |
 
 ---
 
 ## Retrieval Evaluation Methodology & Metrics
 
-HIVE separates **synthetic regression evaluation** (`tests/retrieval/evaluation.test.ts`, 50 queries on a controlled multi-language corpus) from **real-repository evaluation** (`tests/retrieval/realRepoEvaluation.test.ts`, 26 multi-layer queries across HIVE's own 56 TypeScript/TSX files):
+HIVE separates **synthetic regression evaluation** (`tests/retrieval/evaluation.test.ts`, 50 queries on an 11-file multi-language corpus), **HIVE source evaluation** (`tests/retrieval/realRepoEvaluation.test.ts`, 26 multi-layer queries across HIVE's 56 `src/` files), and an **independent benchmark** (`tests/retrieval/independentBenchmark.test.ts`, 30 queries across pinned standalone TypeScript/React `ts-react-taskflow` and Java/Spring `java-spring-inventory` fixtures in `tests/fixtures/independent-benchmark/benchmark-v1.json`):
 
 - **Strict Precision@5**: Unique relevant files in top 5 results divided strictly by `k = 5` (never shrinks the denominator when fewer than 5 results are returned).
 - **Recall@5 / Recall@10**: Fraction of expected relevant files retrieved within top 5 / top 10 evidence items.
