@@ -193,6 +193,22 @@ describe("HIVE VS Code extension integration", () => {
       | undefined;
     expect(path.normalize(openedUri?.fsPath ?? "")).toBe(path.normalize(fileB));
 
+    // Verify hive.searchCode QuickPick also preserves rootId and opens the chosen duplicate-named root
+    vi.mocked(vscode.window.showInputBox).mockResolvedValueOnce("bootApp");
+    vi.mocked(vscode.window.showQuickPick).mockImplementationOnce(async (items) => {
+      const arr = items as unknown as readonly {
+        readonly description?: string;
+        readonly index: number;
+      }[];
+      return (arr.find((item) => item.description?.includes(idB.slice(0, 6))) ?? arr[1]) as never;
+    });
+
+    await vscode.commands.executeCommand("hive.searchCode");
+    const searchPickedUri = vi.mocked(vscode.workspace.openTextDocument).mock.calls.at(-1)?.[0] as
+      | MockUri
+      | undefined;
+    expect(path.normalize(searchPickedUri?.fsPath ?? "")).toBe(path.normalize(fileB));
+
     for (const sub of context.subscriptions) {
       sub.dispose();
     }

@@ -381,6 +381,11 @@ describe("NavigationService (Phase 05 VS Code Source Navigation)", () => {
       "src/shared/index.ts",
       "// comment line 1\nexport function initialize(): string {\n  return 'backend-app';\n}\n"
     );
+    const onlyInBFile = await writeFile(
+      rootBDir,
+      "src/onlyBackend.ts",
+      "export const backendOnly = true;\n"
+    );
 
     const roots = [
       { id: "root-frontend-1", name: "app", rootPath: rootADir },
@@ -452,6 +457,16 @@ describe("NavigationService (Phase 05 VS Code Source Navigation)", () => {
     expect(noIdAmbig.ok).toBe(false);
     expect(noIdAmbig.status).toBe("ambiguous");
     expect(noIdAmbig.candidates?.map((c) => c.rootId)).toEqual(["root-frontend-1", "root-backend-2"]);
+
+    // 3b. Compatibility: legacy reference without rootId resolves safely when only one duplicate-named root owns the file
+    const legacyUnique = await navDirect.navigateToReference({
+      rootName: "app",
+      relativePath: "src/onlyBackend.ts",
+      startLine: 1,
+    });
+    expect(legacyUnique.ok).toBe(true);
+    expect(legacyUnique.rootId).toBe("root-backend-2");
+    expect(nonInteractive.opened.at(-1)?.filePath).toBe(path.resolve(onlyInBFile));
 
     // 4. Unknown rootId does not fall back to rootName
     const wrongId = await navDirect.navigateToReference({
