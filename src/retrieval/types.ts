@@ -41,6 +41,8 @@ export interface RetrievalCandidate {
   readonly score: number;
   readonly rankingReasons: readonly string[];
   readonly relationshipContext?: readonly string[];
+  /** Verified query terms/stems matched across lines of this file during Ripgrep search. */
+  readonly bodyMatchedTerms?: readonly string[];
 }
 
 export interface RetrievedEvidence {

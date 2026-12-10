@@ -224,7 +224,7 @@ export class HiveIndexRepository {
   getAllWorkspaces(): readonly StoredWorkspaceRecord[] {
     const db = this.connection.getDatabase();
     return db
-      .all("SELECT id, name, root_path, created_at, updated_at FROM workspaces")
+      .all("SELECT id, name, root_path, created_at, updated_at FROM workspaces ORDER BY id ASC")
       .map((row) => ({
         id: String(row["id"]),
         name: String(row["name"]),
@@ -255,7 +255,7 @@ export class HiveIndexRepository {
         `SELECT id, workspace_id, path, relative_path, language, size_bytes, mtime_ms,
                 content_hash, parser_status, indexed_at
          FROM files
-         ORDER BY path ASC`
+         ORDER BY relative_path ASC, path ASC`
       )
       .map(mapFileRow);
   }

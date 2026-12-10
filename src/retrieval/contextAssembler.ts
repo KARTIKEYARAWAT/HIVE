@@ -291,7 +291,7 @@ export async function assembleContext(
 
   const tryAppendCandidate = async (
     cand: RetrievalCandidate,
-    enforceFileDiversityCap: boolean
+    perFileLimit: number
   ): Promise<"added" | "deferred" | "exhausted" | "skipped"> => {
     if (evidence.length >= maxResults) {
       return "exhausted";
@@ -305,12 +305,10 @@ export async function assembleContext(
         ? normalizeFsPath(cand.filePath).toLowerCase()
         : normalizeFsPath(cand.filePath);
 
-    if (enforceFileDiversityCap) {
-      const fileCount = countByFile.get(fileKey) ?? 0;
-      const fileTokens = tokensByFile.get(fileKey) ?? 0;
-      if (fileCount >= maxPerFile || (fileCount >= 1 && fileTokens >= maxTokensPerFile)) {
-        return "deferred";
-      }
+    const fileCount = countByFile.get(fileKey) ?? 0;
+    const fileTokens = tokensByFile.get(fileKey) ?? 0;
+    if (fileCount >= perFileLimit || (fileCount >= 1 && fileTokens >= maxTokensPerFile)) {
+      return perFileLimit < maxPerFile ? "deferred" : "skipped";
     }
 
     const remainingBudget = maxTokens - usedTokens;
@@ -386,8 +384,9 @@ export async function assembleContext(
     return "added";
   };
 
+  // Pass 1: maximize unique file coverage (1 snippet per file) before backfilling secondary windows
   for (const cand of candidates) {
-    const status = await tryAppendCandidate(cand, true);
+    const status = await tryAppendCandidate(cand, 1);
     if (status === "deferred") {
       deferred.push(cand);
     } else if (status === "exhausted") {
@@ -395,12 +394,12 @@ export async function assembleContext(
     }
   }
 
-  // Backfill deferred same-file candidates if slots and token budget still remain after other files
+  // Pass 2: backfill deferred same-file windows up to maxResultsPerFile while space remains
   for (const cand of deferred) {
     if (evidence.length >= maxResults || usedTokens >= maxTokens) {
       break;
     }
-    const status = await tryAppendCandidate(cand, false);
+    const status = await tryAppendCandidate(cand, maxPerFile);
     if (status === "exhausted") {
       break;
     }

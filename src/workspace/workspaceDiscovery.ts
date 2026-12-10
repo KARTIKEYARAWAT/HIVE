@@ -200,7 +200,7 @@ export async function discoverWorkspaceFiles(
         continue;
       }
 
-      entries.sort((a, b) => a.name.localeCompare(b.name));
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
       for (const entry of entries) {
         if (token.isCancellationRequested) {
@@ -313,8 +313,16 @@ export async function discoverWorkspaceFiles(
   }
 
   acceptedFiles.sort((a, b) => {
-    const rootCmp = a.rootName.localeCompare(b.rootName);
-    return rootCmp !== 0 ? rootCmp : a.relativePath.localeCompare(b.relativePath);
+    const rootCmp = a.rootName < b.rootName ? -1 : a.rootName > b.rootName ? 1 : 0;
+    if (rootCmp !== 0) {
+      return rootCmp;
+    }
+    const relCmp =
+      a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0;
+    if (relCmp !== 0) {
+      return relCmp;
+    }
+    return a.absolutePath < b.absolutePath ? -1 : a.absolutePath > b.absolutePath ? 1 : 0;
   });
 
   const cancelled = token.isCancellationRequested;

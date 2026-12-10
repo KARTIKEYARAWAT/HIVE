@@ -1,4 +1,9 @@
-import { splitIdentifierParts, stemQueryToken } from "./queryNormalizer.js";
+import {
+  compareStringsDeterministic,
+  getTokenConceptExpansions,
+  splitIdentifierParts,
+  stemQueryToken,
+} from "./queryNormalizer.js";
 import type { NormalizedQuery, QueryIntent, RetrievalCandidate, RetrievalMethod } from "./types.js";
 import { normalizeFsPath } from "../workspace/fileFilter.js";
 
@@ -90,11 +95,17 @@ function computeTokenCoverage(
     return { matched: 0, total: 0, ratio: 0, boost: 0 };
   }
   const relText = candidate.relationshipContext?.join(" ") ?? "";
-  const rawHaystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""} ${relText}`;
+  const bodyTerms = candidate.bodyMatchedTerms?.join(" ") ?? "";
+  const rawHaystack = `${candidate.relativePath} ${candidate.symbolName ?? ""} ${candidate.signature ?? ""} ${relText} ${bodyTerms}`;
   const lowerHaystack = rawHaystack.toLowerCase();
   const splitParts = splitIdentifierParts(rawHaystack);
   const splitTerms = new Set(splitParts);
   const splitStems = new Set(splitParts.map(stemQueryToken));
+
+  const conceptMap =
+    (query.intent === "hybrid" || query.intent === "text") && tokensToCheck.length >= 3
+      ? getTokenConceptExpansions(tokensToCheck)
+      : new Map<string, readonly string[]>();
 
   let matched = 0;
   for (const token of tokensToCheck) {
@@ -105,10 +116,46 @@ function computeTokenCoverage(
       (stem.length >= 4 && (lowerHaystack.includes(stem) || splitStems.has(stem)))
     ) {
       matched += 1;
+    } else {
+      const tokenHints = conceptMap.get(token);
+      if (
+        tokenHints !== undefined &&
+        tokenHints.some(
+          (h) => lowerHaystack.includes(h) || splitTerms.has(h) || splitStems.has(stemQueryToken(h))
+        )
+      ) {
+        matched += 0.8;
+      }
     }
   }
-  const ratio = matched / tokensToCheck.length;
+  const ratio = Math.min(1, matched / tokensToCheck.length);
   return { matched, total: tokensToCheck.length, ratio, boost: ratio * 0.2 };
+}
+
+function compareCandidatesDeterministic(a: RetrievalCandidate, b: RetrievalCandidate): number {
+  const scoreDiff = b.score - a.score;
+  if (Math.abs(scoreDiff) > 1e-6) {
+    return scoreDiff;
+  }
+  const pathCmp = compareStringsDeterministic(a.relativePath, b.relativePath);
+  if (pathCmp !== 0) {
+    return pathCmp;
+  }
+  if (a.startLine !== b.startLine) {
+    return a.startLine - b.startLine;
+  }
+  if (a.endLine !== b.endLine) {
+    return a.endLine - b.endLine;
+  }
+  const methodCmp = compareStringsDeterministic(a.method, b.method);
+  if (methodCmp !== 0) {
+    return methodCmp;
+  }
+  const symCmp = compareStringsDeterministic(a.symbolId ?? "", b.symbolId ?? "");
+  if (symCmp !== 0) {
+    return symCmp;
+  }
+  return compareStringsDeterministic(a.id, b.id);
 }
 
 function isTestFilePath(relativePath: string): boolean {
@@ -172,17 +219,22 @@ export function rankAndDeduplicateCandidates(
     let score = cand.score * weight;
     const reasons = [...cand.rankingReasons, `Intent weight x${weight.toFixed(2)} (${query.intent}/${cand.method})`];
 
+    const coverage = computeTokenCoverage(cand, query);
+
     if (cand.symbolName !== null) {
+      const dampenSingleEntityOnLongNl =
+        query.intent === "hybrid" && query.tokens.length >= 5 && coverage.ratio < 0.45;
       if (rawExactTargets.has(cand.symbolName)) {
-        score += 0.16;
-        reasons.push(`Case-exact identifier "${cand.symbolName}" +0.16`);
+        const bonus = dampenSingleEntityOnLongNl ? 0.04 : 0.16;
+        score += bonus;
+        reasons.push(`Case-exact identifier "${cand.symbolName}" +${bonus.toFixed(2)}`);
       } else if (exactTargets.has(cand.symbolName.toLowerCase())) {
-        score += 0.1;
-        reasons.push(`Case-insensitive identifier "${cand.symbolName}" +0.10`);
+        const bonus = dampenSingleEntityOnLongNl ? 0.02 : 0.1;
+        score += bonus;
+        reasons.push(`Case-insensitive identifier "${cand.symbolName}" +${bonus.toFixed(2)}`);
       }
     }
 
-    const coverage = computeTokenCoverage(cand, query);
     if (coverage.boost > 0) {
       score += coverage.boost;
       reasons.push(`Token coverage ${coverage.matched}/${coverage.total} +${coverage.boost.toFixed(2)}`);
@@ -232,8 +284,8 @@ export function rankAndDeduplicateCandidates(
     }
 
     if (!queryMentionsTest && isTestFilePath(cand.relativePath)) {
-      score *= 0.85;
-      reasons.push("Test file penalty x0.85");
+      score *= 0.72;
+      reasons.push("Test file penalty x0.72");
     }
 
     if (!queryMentionsDoc && isDocOrGeneratedPath(cand.relativePath)) {
@@ -249,14 +301,7 @@ export function rankAndDeduplicateCandidates(
   });
 
   // Sort highest-scoring structural/exact candidates first before merging overlaps
-  rescored.sort((a, b) => {
-    const scoreDiff = b.score - a.score;
-    if (Math.abs(scoreDiff) > 1e-6) {
-      return scoreDiff;
-    }
-    const pathCmp = a.relativePath.localeCompare(b.relativePath);
-    return pathCmp !== 0 ? pathCmp : a.startLine - b.startLine;
-  });
+  rescored.sort(compareCandidatesDeterministic);
 
   const merged: (RetrievalCandidate & { readonly _fusionAccum?: number })[] = [];
   const byCanonicalFile = new Map<string, number[]>();
@@ -315,13 +360,17 @@ export function rankAndDeduplicateCandidates(
     const hasNewMethod = combinedMethods.length > existing.matchedMethods.length;
     const mergedRelContext = Array.from(
       new Set([...(existing.relationshipContext ?? []), ...(cand.relationshipContext ?? [])])
-    );
+    ).sort(compareStringsDeterministic);
+    const mergedBodyTerms = Array.from(
+      new Set([...(existing.bodyMatchedTerms ?? []), ...(cand.bodyMatchedTerms ?? [])])
+    ).sort(compareStringsDeterministic);
     const mergedCoverage = computeTokenCoverage(
       {
         ...existing,
         symbolName: existing.symbolName ?? cand.symbolName,
         signature: existing.signature ?? cand.signature,
         relationshipContext: mergedRelContext,
+        ...(mergedBodyTerms.length > 0 ? { bodyMatchedTerms: mergedBodyTerms } : {}),
       },
       query
     );
@@ -375,22 +424,16 @@ export function rankAndDeduplicateCandidates(
       ),
       _fusionAccum: prevFusion + multiSignalBonus,
       ...(mergedRelContext.length > 0 ? { relationshipContext: mergedRelContext } : {}),
+      ...(mergedBodyTerms.length > 0 ? { bodyMatchedTerms: mergedBodyTerms } : {}),
     };
   }
 
   const cleanedMerged: RetrievalCandidate[] = merged.map(({ _fusionAccum: _, ...rest }) => rest);
 
-  cleanedMerged.sort((a, b) => {
-    const scoreDiff = b.score - a.score;
-    if (Math.abs(scoreDiff) > 1e-6) {
-      return scoreDiff;
-    }
-    const pathCmp = a.relativePath.localeCompare(b.relativePath);
-    return pathCmp !== 0 ? pathCmp : a.startLine - b.startLine;
-  });
+  cleanedMerged.sort(compareCandidatesDeterministic);
 
-  // Prune low-confidence noise tail after an exact file_path match so unrelated imports
-  // do not clutter the top 5 evidence slots.
+  // Prune low-confidence noise tail after an exact file_path match (or a sharp high-confidence
+  // lead) so weak bystander hits do not clutter top-5 slots and inflate noise.
   const topCandidate = cleanedMerged[0];
   let finalRanked = cleanedMerged;
   if (
@@ -404,6 +447,18 @@ export function rankAndDeduplicateCandidates(
         normalizeFsPath(c.filePath).toLowerCase() ===
           normalizeFsPath(topCandidate.filePath).toLowerCase() || c.score >= topCandidate.score * 0.72
     );
+  } else if (topCandidate !== undefined && topCandidate.score >= 1.05) {
+    const tailFloor = Math.max(0.45, topCandidate.score * 0.44);
+    const pruned = cleanedMerged.filter(
+      (c) =>
+        normalizeFsPath(c.filePath).toLowerCase() ===
+          normalizeFsPath(topCandidate.filePath).toLowerCase() ||
+        c.score >= tailFloor ||
+        (query.intent === "dependency" && c.matchedMethods.includes("relationship"))
+    );
+    if (pruned.length > 0) {
+      finalRanked = pruned;
+    }
   }
 
   return {

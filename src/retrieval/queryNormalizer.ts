@@ -1,55 +1,172 @@
 import type { NormalizedQuery, QueryIntent } from "./types.js";
 
+/**
+ * Locale-independent ASCII/UTF-16 code-unit string comparator so sorting and tie-breaking
+ * remain identical across Windows, Linux, and macOS locales.
+ */
+export function compareStringsDeterministic(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 const STOP_WORDS: ReadonlySet<string> = new Set([
   "a",
+  "about",
+  "above",
+  "across",
   "after",
+  "all",
+  "also",
   "an",
   "and",
+  "any",
   "are",
   "as",
   "at",
   "be",
+  "because",
+  "been",
   "before",
+  "being",
+  "below",
   "between",
+  "both",
   "by",
   "can",
+  "could",
   "defined",
   "do",
   "does",
+  "during",
+  "each",
+  "every",
   "explain",
   "files",
   "find",
   "for",
   "from",
   "get",
+  "having",
   "how",
+  "however",
   "in",
   "into",
   "is",
   "it",
+  "just",
   "locate",
   "me",
+  "more",
+  "most",
+  "must",
   "of",
   "on",
+  "only",
   "or",
+  "other",
+  "over",
+  "should",
   "show",
+  "some",
+  "than",
   "that",
   "the",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
   "this",
+  "those",
   "through",
   "to",
+  "under",
+  "until",
   "used",
   "using",
   "via",
   "what",
+  "when",
   "where",
   "which",
+  "while",
   "who",
   "why",
   "with",
   "within",
   "without",
+  "would",
 ]);
+
+const NL_CONCEPT_SYNONYMS: readonly [readonly string[], readonly string[]][] = [
+  [["server", "render"], ["ssr"]],
+  [["server", "rendering"], ["ssr"]],
+  [["exception"], ["error", "throw"]],
+  [["throw"], ["exception", "error"]],
+  [["throwing"], ["throw", "exception"]],
+  [["endpoint"], ["controller", "mapping", "route"]],
+  [["validate"], ["validator", "reject"]],
+  [["validator"], ["validate", "reject"]],
+  [["reject"], ["validate", "validator", "invalid"]],
+  [["debounce"], ["timeout", "timer"]],
+  [["debounced"], ["debounce", "timeout"]],
+  [["auth"], ["authentication", "authorize"]],
+  [["authentication"], ["auth", "authorize"]],
+  [["config"], ["configuration", "settings"]],
+  [["configuration"], ["config", "settings"]],
+  [["database"], ["sqlite", "db"]],
+  [["repository"], ["repo"]],
+  [["subscribe"], ["listener", "selector"]],
+  [["subscribing"], ["subscribe", "listener", "selector"]],
+];
+
+/**
+ * Generates deterministic software-engineering synonym/abbreviation hints for
+ * multi-term natural-language queries without mutating query.tokens.
+ */
+export function expandNaturalLanguageConceptHints(tokens: readonly string[]): readonly string[] {
+  const tokenSet = new Set(tokens.map((t) => t.toLowerCase()));
+  const hints = new Set<string>();
+  for (const [triggers, expansions] of NL_CONCEPT_SYNONYMS) {
+    if (triggers.every((t) => tokenSet.has(t))) {
+      for (const exp of expansions) {
+        if (!tokenSet.has(exp)) {
+          hints.add(exp);
+        }
+      }
+    }
+  }
+  return Array.from(hints).sort(compareStringsDeterministic);
+}
+
+/**
+ * Returns a map from each participating query token (within full multi-term triggers)
+ * to the concept expansions unlocked by that token set.
+ */
+export function getTokenConceptExpansions(
+  tokens: readonly string[]
+): ReadonlyMap<string, readonly string[]> {
+  const tokenSet = new Set(tokens.map((t) => t.toLowerCase()));
+  const byToken = new Map<string, Set<string>>();
+  for (const [triggers, expansions] of NL_CONCEPT_SYNONYMS) {
+    if (triggers.every((t) => tokenSet.has(t))) {
+      for (const trigger of triggers) {
+        let entry = byToken.get(trigger);
+        if (entry === undefined) {
+          entry = new Set<string>();
+          byToken.set(trigger, entry);
+        }
+        for (const exp of expansions) {
+          entry.add(exp);
+        }
+      }
+    }
+  }
+  const result = new Map<string, readonly string[]>();
+  for (const [tok, set] of byToken.entries()) {
+    result.set(tok, Array.from(set).sort(compareStringsDeterministic));
+  }
+  return result;
+}
 
 /**
  * Computes a conservative lower-case stem (>= 4 chars) for inflected English/code words

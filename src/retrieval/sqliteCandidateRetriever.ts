@@ -3,7 +3,7 @@ import type { ScannerSettings } from "../contracts/messages.js";
 import type { SymbolKind } from "../parser/types.js";
 import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
 import { createFileFilter, toPosixPath } from "../workspace/fileFilter.js";
-import { stemQueryToken } from "./queryNormalizer.js";
+import { expandNaturalLanguageConceptHints, stemQueryToken } from "./queryNormalizer.js";
 import type { NormalizedQuery, RetrievalCandidate } from "./types.js";
 
 function sanitizeFtsTerm(term: string): string {
@@ -47,7 +47,15 @@ function buildFtsMatchQuery(query: NormalizedQuery): string | null {
       expanded.push(stem);
     }
   }
-  const unique = Array.from(new Set(expanded)).slice(0, 12);
+  if ((query.intent === "hybrid" || query.intent === "text") && query.tokens.length >= 3) {
+    for (const hint of expandNaturalLanguageConceptHints(query.tokens)) {
+      const clean = sanitizeFtsTerm(hint);
+      if (clean.length >= 2 && !GENERIC_SYNTAX_WORDS.has(clean.toLowerCase())) {
+        expanded.push(clean);
+      }
+    }
+  }
+  const unique = Array.from(new Set(expanded)).slice(0, 16);
   if (unique.length === 0) {
     return null;
   }
@@ -145,7 +153,10 @@ export function retrieveFromSqliteIndex(options: {
          WHERE LOWER(s.name) = LOWER(?)
             OR LOWER(s.name) LIKE LOWER(?)
          ORDER BY CASE WHEN LOWER(s.name) = LOWER(?) THEN 0 ELSE 1 END,
-                  LENGTH(s.name) ASC
+                  LENGTH(s.name) ASC,
+                  f.relative_path ASC,
+                  s.start_line ASC,
+                  s.id ASC
          LIMIT 25`,
         [leafName, `%${leafName}%`, leafName]
       );
@@ -219,7 +230,7 @@ export function retrieveFromSqliteIndex(options: {
          INNER JOIN symbols s ON s.id = fts.symbol_id
          INNER JOIN files f ON f.id = s.file_id
          WHERE symbols_fts MATCH ?
-         ORDER BY rank_score ASC
+         ORDER BY rank_score ASC, f.relative_path ASC, s.start_line ASC, fts.symbol_id ASC
          LIMIT 25`,
         [ftsQuery]
       );
@@ -347,8 +358,19 @@ export function retrieveFromSqliteIndex(options: {
              OR LOWER(COALESCE(ss.name, '')) = LOWER(?)
              OR LOWER(COALESCE(ts.name, '')) = LOWER(?)
            )
-         ORDER BY r.confidence DESC
-         LIMIT 25`,
+         ORDER BY CASE
+                    WHEN LOWER(sf.relative_path) LIKE 'tests/%'
+                      OR LOWER(sf.relative_path) LIKE 'test/%'
+                      OR LOWER(sf.relative_path) LIKE '%/test/%'
+                      OR LOWER(sf.relative_path) LIKE '%/tests/%'
+                    THEN 1 ELSE 0
+                  END ASC,
+                  r.confidence DESC,
+                  sf.relative_path ASC,
+                  r.start_line ASC,
+                  r.target_name ASC,
+                  r.id ASC
+         LIMIT 40`,
         [leafTerm, `%${leafTerm}%`, `%/${leafTerm}%`, leafTerm, leafTerm]
       );
 

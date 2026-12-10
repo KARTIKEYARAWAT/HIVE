@@ -10,14 +10,21 @@ import {
   toPosixPath,
 } from "../workspace/fileFilter.js";
 import type { WorkspaceRoot } from "../workspace/types.js";
-import { stemQueryToken } from "./queryNormalizer.js";
+import {
+  compareStringsDeterministic,
+  expandNaturalLanguageConceptHints,
+  splitIdentifierParts,
+  stemQueryToken,
+} from "./queryNormalizer.js";
 import type { CancellationTokenLike, NormalizedQuery, RetrievalCandidate } from "./types.js";
 
 const DEFAULT_RG_TIMEOUT_MS = 3000;
 const DEFAULT_RG_CONCURRENCY = 3;
 const DEFAULT_MAX_STDOUT_BYTES = 512_000;
 const MAX_STDERR_BYTES = 16_384;
-const MAX_RG_HITS_PER_ROOT = 40;
+const MAX_RG_RAW_LINES_PER_ROOT = 2000;
+const MAX_RG_LINES_PER_FILE = 3;
+const MAX_RG_HITS_PER_ROOT = 80;
 
 export type RipgrepBinarySource =
   | "explicit"
@@ -170,24 +177,44 @@ const GENERIC_SYNTAX_WORDS: ReadonlySet<string> = new Set([
 function buildRipgrepPattern(query: NormalizedQuery): {
   readonly pattern: string;
   readonly fixedStrings: boolean;
+  readonly matchTerms: readonly string[];
 } | null {
   if (query.quotedPhrases.length > 0 && query.quotedPhrases[0] !== undefined) {
-    return { pattern: query.quotedPhrases[0], fixedStrings: true };
+    return {
+      pattern: query.quotedPhrases[0],
+      fixedStrings: true,
+      matchTerms: [query.quotedPhrases[0].toLowerCase()],
+    };
   }
 
   const expanded: string[] = [];
   const allowStemming = query.intent === "hybrid" || query.intent === "text";
-  for (const raw of [...query.identifierTokens, ...query.tokens]) {
-    const t = raw.trim();
-    if (t.length < 2 || GENERIC_SYNTAX_WORDS.has(t.toLowerCase())) {
-      continue;
+  const seenLower = new Set<string>();
+  const addTerm = (term: string): void => {
+    const trimmed = term.trim();
+    const lower = trimmed.toLowerCase();
+    if (trimmed.length < 2 || GENERIC_SYNTAX_WORDS.has(lower) || seenLower.has(lower)) {
+      return;
     }
-    expanded.push(t);
+    seenLower.add(lower);
+    expanded.push(trimmed);
+  };
+
+  for (const raw of query.identifierTokens) {
+    addTerm(raw);
+  }
+  for (const raw of query.tokens) {
+    addTerm(raw);
     if (allowStemming) {
-      const stem = stemQueryToken(t);
-      if (stem.length >= 4 && stem !== t.toLowerCase() && !GENERIC_SYNTAX_WORDS.has(stem)) {
-        expanded.push(stem);
+      const stem = stemQueryToken(raw);
+      if (stem.length >= 4 && stem !== raw.toLowerCase()) {
+        addTerm(stem);
       }
+    }
+  }
+  if (allowStemming && query.tokens.length >= 3) {
+    for (const hint of expandNaturalLanguageConceptHints(query.tokens)) {
+      addTerm(hint);
     }
   }
 
@@ -195,18 +222,30 @@ function buildRipgrepPattern(query: NormalizedQuery): {
     expanded.length > 0
       ? expanded
       : [...query.identifierTokens, ...query.tokens].map((t) => t.trim()).filter((t) => t.length >= 2);
-  const uniqueTerms = Array.from(new Set(fallback)).slice(0, 10);
+  // Sort deterministically by term length descending for multi-term NL/text queries so rare
+  // descriptive words aren't dropped behind short filler terms if > 18 terms exist.
+  const orderedTerms = allowStemming
+    ? [...fallback].sort((a, b) =>
+        b.length !== a.length ? b.length - a.length : compareStringsDeterministic(a, b)
+      )
+    : fallback;
+  const uniqueTerms = Array.from(new Set(orderedTerms)).slice(0, 18);
   if (uniqueTerms.length === 0) {
     return null;
   }
 
+  const matchTerms = Array.from(
+    new Set([...uniqueTerms.map((t) => t.toLowerCase()), ...query.tokens.map((t) => t.toLowerCase())])
+  ).sort(compareStringsDeterministic);
+
   if (uniqueTerms.length === 1 && uniqueTerms[0] !== undefined) {
-    return { pattern: uniqueTerms[0], fixedStrings: true };
+    return { pattern: uniqueTerms[0], fixedStrings: true, matchTerms };
   }
 
   return {
     pattern: uniqueTerms.map(escapeRegex).join("|"),
     fixedStrings: false,
+    matchTerms,
   };
 }
 
@@ -342,11 +381,21 @@ export async function searchWithRipgrepDetailed(
       return [];
     }
 
-    const candidates: RetrievalCandidate[] = [];
+    interface ParsedFileLineHit {
+      readonly absPath: string;
+      readonly relPath: string;
+      readonly startLine: number;
+      readonly matchedText: string;
+      readonly submatchCount: number;
+      readonly lineTerms: ReadonlySet<string>;
+    }
+
+    const perFileHits = new Map<string, ParsedFileLineHit[]>();
+    let parsedLines = 0;
     let malformedJsonCount = 0;
 
     for (const line of stdout.split(/\r?\n/)) {
-      if (candidates.length >= MAX_RG_HITS_PER_ROOT) {
+      if (parsedLines >= MAX_RG_RAW_LINES_PER_ROOT) {
         break;
       }
       if (line.trim() === "") {
@@ -398,29 +447,54 @@ export async function searchWithRipgrepDetailed(
         continue;
       }
 
+      parsedLines += 1;
       const matchedText = parsed.data.lines?.text?.trim() ?? "";
+      const lineLower = matchedText.toLowerCase();
+      const lineParts = new Set(splitIdentifierParts(matchedText));
+      const lineStems = new Set(Array.from(lineParts).map(stemQueryToken));
+      const lineTerms = new Set<string>();
+      const allowConceptMatch = query.intent === "hybrid" || query.intent === "text";
+      const canonicalPool =
+        query.tokens.length > 0 ? query.tokens : patternInfo.matchTerms;
+      for (const token of canonicalPool) {
+        const lowerTok = token.toLowerCase();
+        const stem = stemQueryToken(lowerTok);
+        const directHit =
+          lineLower.includes(lowerTok) ||
+          lineParts.has(lowerTok) ||
+          (stem.length >= 4 && (lineLower.includes(stem) || lineStems.has(stem)));
+        if (directHit) {
+          lineTerms.add(lowerTok);
+        } else if (
+          allowConceptMatch &&
+          expandNaturalLanguageConceptHints([lowerTok]).some(
+            (hint) => lineLower.includes(hint) || lineParts.has(hint)
+          )
+        ) {
+          lineTerms.add(lowerTok);
+        }
+      }
+      if (allowConceptMatch && query.tokens.length >= 3) {
+        for (const hint of expandNaturalLanguageConceptHints(query.tokens)) {
+          if (lineLower.includes(hint) || lineParts.has(hint)) {
+            lineTerms.add(hint);
+          }
+        }
+      }
+
       const submatchCount = parsed.data.submatches?.length ?? 1;
       const startLine = Math.max(1, lineNum);
-      const endLine = startLine;
-
-      candidates.push({
-        id: `rg::${absPath}::${startLine}`,
-        filePath: absPath,
-        relativePath: relPath,
-        rootName: root.name,
+      const bucketKey = process.platform === "win32" ? absPath.toLowerCase() : absPath;
+      const bucket = perFileHits.get(bucketKey) ?? [];
+      bucket.push({
+        absPath,
+        relPath,
         startLine,
-        endLine,
-        symbolId: null,
-        symbolName: null,
-        symbolKind: null,
-        signature: matchedText.slice(0, 140) || null,
-        method: "ripgrep",
-        matchedMethods: ["ripgrep"],
-        score: 0.45 + Math.min(0.25, submatchCount * 0.08),
-        rankingReasons: [
-          `Ripgrep text match (${submatchCount} ${submatchCount === 1 ? "hit" : "hits"} on line ${startLine})`,
-        ],
+        matchedText,
+        submatchCount,
+        lineTerms,
       });
+      perFileHits.set(bucketKey, bucket);
     }
 
     if (malformedJsonCount > 0) {
@@ -429,7 +503,89 @@ export async function searchWithRipgrepDetailed(
       );
     }
 
-    return candidates;
+    const candidates: RetrievalCandidate[] = [];
+    const sortedFileBuckets = Array.from(perFileHits.values()).sort((a, b) =>
+      compareStringsDeterministic(a[0]?.relPath ?? "", b[0]?.relPath ?? "")
+    );
+
+    for (const fileHits of sortedFileBuckets) {
+      fileHits.sort((a, b) => a.startLine - b.startLine);
+      const fileMatchedSet = new Set<string>();
+      for (const hit of fileHits) {
+        for (const t of hit.lineTerms) {
+          fileMatchedSet.add(t);
+        }
+      }
+      const bodyMatchedTerms = Array.from(fileMatchedSet).sort(compareStringsDeterministic);
+
+      // Greedily pick up to MAX_RG_LINES_PER_FILE lines maximizing newly covered distinct query terms
+      const selected: ParsedFileLineHit[] = [];
+      const coveredTerms = new Set<string>();
+      const remaining = [...fileHits];
+      while (selected.length < MAX_RG_LINES_PER_FILE && remaining.length > 0) {
+        remaining.sort((a, b) => {
+          let aNew = 0;
+          for (const t of a.lineTerms) {
+            if (!coveredTerms.has(t)) aNew += 1;
+          }
+          let bNew = 0;
+          for (const t of b.lineTerms) {
+            if (!coveredTerms.has(t)) bNew += 1;
+          }
+          if (bNew !== aNew) return bNew - aNew;
+          if (b.lineTerms.size !== a.lineTerms.size) return b.lineTerms.size - a.lineTerms.size;
+          if (b.submatchCount !== a.submatchCount) return b.submatchCount - a.submatchCount;
+          return a.startLine - b.startLine;
+        });
+        const best = remaining.shift();
+        if (best === undefined) break;
+        selected.push(best);
+        for (const t of best.lineTerms) {
+          coveredTerms.add(t);
+        }
+      }
+
+      for (const hit of selected) {
+        const lineTermCount = Math.max(1, hit.lineTerms.size);
+        const fileTermCount = Math.max(lineTermCount, bodyMatchedTerms.length);
+        const score = Math.min(
+          0.88,
+          0.42 +
+            Math.min(0.18, lineTermCount * 0.06 + Math.min(2, hit.submatchCount) * 0.02) +
+            Math.min(0.28, fileTermCount * 0.045)
+        );
+        candidates.push({
+          id: `rg::${hit.absPath}::${hit.startLine}`,
+          filePath: hit.absPath,
+          relativePath: hit.relPath,
+          rootName: root.name,
+          startLine: hit.startLine,
+          endLine: hit.startLine,
+          symbolId: null,
+          symbolName: null,
+          symbolKind: null,
+          signature: hit.matchedText.slice(0, 140) || null,
+          method: "ripgrep",
+          matchedMethods: ["ripgrep"],
+          score,
+          rankingReasons: [
+            `Ripgrep text match (${hit.submatchCount} ${hit.submatchCount === 1 ? "hit" : "hits"} on line ${hit.startLine}; ${fileTermCount} file term${fileTermCount === 1 ? "" : "s"})`,
+          ],
+          ...(bodyMatchedTerms.length > 0 ? { bodyMatchedTerms } : {}),
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      const scoreDiff = b.score - a.score;
+      if (Math.abs(scoreDiff) > 1e-6) {
+        return scoreDiff;
+      }
+      const pathCmp = compareStringsDeterministic(a.relativePath, b.relativePath);
+      return pathCmp !== 0 ? pathCmp : a.startLine - b.startLine;
+    });
+
+    return candidates.slice(0, MAX_RG_HITS_PER_ROOT);
   };
 
   const searchRoot = async (
@@ -452,8 +608,9 @@ export async function searchWithRipgrepDetailed(
       "--column",
       "--ignore-case",
       "--no-heading",
+      "--sort=path",
       "--max-count",
-      "10",
+      "15",
       "--max-filesize",
       `${Math.max(1, scannerSettings.maxFileSizeKb)}K`,
       ...(patternInfo.fixedStrings ? ["--fixed-strings"] : []),
