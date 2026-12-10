@@ -3,6 +3,7 @@
 .vscode/
 src/
 tests/
+scripts/
 node_modules/
 AGENTS.md
 HIVE_PROJECT_STATUS.md
@@ -11,4 +12,5 @@ vitest.config.ts
 tailwind.config.ts
 eslint.config.mjs
 esbuild.config.mjs
+package-lock.json
 *.vsix

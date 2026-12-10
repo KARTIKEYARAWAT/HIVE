@@ -42,54 +42,59 @@ src/
 └── webview/            # React 19 + Tailwind CSS sidebar UI (incl. SearchCard)
 ```
 
-## Retrieval Evaluation Results (Phase 04 Final Audit)
+## Retrieval Evaluation Results (Phase 04 Final Quality Gate)
 
-### 1. Synthetic Regression Dataset (`tests/retrieval/evaluation.test.ts`, 50 queries)
-46 positive queries across `symbol`, `class_function`, `file_path`, `dependency`, `text`, `hybrid`, `ambiguous`, and `partial` categories + 4 `negative` queries on the 11-file multi-language synthetic corpus:
-- **Strict Precision@5** (`/ 5`): `0.235`
+*(Note: Previously cited CI run `48599377649` reported HIVE-source `StrictP@5=0.291, Recall@5=0.860, Recall@10=0.920, MRR=0.852`; local parallel execution at `300f2c3` had observed `Recall@5=0.864` due to minor Ripgrep timing variance. All metrics below were freshly measured locally after the final quality-gate changes; the 4 evaluation suites are reported strictly separately.)*
+
+### 1. Synthetic Regression Benchmark (`tests/retrieval/evaluation.test.ts`, 50 queries)
+46 positive + 4 negative queries on the 11-file multi-language synthetic corpus (`OracleMaxP@5 = 0.243`):
+- **Strict Precision@5** (`/ 5`): `0.235` (**Returned Precision@5**: `0.870`)
 - **Recall@5 / Recall@10**: `0.982` / `0.982`
-- **Mean Reciprocal Rank (MRR)**: `1.000`
-- **nDCG@5 / nDCG@10**: `0.985` / `0.985`
-- **Mean Context Size**: `132.9` estimated tokens (`0` duplicate windows)
-- **Negative Insufficient Evidence**: `4/4`
+- **MRR / nDCG@5 / nDCG@10**: `1.000` / `0.985` / `0.985`
+- **Duplicates / Negative Insufficient**: `0` / `4/4`
 
-### 2. HIVE Real-Repository Evaluation (`tests/retrieval/realRepoEvaluation.test.ts`, HIVE `src/`, 56 files, 26 queries)
-Comparison after Phase B ranking, morphological stemming, dependency coverage, and diversity improvements:
-- **Strict Precision@5** (`/ 5`): `0.255` -> `0.291`
-- **Recall@5 / Recall@10**: `0.780 / 0.830` -> `0.864 / 0.920`
-- **Mean Reciprocal Rank (MRR)**: `0.865` -> `0.852` (natural-language MRR: `0.692` -> `0.781`; natural-language R@10: `0.625` -> `0.938`)
-- **nDCG@5 / nDCG@10**: `0.769 / 0.792` -> `0.815 / 0.840`
-- **Negative Insufficient Evidence**: `4/4` (`0` duplicate windows)
-
-### 3. Independent Repository Benchmark (`tests/retrieval/independentBenchmark.test.ts`, `independent-bench-v1.0.0`, 30 queries)
-Pinned external fixtures (`ts-react-taskflow`: 12 files, 15 queries; `java-spring-inventory`: 9 files, 15 queries) covering all 9 query categories (`symbol`, `file_path`, `class_function`, `dependency`, `natural_language`, `architectural`, `ambiguous`, `partial`, `negative`):
-- **Combined Strict Precision@5**: `0.296` (`ts-react`: `0.300`, `java-spring`: `0.292`)
+### 2. Controlled Multi-Project Fixture Benchmark (`tests/fixtures/independent-benchmark/benchmark-v1.json`, `independent-bench-v1.0.0`, 30 queries)
+Hand-authored standalone multi-file fixtures (`ts-react-taskflow`: 12 files, 15 queries; `java-spring-inventory`: 9 files, 15 queries; `OracleMaxP@5 = 0.326`):
+- **Combined Strict Precision@5** (`/ 5`): `0.296` (**Returned Precision@5**: `0.574`)
 - **Combined Recall@5 / Recall@10**: `0.944` / `0.944` (`ts-react`: `0.940`, `java-spring`: `0.949`)
-- **Combined MRR**: `1.000`
-- **Combined nDCG@5 / nDCG@10**: `0.940` / `0.940`
-- **Architectural Multi-Layer (`n=4`)**: `R@5 = 0.833`, `nDCG@5 = 0.806`, `MRR = 1.000`
-- **Negative Insufficient Evidence**: `3/3` (`0` duplicate windows)
+- **Combined MRR / nDCG@5 / nDCG@10**: `1.000` / `0.942` / `0.942`
+- **Duplicates / Negative Insufficient**: `0` / `3/3`
+
+### 3. Real External Repository Benchmark (`tests/retrieval/externalRepoBenchmark.test.ts`, `ext-oss-v1.0.0`, 33 queries)
+Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e76346b3` [MIT, 32 files, 15 queries] + `spring-projects/spring-petclinic`@`1a87d298` [Apache-2.0, 50 files, 18 queries]; `OracleMaxP@5 = 0.311`):
+- **Combined Strict Precision@5** (`/ 5`): `0.259` (**Returned Precision@5**: `0.462`)
+- **Combined Recall@5 / Recall@10**: `0.827` / `0.870` (`zustand`: `0.819`/`0.917`, `spring-petclinic`: `0.833`/`0.833`)
+- **Combined MRR / nDCG@5 / nDCG@10**: `0.870` / `0.818` / `0.837`
+- **Duplicates / Negative Insufficient**: `0` / `6/6`
+
+### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 56 files, 26 queries)
+Measured after Phase 1 ranking fixes (`OracleMaxP@5 = 0.355`):
+- **Strict Precision@5** (`/ 5`): `0.291` (**Returned Precision@5**: `0.544`)
+- **Recall@5 / Recall@10**: `0.864` / `0.920` (improved from CI baseline `0.860`/`0.920`)
+- **MRR / nDCG@5 / nDCG@10**: `0.898` / `0.836` / `0.860` (natural-language `R@5`: `0.875`, `MRR`: `0.906`, `nDCG@5`: `0.816`)
+- **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
-- `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication, context assembly (`TokenEstimator` support), and formatting.
-- `tests/retrieval/`: `hybridRetriever.test.ts`, `ripgrepReliability.test.ts`, `rankingAndContext.test.ts`, `evalMetrics.ts`, `evalDataset.ts`, `evaluation.test.ts`, `realRepoEvaluation.test.ts`, and `independentBenchmark.test.ts` + `tests/fixtures/independent-benchmark/benchmark-v1.json`.
-- `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest` (`darwin-arm64`).
-- `esbuild.config.mjs`: Stages `dist/bin/<platform>-<arch>/rg(.exe)` and target `dist/bin/rg(.exe)` (`.target`), `dist/wasm/`, and `dist/node-sqlite3-wasm.wasm`.
-- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, platform assets, POSIX executable bits, Webview HTML/CSP, `retrieval:search` bridge round-trips, `hive.searchCode`, and persisted SQLite restart.
+- `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication (with fusion cap & `file_path` noise pruning), context assembly (`TokenEstimator` support), and formatting.
+- `tests/retrieval/`: `hybridRetriever.test.ts`, `ripgrepReliability.test.ts`, `rankingAndContext.test.ts`, `evalMetrics.ts`, `evalDataset.ts`, `evaluation.test.ts`, `realRepoEvaluation.test.ts`, `independentBenchmark.test.ts`, and `externalRepoBenchmark.test.ts`.
+- `tests/fixtures/`: Controlled multi-project fixtures (`independent-benchmark/`) and pinned external OSS slices (`external-repos/` with `PROVENANCE.json` and `queries.json`).
+- `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest`.
+- `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep + WASM bundles in `dist/` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
+- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, platform assets, `.target`, POSIX executable bits, 7 command registrations, Webview HTML/CSP, bridge validation/search round-trips, `hive.searchCode`, and persisted SQLite restart.
 
 ## Commands to Build and Test
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`23` test files, `75` tests).
+- `npm test`: Run Vitest suite (`24` test files, `77` tests).
 - `npm run build`: Build production extension bundle, Webview bundle, Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
-- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, search round-trips, and SQLite persistence.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, commands, search round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
-- Retrieval uses deterministic lexical/structural signals (Ripgrep, SQLite FTS5, Tree-sitter symbols, static relationships) without vector embeddings or semantic re-ranking; queries whose core technical concepts do not share lexical stems show lower recall (`partial` queries when half the query names absent tech).
-- `@vscode/ripgrep` npm optionalDependencies install only the host platform binary unless built per target platform (`--target=<platform>-<arch>` or CI platform matrix across Ubuntu, Windows, and macOS).
+- Retrieval uses deterministic lexical/structural signals (Ripgrep, SQLite FTS5, Tree-sitter symbols, static relationships) without vector embeddings or semantic re-ranking; synonym-heavy natural-language queries with zero shared stems can still miss relevant implementations (external OSS `natural_language` `MRR = 0.500`).
+- `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; cross-target builds via `--target=<platform>-<arch>` fail fast unless target binaries are staged manually or built on native OS runners. Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; interactive Electron sidebar rendering and manual UI testing in a live VS Code Extension Development Host (`F5`) remain a manual checklist step (`README.md`).
+- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the 17-point live Extension Development Host (`F5`) Electron checklist in `README.md` remains a manual prerequisite before releasing.
 - Local LLM inference (Ollama), agent orchestration (Google ADK), and local voice remain deferred to Phase 05+.
 
 ## Next Phase

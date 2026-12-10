@@ -179,6 +179,21 @@ async function main() {
     };
 
     ext.activate(context);
+    const expectedCommands = [
+      "hive.openView",
+      "hive.refreshStatus",
+      "hive.showLogs",
+      "hive.openSettings",
+      "hive.scanWorkspace",
+      "hive.cancelScan",
+      "hive.searchCode",
+    ];
+    for (const cmd of expectedCommands) {
+      if (!registeredCommands.has(cmd)) {
+        throw new Error(`Expected VS Code command "${cmd}" was not registered.`);
+      }
+    }
+
     const fakeView = createFakeWebviewView();
     viewProvider.resolveWebviewView(fakeView);
     if (
@@ -187,6 +202,14 @@ async function main() {
       !fakeView.webview.html.includes("webview.css")
     ) {
       throw new Error("Packaged Webview HTML missing expected CSP or bundled script/style references.");
+    }
+
+    // Verify invalid/malformed bridge messages are rejected gracefully via error:protocol
+    const invalidMsgPromise = waitForPostedMessage((m) => m.type === "error:protocol");
+    receiveMessageHandler({ protocolVersion: 999, type: "retrieval:search" });
+    const invalidReply = await invalidMsgPromise;
+    if (invalidReply.payload.code !== "INVALID_MESSAGE") {
+      throw new Error(`Expected INVALID_MESSAGE for malformed payload, got ${invalidReply.payload.code}`);
     }
 
     await registeredCommands.get("hive.scanWorkspace")();
@@ -270,8 +293,9 @@ async function main() {
         throw new Error(`Packaged extension logged errors:\n${errors.join("\n")}`);
       }
 
+      const targetMarker = fs.readFileSync(path.resolve("dist/bin/.target"), "utf8").trim();
       console.log(
-        `[verify-packaged-bundle] OK: files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, bridgeSearches=3, restartPersisted=true`
+        `[verify-packaged-bundle] OK: platform=${platformKey}, target=${targetMarker}, rg=${rgPlatformBin}, commands=${expectedCommands.length}, files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, bridgeSearches=3, restartPersisted=true`
       );
     } finally {
       db.close();

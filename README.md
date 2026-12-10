@@ -113,17 +113,25 @@ npm run verify:bundle
 
 #### Live Extension Development Host Validation Checklist (Manual)
 
-Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, Webview HTML/CSP, bridge contracts, retrieval quality, and SQLite persistence against a mocked VS Code host, while CI verifies `ubuntu-latest`, `windows-latest`, and `macos-latest` (`darwin-arm64`). When validating interactive Electron rendering in Desktop VS Code (`F5`):
+Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, Webview HTML/CSP, bridge contracts, retrieval quality, and SQLite persistence against a mocked VS Code host, while CI runs on `ubuntu-latest`, `windows-latest`, and `macos-latest`. When validating interactive Electron rendering in Desktop VS Code (`F5`):
 
-1. Confirm HIVE activates without error notifications or OutputChannel `[ERROR]` entries.
-2. Confirm the **HIVE** Activity Bar icon opens the **HIVE Companion** sidebar cleanly.
-3. Confirm the Webview renders Workspace metadata, Scan Summary, Code Retrieval, and Diagnostics panels using active VS Code theme colors.
-4. Click **Scan Workspace** (or run `HIVE: Scan Workspace`) and verify progress updates and indexed counts populate.
-5. Reload the Extension Development Host window (`Developer: Reload Window`) and verify persisted SQLite state survives restart.
-6. Run `HIVE: Search Codebase` from the Command Palette and confirm cited context renders in the `HIVE` Output Channel.
-7. Submit valid queries in the Webview **Code Retrieval** box and verify source paths, line ranges, scores, and snippets match source files.
-8. Submit an unknown query (e.g., `NonexistentQuantumRouter99`) and confirm an understandable insufficient-evidence banner appears.
-9. Verify malformed bridge payloads or backend errors display an alert without freezing or locking the **Search** button, and repeated searches update cleanly.
+1. Confirm HIVE activates without error notifications or `HIVE` Output Channel `[ERROR]` entries.
+2. Confirm the **HIVE** Activity Bar icon appears and focuses cleanly.
+3. Confirm the **HIVE Companion** sidebar opens and renders Workspace, Scan Summary, Code Retrieval, Diagnostics, and Capabilities sections.
+4. Confirm UI typography, borders, and contrast follow the active VS Code theme (`--vscode-*` tokens).
+5. Verify workspace folder discovery reflects single-root and multi-root folders accurately.
+6. Click **Scan Workspace** (or run `HIVE: Scan Workspace`) and verify initial indexing counts populate.
+7. Trigger cancellation via `HIVE: Cancel Workspace Scan` (or Cancel button) mid-scan and verify clean cancellation state.
+8. Reload the window (`Developer: Reload Window`) and verify persisted SQLite state survives extension restart.
+9. Submit queries in the Webview **Code Retrieval** panel and verify evidence cards render.
+10. Run `HIVE: Search Codebase` from the Command Palette and confirm cited output renders in the `HIVE` Output Channel.
+11. Open cited source file paths and verify line ranges (`:Lstart-Lend`) match real source lines.
+12. Submit an unknown/out-of-scope query (e.g., `KubernetesOperatorReconciler`) and verify understandable insufficient-evidence feedback appears.
+13. Trigger malformed bridge payloads or backend errors and confirm an error alert displays without leaving **Search** frozen/disabled.
+14. Execute repeated consecutive searches and verify results update cleanly.
+15. Test with a multi-root workspace and confirm cross-root paths stay separated by root name.
+16. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution.
+17. Run window close / deactivate and confirm SQLite resources release cleanly without stale lock files.
 
 ---
 
@@ -131,37 +139,43 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 
 | Script | Purpose |
 | --- | --- |
+| `npm ci` | Clean install from `package-lock.json` (installs host OS `@vscode/ripgrep-*` optional binary). |
 | `npm run lint` | Run ESLint across `src/`, `tests/`, `esbuild.config.mjs`, and `scripts/`. |
 | `npm run typecheck` | Run strict TypeScript type-checking (`tsc --noEmit`). |
 | `npm test` | Run the Vitest unit, integration, storage, parser, retrieval, benchmark, and Webview suite. |
-| `npm run build` | Build `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, WASM assets, and Ripgrep binaries (supports `--target=<platform>-<arch>`). |
-| `npm run verify:bundle` | Smoke-test the compiled `dist/extension.js` bundle, binary permissions, Webview HTML/CSP, `retrieval:search` bridge round-trip, and persisted SQLite restart. |
+| `npm run build` | Build `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, WASM assets, and host Ripgrep binaries. |
+| `npm run verify:bundle` | Smoke-test `dist/extension.js`, binary permissions, `.target`, Webview HTML/CSP, bridge round-trips, and SQLite restart. |
 | `npm run watch` | Rebuild extension and Webview bundles on file changes. |
 
 ---
 
-## Retrieval Evaluation Methodology & Metrics
+## Retrieval Benchmark Suites & Metrics
 
-HIVE separates **synthetic regression evaluation** (`tests/retrieval/evaluation.test.ts`, 50 queries on an 11-file multi-language corpus), **HIVE source evaluation** (`tests/retrieval/realRepoEvaluation.test.ts`, 26 multi-layer queries across HIVE's 56 `src/` files), and an **independent benchmark** (`tests/retrieval/independentBenchmark.test.ts`, 30 queries across pinned standalone TypeScript/React `ts-react-taskflow` and Java/Spring `java-spring-inventory` fixtures in `tests/fixtures/independent-benchmark/benchmark-v1.json`):
+HIVE separates **four distinct retrieval evaluation suites** so synthetic or controlled scores are never conflated with external real-world repositories:
 
-- **Strict Precision@5**: Unique relevant files in top 5 results divided strictly by `k = 5` (never shrinks the denominator when fewer than 5 results are returned).
+1. **Synthetic Regression Benchmark** (`tests/retrieval/evaluation.test.ts` — 50 queries on an 11-file multi-language synthetic corpus).
+2. **Controlled Multi-Project Fixture Benchmark** (`tests/fixtures/independent-benchmark/benchmark-v1.json`, `tests/retrieval/independentBenchmark.test.ts` — 30 queries across hand-authored TypeScript/React and Java/Spring Boot fixtures; **not** independent external repositories).
+3. **Real External Repository Benchmark** (`tests/fixtures/external-repos/PROVENANCE.json`, `tests/retrieval/externalRepoBenchmark.test.ts` — 33 offline queries across pinned open-source slices from `pmndrs/zustand` @ `e76346b36c1e29e4de747996748fda3b22cda6d9` [MIT] and `spring-projects/spring-petclinic` @ `1a87d2987d2cb7bd4247859db286b068cad1c40c` [Apache-2.0]).
+4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's 56 `src/` files).
+
+Metric definitions:
+- **Strict Precision@5**: Unique relevant files in top 5 results divided strictly by `k = 5` (mathematically bounded by `min(5, |expected|) / 5` on single-file queries).
+- **Returned Precision@5**: Unique relevant files in top 5 divided by unique returned files in top 5 (directly measures top-5 noise ratio).
 - **Recall@5 / Recall@10**: Fraction of expected relevant files retrieved within top 5 / top 10 evidence items.
 - **Mean Reciprocal Rank (MRR)**: Mean `1 / rank` of the first relevant file across positive queries.
 - **nDCG@5 / nDCG@10**: File-level normalized discounted cumulative gain using deduplicated binary relevance per expected file.
-- **Insufficient-Evidence Accuracy**: Fraction of out-of-scope negative queries correctly flagged `insufficientEvidence = true`.
+- **Insufficient-Evidence Accuracy**: Fraction of out-of-scope negative queries correctly flagged `insufficientEvidence = true` (tracked separately from positive queries).
 - **Context Tokens**: Estimated character-based tokens (`ceil(chars / 4)` by default, or pluggable `TokenEstimator`); these are budget estimates rather than model-specific BPE token counts.
-
-Run `npm test` to view the latest synthetic regression and real-repo per-category metrics. Lexical/structural retrieval performs strongly on exact symbols, paths, and static cross-file dependencies, while natural-language and conceptual phrasing without shared tokens has lower recall prior to Phase 05 LLM query/explanation integration.
 
 ---
 
 ## Current Limitations
 
 - **SQLite Journal Mode (`DELETE`)**: `node-sqlite3-wasm` uses a Node file-descriptor VFS without `-shm` shared-memory `mmap` support, so `PRAGMA journal_mode = WAL` falls back to `delete` journal mode. Multi-connection safety relies on `busy_timeout`, draining prepared statement reads cleanly, and serialized write transactions.
-- **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` installs only the host platform's optional binary by default. `esbuild.config.mjs` bundles all present `@vscode/ripgrep-*` binaries into `dist/bin/<platform>-<arch>/rg(.exe)` plus the target binary into `dist/bin/rg(.exe)` stamped with `.target` (`--target=<platform>-<arch>`). Cross-OS VSIX distribution requires building per target platform (`vsce package --target ...`) or staging target optional packages; missing binaries are surfaced explicitly as retrieval diagnostics while SQLite search continues operating.
+- **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` declares all 12 platform binaries as `optionalDependencies`; `npm ci` installs **only** the build host's matching OS/CPU binary. Consequently, `--target=<platform>-<arch>` fails fast unless the target `@vscode/ripgrep-<platform>-<arch>` package is already staged; cross-OS `.vsix` releases must be built on native runners per platform (`win32-x64`, `linux-x64`, `darwin-arm64`, etc.). Windows ARM64 and Linux ARM64 remain unverified.
 - **Cross-File Semantic Scope**: Cross-file resolution is syntax-driven (static imports, re-exports, inheritance, and direct/namespace/class-static calls). Dynamic runtime dispatch, CommonJS `require(...)`, instance property type inference, and full compiler type-checking are not inferred as confirmed edges (`unresolved` or `ambiguous` is recorded instead); deeper semantic resolution belongs to future VS Code LSP integration.
 - **Retrieval Semantics**: Phase 04 is deterministic lexical + structural retrieval (no vector embeddings, semantic rerankers, or LLM calls).
-- **Bundle vs Live VS Code Desktop Verification**: Automated Vitest tests use a structured `vscode` mock (`tests/mocks/vscode.ts`) and `npm run verify:bundle` executes the compiled `dist/extension.js` bundle against a mocked VS Code API host; they verify bundling, WASM loading, CSP HTML generation, bridge validation, and SQLite restart persistence, but do not substitute for interactive UI/Activity Bar testing inside a live VS Code Electron Extension Development Host (`F5`).
+- **Automated Mocks vs Live VS Code Desktop Verification**: Vitest tests (`tests/mocks/vscode.ts`) and `npm run verify:bundle` validate against a mocked VS Code API host; the interactive Electron Extension Development Host checklist above must still be verified manually inside Desktop VS Code (`F5`).
 
 ---
 
