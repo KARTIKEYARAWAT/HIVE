@@ -388,6 +388,12 @@ export async function assembleContext(
       rootName: cand.rootName,
       startLine: sliced.startLine,
       endLine: sliced.endLine,
+      ...(cand.startColumn !== undefined && sliced.startLine === cand.startLine
+        ? { startColumn: cand.startColumn }
+        : {}),
+      ...(cand.endColumn !== undefined && sliced.endLine === cand.endLine
+        ? { endColumn: cand.endColumn }
+        : {}),
       symbolName: cand.symbolName,
       symbolKind: cand.symbolKind,
       method: cand.method,

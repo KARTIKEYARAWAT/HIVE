@@ -390,6 +390,12 @@ export function rankAndDeduplicateCandidates(
     const preferredSymbolName = existing.symbolName ?? cand.symbolName;
     const preferredSymbolKind = existing.symbolKind ?? cand.symbolKind;
     const preferredSignature = existing.signature ?? cand.signature;
+    const nextStartLine = Math.min(existing.startLine, cand.startLine);
+    const nextEndLine = Math.max(existing.endLine, cand.endLine);
+    const preferredStartColumn =
+      existing.startColumn ?? (nextStartLine === cand.startLine ? cand.startColumn : undefined);
+    const preferredEndColumn =
+      existing.endColumn ?? (nextEndLine === cand.endLine ? cand.endColumn : undefined);
 
     const isConfirmedMergedDependency =
       query.intent === "dependency" &&
@@ -411,8 +417,10 @@ export function rankAndDeduplicateCandidates(
 
     merged[mergedIntoIndex] = {
       ...existing,
-      startLine: Math.min(existing.startLine, cand.startLine),
-      endLine: Math.max(existing.endLine, cand.endLine),
+      startLine: nextStartLine,
+      endLine: nextEndLine,
+      ...(preferredStartColumn !== undefined ? { startColumn: preferredStartColumn } : {}),
+      ...(preferredEndColumn !== undefined ? { endColumn: preferredEndColumn } : {}),
       symbolId: preferredSymbolId,
       symbolName: preferredSymbolName,
       symbolKind: preferredSymbolKind,

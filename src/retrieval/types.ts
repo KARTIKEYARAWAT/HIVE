@@ -32,6 +32,8 @@ export interface RetrievalCandidate {
   readonly rootName: string;
   readonly startLine: number;
   readonly endLine: number;
+  readonly startColumn?: number;
+  readonly endColumn?: number;
   readonly symbolId: string | null;
   readonly symbolName: string | null;
   readonly symbolKind: SymbolKind | null;
@@ -51,6 +53,8 @@ export interface RetrievedEvidence {
   readonly rootName: string;
   readonly startLine: number;
   readonly endLine: number;
+  readonly startColumn?: number;
+  readonly endColumn?: number;
   readonly symbolName: string | null;
   readonly symbolKind: SymbolKind | null;
   readonly method: RetrievalMethod;

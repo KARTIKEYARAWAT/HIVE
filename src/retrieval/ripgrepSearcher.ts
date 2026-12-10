@@ -255,7 +255,11 @@ interface RgMatchJson {
     readonly path?: { readonly text?: string };
     readonly lines?: { readonly text?: string };
     readonly line_number?: number;
-    readonly submatches?: readonly { readonly match?: { readonly text?: string } }[];
+    readonly submatches?: readonly {
+      readonly match?: { readonly text?: string };
+      readonly start?: number;
+      readonly end?: number;
+    }[];
   };
 }
 
@@ -385,6 +389,8 @@ export async function searchWithRipgrepDetailed(
       readonly absPath: string;
       readonly relPath: string;
       readonly startLine: number;
+      readonly startColumn?: number;
+      readonly endColumn?: number;
       readonly matchedText: string;
       readonly submatchCount: number;
       readonly lineTerms: ReadonlySet<string>;
@@ -483,6 +489,13 @@ export async function searchWithRipgrepDetailed(
       }
 
       const submatchCount = parsed.data.submatches?.length ?? 1;
+      const firstSub = parsed.data.submatches?.[0];
+      const startColumn =
+        typeof firstSub?.start === "number" ? Math.max(1, firstSub.start + 1) : undefined;
+      const endColumn =
+        typeof firstSub?.end === "number" && startColumn !== undefined
+          ? Math.max(startColumn, firstSub.end + 1)
+          : undefined;
       const startLine = Math.max(1, lineNum);
       const bucketKey = process.platform === "win32" ? absPath.toLowerCase() : absPath;
       const bucket = perFileHits.get(bucketKey) ?? [];
@@ -490,6 +503,8 @@ export async function searchWithRipgrepDetailed(
         absPath,
         relPath,
         startLine,
+        ...(startColumn !== undefined ? { startColumn } : {}),
+        ...(endColumn !== undefined ? { endColumn } : {}),
         matchedText,
         submatchCount,
         lineTerms,
@@ -561,6 +576,8 @@ export async function searchWithRipgrepDetailed(
           rootName: root.name,
           startLine: hit.startLine,
           endLine: hit.startLine,
+          ...(hit.startColumn !== undefined ? { startColumn: hit.startColumn } : {}),
+          ...(hit.endColumn !== undefined ? { endColumn: hit.endColumn } : {}),
           symbolId: null,
           symbolName: null,
           symbolKind: null,

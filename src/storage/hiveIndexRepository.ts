@@ -382,6 +382,41 @@ export class HiveIndexRepository {
     return rows.map(mapSymbolRow);
   }
 
+  findSymbolsByName(
+    queryName: string,
+    limit = 25
+  ): readonly {
+    readonly symbol: StoredSymbolRecord;
+    readonly filePath: string;
+    readonly relativePath: string;
+  }[] {
+    const trimmed = queryName.trim();
+    if (trimmed === "" || this.isClosed()) {
+      return [];
+    }
+    const db = this.connection.getDatabase();
+    const rows = db.all(
+      `SELECT s.id, s.file_id, s.workspace_id, s.name, s.kind, s.start_line, s.start_column,
+              s.end_line, s.end_column, s.parent_symbol_id, s.language, s.signature, s.parser_status,
+              f.path AS file_path, f.relative_path
+       FROM symbols s
+       INNER JOIN files f ON f.id = s.file_id
+       WHERE LOWER(s.name) = LOWER(?) OR LOWER(s.name) LIKE LOWER(?)
+       ORDER BY CASE WHEN LOWER(s.name) = LOWER(?) THEN 0 ELSE 1 END,
+                LENGTH(s.name) ASC,
+                f.relative_path ASC,
+                s.start_line ASC,
+                s.id ASC
+       LIMIT ?`,
+      [trimmed, `%${trimmed}%`, trimmed, limit]
+    );
+    return rows.map((row) => ({
+      symbol: mapSymbolRow(row),
+      filePath: String(row["file_path"]),
+      relativePath: String(row["relative_path"]),
+    }));
+  }
+
   getImportsForFile(fileId: string): readonly StoredImportRecord[] {
     const db = this.connection.getDatabase();
     return db

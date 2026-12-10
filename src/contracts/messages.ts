@@ -79,10 +79,14 @@ export interface DiagnosticEvent {
 }
 
 export interface RetrievalEvidenceItem {
+  readonly rootName?: string;
   readonly relativePath: string;
   readonly startLine: number;
   readonly endLine: number;
+  readonly startColumn?: number;
+  readonly endColumn?: number;
   readonly symbolName: string | null;
+  readonly symbolKind?: string | null;
   readonly method: string;
   readonly score: number;
   readonly rankingExplanation: string;
@@ -97,6 +101,39 @@ export interface RetrievalSearchResponse {
   readonly totalTokens: number;
   readonly durationMs: number;
   readonly evidence: readonly RetrievalEvidenceItem[];
+}
+
+export interface NavigationSourceReference {
+  readonly rootName?: string;
+  readonly relativePath: string;
+  readonly startLine: number;
+  readonly endLine?: number;
+  readonly startColumn?: number;
+  readonly endColumn?: number;
+  readonly symbolName?: string | null;
+  readonly symbolKind?: string | null;
+}
+
+export type NavigationStatus =
+  | "navigated"
+  | "stale_adjusted"
+  | "ambiguous"
+  | "missing_file"
+  | "invalid_reference"
+  | "error";
+
+export interface NavigationOutcome {
+  readonly ok: boolean;
+  readonly status: NavigationStatus;
+  readonly relativePath: string;
+  readonly rootName?: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly startColumn: number;
+  readonly endColumn: number;
+  readonly symbolName: string | null;
+  readonly message: string;
+  readonly candidates?: readonly NavigationSourceReference[];
 }
 
 export type BridgeCommandId = "hive.openSettings" | "hive.showLogs";
@@ -126,6 +163,11 @@ export type WebviewToExtensionMessage =
         readonly maxResults?: number;
         readonly maxTokens?: number;
       };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "navigation:open";
+      readonly payload: NavigationSourceReference;
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -171,6 +213,11 @@ export type ExtensionToWebviewMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "navigation:result";
+      readonly payload: NavigationOutcome;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:pong";
       readonly payload: {
         readonly nonce: string;
@@ -202,6 +249,26 @@ const ALLOWED_BRIDGE_COMMANDS: ReadonlySet<string> = new Set<BridgeCommandId>([
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSafeRelativeReferencePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed === "" || trimmed.length > 1024 || trimmed.includes("\0")) {
+    return false;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    return false;
+  }
+  const segments = trimmed.replace(/\\/g, "/").split("/");
+  return segments.every((seg) => seg !== ".." && seg !== ".");
+}
+
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  const rounded = Math.round(value);
+  return rounded >= 1 ? rounded : undefined;
 }
 
 /**
@@ -277,6 +344,67 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       };
     }
 
+    case "navigation:open": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["relativePath"] !== "string") {
+        return { ok: false, reason: "navigation:open requires a string payload.relativePath." };
+      }
+      if (!isSafeRelativeReferencePath(payload["relativePath"])) {
+        return {
+          ok: false,
+          reason: "navigation:open payload.relativePath must be a safe workspace-relative path.",
+        };
+      }
+      const startLine = parsePositiveInt(payload["startLine"]);
+      if (startLine === undefined) {
+        return { ok: false, reason: "navigation:open requires a positive integer payload.startLine." };
+      }
+      const endLineRaw = parsePositiveInt(payload["endLine"]);
+      const endLine = endLineRaw !== undefined ? Math.max(startLine, endLineRaw) : undefined;
+      const startColumn = parsePositiveInt(payload["startColumn"]);
+      const endColumn = parsePositiveInt(payload["endColumn"]);
+      const rootName =
+        typeof payload["rootName"] === "string" && payload["rootName"].trim() !== ""
+          ? payload["rootName"].trim()
+          : undefined;
+      const symbolName =
+        payload["symbolName"] === undefined || payload["symbolName"] === null
+          ? null
+          : typeof payload["symbolName"] === "string"
+            ? payload["symbolName"]
+            : undefined;
+      if (symbolName === undefined) {
+        return { ok: false, reason: "navigation:open payload.symbolName must be a string or null." };
+      }
+      const symbolKind =
+        payload["symbolKind"] === undefined || payload["symbolKind"] === null
+          ? null
+          : typeof payload["symbolKind"] === "string"
+            ? payload["symbolKind"]
+            : undefined;
+      if (symbolKind === undefined) {
+        return { ok: false, reason: "navigation:open payload.symbolKind must be a string or null." };
+      }
+
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "navigation:open",
+          payload: {
+            relativePath: payload["relativePath"].trim().replace(/\\/g, "/"),
+            startLine,
+            ...(rootName !== undefined ? { rootName } : {}),
+            ...(endLine !== undefined ? { endLine } : {}),
+            ...(startColumn !== undefined ? { startColumn } : {}),
+            ...(endColumn !== undefined ? { endColumn } : {}),
+            symbolName,
+            symbolKind,
+          },
+        },
+      };
+    }
+
     case "diagnostics:ping": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["nonce"] !== "string" || payload["nonce"].trim() === "") {
@@ -330,6 +458,7 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "state:snapshot" ||
     type === "scan:progress" ||
     type === "retrieval:result" ||
+    type === "navigation:result" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

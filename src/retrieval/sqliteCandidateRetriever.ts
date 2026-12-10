@@ -146,8 +146,8 @@ export function retrieveFromSqliteIndex(options: {
       const qualifier = dotParts.length > 1 ? dotParts[dotParts.length - 2] : undefined;
 
       const rows = db.all(
-        `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, s.parent_symbol_id,
-                s.signature, s.workspace_id, f.path AS file_path, f.relative_path
+        `SELECT s.id, s.name, s.kind, s.start_line, s.start_column, s.end_line, s.end_column,
+                s.parent_symbol_id, s.signature, s.workspace_id, f.path AS file_path, f.relative_path
          FROM symbols s
          INNER JOIN files f ON f.id = s.file_id
          WHERE LOWER(s.name) = LOWER(?)
@@ -205,6 +205,8 @@ export function retrieveFromSqliteIndex(options: {
           rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
           startLine: Number(row["start_line"]),
           endLine: Number(row["end_line"]),
+          ...(typeof row["start_column"] === "number" ? { startColumn: row["start_column"] } : {}),
+          ...(typeof row["end_column"] === "number" ? { endColumn: row["end_column"] } : {}),
           symbolId: symId,
           symbolName: symName,
           symbolKind: String(row["kind"]) as SymbolKind,
@@ -225,7 +227,7 @@ export function retrieveFromSqliteIndex(options: {
       const ftsRows = db.all(
         `SELECT fts.symbol_id, fts.name, fts.signature, fts.file_path, fts.kind,
                 bm25(symbols_fts) AS rank_score,
-                s.start_line, s.end_line, s.workspace_id, f.relative_path
+                s.start_line, s.start_column, s.end_line, s.end_column, s.workspace_id, f.relative_path
          FROM symbols_fts fts
          INNER JOIN symbols s ON s.id = fts.symbol_id
          INNER JOIN files f ON f.id = s.file_id
@@ -253,6 +255,8 @@ export function retrieveFromSqliteIndex(options: {
           rootName: rootNameFromWorkspaces(String(row["workspace_id"]), wsNameMap),
           startLine: Number(row["start_line"]),
           endLine: Number(row["end_line"]),
+          ...(typeof row["start_column"] === "number" ? { startColumn: row["start_column"] } : {}),
+          ...(typeof row["end_column"] === "number" ? { endColumn: row["end_column"] } : {}),
           symbolId: symId,
           symbolName: symName,
           symbolKind: String(row["kind"]) as SymbolKind,
@@ -318,6 +322,9 @@ export function retrieveFromSqliteIndex(options: {
           rootName: rootNameFromWorkspaces(file.workspaceId, wsNameMap),
           startLine: topSymbol?.startLine ?? 1,
           endLine: topSymbol?.endLine ?? 35,
+          ...(topSymbol !== undefined
+            ? { startColumn: topSymbol.startColumn, endColumn: topSymbol.endColumn }
+            : {}),
           symbolId: topSymbol?.id ?? null,
           symbolName: topSymbol?.name ?? path.posix.basename(file.relativePath),
           symbolKind: topSymbol?.kind ?? null,
