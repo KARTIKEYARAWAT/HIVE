@@ -22,10 +22,12 @@ HIVE exists to:
 
 ## 2. Technology Decisions
 
-### Active Stack (Phase 04)
+### Active Stack (Phase 05)
+- **Phase 04 — Hybrid Retrieval & Basic RAG**: Implemented (`src/retrieval/`, Ripgrep + SQLite FTS5 + Tree-sitter symbols + cross-file relationships).
+- **Phase 05 — VS Code Source Navigation**: Implemented (`src/extension/navigationService.ts`, `hive.navigateToSymbol`, `hive.searchCode` QuickPick, clickable `SearchCard` evidence results).
 - **VS Code Extension Host**: TypeScript (`strict: true`, ES2022 target, CJS bundle for VS Code).
 - **Webview UI**: React 19 + Tailwind CSS v3 (clean VS Code theme CSS variable integration).
-- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/rg(.exe)`).
+- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/<platform-arch>/rg(.exe)`).
 - **Syntax Parsing**: `web-tree-sitter` (`0.25.10` WASM runtime) + `@vscode/tree-sitter-wasm` (`0.3.1` prebuilt `.wasm` grammars).
 - **Local Storage**: `node-sqlite3-wasm` (`0.8.61` file-backed WASM SQLite with FTS5).
 - **Text Search**: `@vscode/ripgrep` (`1.18.0` bundling `ripgrep 15.0.0`).
@@ -34,9 +36,8 @@ HIVE exists to:
 - **CI**: GitHub Actions (`.github/workflows/ci.yml`).
 
 ### Planned Future Integrations (Do Not Introduce Prematurely)
-- **Local Inference**: Ollama
-- **Agent Orchestration**: Google ADK
-- **Speech**: Local speech-to-text / voice processing
+- **Phase 06 — Local LLM Inference & Grounded Explanation (Planned)**: Ollama
+- **Phase 07+ — Agent Orchestration & Local Voice (Planned)**: Google ADK and local speech-to-text / voice processing
 
 ---
 
@@ -46,7 +47,7 @@ Strict separation of responsibilities is mandatory:
 
 | Layer | Directory | Allowed Dependencies | Responsibility |
 | --- | --- | --- | --- |
-| **Message Contracts** | `src/contracts/` | Pure TypeScript only | Typed Webview <-> Extension message unions, protocol version, runtime parsers/guards. |
+| **Message Contracts** | `src/contracts/` | Pure TypeScript only | Typed Webview <-> Extension message unions (`retrieval:*`, `navigation:*`), protocol version, runtime parsers/guards. |
 | **Logging** | `src/logging/` | `src/contracts/` | Structured log entries, log levels, error serialization, `LogSink` abstraction. |
 | **Configuration** | `src/config/` | `src/contracts/` | Pure settings schema, defaults, and normalization/validation. |
 | **Core Business Logic** | `src/core/` | `contracts`, `logging`, `config` | Pure domain services (`HiveService`, `MessageRouter`) with zero `vscode` or DOM imports. |
@@ -54,8 +55,9 @@ Strict separation of responsibilities is mandatory:
 | **Syntax Parser** | `src/parser/` | `web-tree-sitter`, Node `fs/promises`, `path`, `contracts`, `logging` | WASM Tree-sitter runtime, language adapters, symbol extraction, syntax error recovery, incremental diff/parsing. Zero `vscode` or DOM imports. |
 | **Persistent Storage** | `src/storage/` | `node-sqlite3-wasm`, Node `fs`/`crypto`/`path`, `contracts`, `logging`, `workspace`, `parser` | Versioned SQLite schema, migrations, prepared-statement repository, SHA-256 incremental indexing, cross-file resolution, backup/corruption recovery. Zero `vscode` or DOM imports. |
 | **Hybrid Retrieval** | `src/retrieval/` | Node `child_process`/`fs`/`path`, `contracts`, `logging`, `workspace`, `parser`, `storage` | Query normalization/classification, Ripgrep + FTS5 + symbol + relationship retrieval, ranking, deduplication, token-aware RAG context assembly. Zero `vscode` or DOM imports. |
-| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands, `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
-| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components and `acquireVsCodeApi()` transport wrapper. |
+| **Navigation Service** | `src/extension/navigationService.ts` | `vscode`, Node `fs/promises`/`path`, `contracts`, `logging`, `storage`, `workspace` | Validated workspace-contained navigation, stable workspace root identifiers (`rootId`), sensitive-file and symlink boundary protection, live symbol revalidation, stale range clamping, and VS Code editor navigation adapters. |
+| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands (`hive.searchCode`, `hive.navigateToSymbol`, etc.), `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
+| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components (`WorkspaceCard`, `ScanSummaryCard`, clickable `SearchCard`) and `acquireVsCodeApi()` transport wrapper. |
 
 ### Hard Boundary Rules
 1. `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
