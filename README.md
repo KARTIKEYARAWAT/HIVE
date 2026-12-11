@@ -13,27 +13,32 @@ HIVE is designed to understand a developer's repository locally, index code stru
 HIVE enforces strict boundaries between pure domain/infrastructure modules and VS Code host/Webview adapters (see [AGENTS.md](./AGENTS.md)):
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ VS Code Extension Host (src/extension.ts, src/extension/)               │
-│  • Activation, commands, OutputChannel logging, FileSystemWatcher       │
-│  • HiveViewProvider (CSP-hardened WebviewViewProvider)                  │
-└───────────────┬─────────────────────────────────────────┬───────────────┘
-                │ Typed Bridge (src/contracts/messages.ts) │
-                ▼                                         ▼
-┌───────────────────────────────┐     ┌───────────────────────────────────┐
-│ React Webview UI (src/webview)│     │ Core & Local Engine               │
-│  • Header & Bridge Status     │     │  • Core (src/core/)               │
-│  • Workspace & Scan Summary   │     │  • Config & Logging (src/config/, │
-│  • Architecture Modules       │     │    src/logging/)                  │
-│  • Bridge Diagnostics         │     │  • Workspace Scanner              │
-└───────────────────────────────┘     │    (src/workspace/)               │
-                                      │  • Tree-sitter WASM Parser        │
-                                      │    (src/parser/)                  │
-                                      │  • SQLite + FTS5 Persistent Index │
-                                      │    (src/storage/)                 │
-                                      │  • Hybrid Retrieval & RAG         │
-                                      │    (src/retrieval/)               │
-                                      └───────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│ VS Code Extension Host (src/extension.ts, src/extension/)                  │
+│  • Activation, 8 commands (incl. hive.searchCode, hive.navigateToSymbol)   │
+│  • OutputChannel logging, FileSystemWatcher, settings adapter              │
+│  • HiveViewProvider (CSP-hardened WebviewViewProvider)                     │
+│  • NavigationService (src/extension/navigationService.ts) ──► VS Code Editor
+│     └─ workspace-contained navigation, stable rootId matching,             │
+│        sensitive-file & symlink checks, live symbol revalidation,          │
+│        stale line/column clamping, reveal & range selection                │
+└───────────────┬───────────────────────────────────┬────────────────────────┘
+                │ Typed Bridge                      │ Reads / Queries:
+                │ (src/contracts/messages.ts:       │
+                │  retrieval:*, navigation:*)       │
+                ▼                                   ▼
+┌───────────────────────────────────┐ ┌──────────────────────────────────────┐
+│ React Webview UI (src/webview/)   │ │ Core & Local Engine                  │
+│  • WorkspaceCard & ScanSummaryCard│ │  • Core, Config & Logging            │
+│  • SearchCard (clickable evidence │ │    (src/core/, config/, logging/)    │
+│    & ambiguity candidate chooser) │ │  • Workspace Scanner (src/workspace/)│
+│  • Diagnostics & Capabilities     │ │    (multi-root rootId & filters)     │
+└───────────────────────────────────┘ │  • Tree-sitter WASM (src/parser/)    │
+                                      │  • SQLite + FTS5 (src/storage/)      │
+                                      │    (live symbols & xref resolution)  │
+                                      │  • Hybrid Retrieval (src/retrieval/) │
+                                      │    (evidence w/ rootId & columns)    │
+                                      └──────────────────────────────────────┘
 ```
 
 ### Implemented Modules

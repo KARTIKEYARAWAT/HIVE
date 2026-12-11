@@ -24,7 +24,7 @@
 ## Existing Architecture
 ```text
 src/
-├── contracts/          # Typed Webview <-> Extension messages (incl. retrieval:search / retrieval:result)
+├── contracts/          # Typed Webview <-> Extension messages (incl. retrieval:* / navigation:*)
 ├── config/             # Pure settings schema, defaults & normalization
 ├── logging/            # Structured logger, error types & sink abstraction
 ├── core/               # Pure domain services (HiveService, MessageRouter)
@@ -42,9 +42,15 @@ src/
 │   ├── ripgrepSearcher.ts
 │   ├── sqliteCandidateRetriever.ts
 │   └── types.ts
-├── extension/          # VS Code API adapters (commands, settings, OutputChannel, watcher, WebviewViewProvider)
+├── extension/          # VS Code API adapters & source navigation
+│   ├── commands.ts
+│   ├── hiveViewProvider.ts
+│   ├── navigationService.ts   # Validated workspace-contained navigation, rootId matching, symlink/sensitive checks, symbol revalidation, stale clamping
+│   ├── outputChannelSink.ts
+│   ├── vscodeSettings.ts
+│   └── vscodeWorkspaceWatcher.ts
 ├── extension.ts        # Thin VS Code activation/deactivation entry point
-└── webview/            # React 19 + Tailwind CSS sidebar UI (incl. SearchCard)
+└── webview/            # React 19 + Tailwind CSS sidebar UI (incl. clickable SearchCard)
 ```
 
 ## Retrieval Evaluation Results (Phase 04 Improvements & Quality Gate)
