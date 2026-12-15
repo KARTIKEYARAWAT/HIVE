@@ -57,6 +57,7 @@ class FakeChildProcess extends EventEmitter {
 
 describe("ADK sidecar lifecycle hardening", () => {
   const logger = createLogger("sidecar-lifecycle-test", { write: () => undefined }, "warn");
+  const mockSidecarPath = () => "/mock/dist/adk-sidecar.mjs";
 
   it("applies ELECTRON_RUN_AS_NODE only when running under Electron", () => {
     const nodeEnv = buildSidecarChildEnv(
@@ -72,10 +73,40 @@ describe("ADK sidecar lifecycle hardening", () => {
     expect(electronEnv["ELECTRON_RUN_AS_NODE"]).toBe("1");
   });
 
+  it("reports SIDECAR_NOT_FOUND with actionable error when bundled sidecar is absent", async () => {
+    const missingAdapter = new AdkSidecarRuntimeAdapter({
+      llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
+      logger,
+      resolveSidecarPath: () => null,
+    });
+
+    const events: AgentRuntimeEvent[] = [];
+    for await (const ev of missingAdapter.run(
+      {
+        runId: "r-missing",
+        query: "q",
+        systemInstruction: "sys",
+        workflow: FLAGSHIP_LAYER_TRACE_WORKFLOW,
+        maxSteps: 2,
+        maxToolCalls: 2,
+      },
+      async () => ({ ok: true, data: {} }),
+      []
+    )) {
+      events.push(ev);
+    }
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "failed", code: "SIDECAR_NOT_FOUND" });
+    if (events[0]?.type === "failed") {
+      expect(events[0].message).toContain("npm run build");
+    }
+  });
+
   it("reports SIDECAR_SPAWN_ERROR when spawn throws or emits error", async () => {
     const spawnThrows = new AdkSidecarRuntimeAdapter({
       llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
       logger,
+      resolveSidecarPath: mockSidecarPath,
       spawnImpl: (() => {
         throw new Error("ENOENT binary missing");
       }) as never,
@@ -103,6 +134,7 @@ describe("ADK sidecar lifecycle hardening", () => {
     const spawnErrAdapter = new AdkSidecarRuntimeAdapter({
       llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
       logger,
+      resolveSidecarPath: mockSidecarPath,
       spawnImpl: (() => {
         queueMicrotask(() => {
           fakeChild.emit("error", new Error("spawn EACCES"));
@@ -139,6 +171,7 @@ describe("ADK sidecar lifecycle hardening", () => {
     const adapter = new AdkSidecarRuntimeAdapter({
       llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
       logger,
+      resolveSidecarPath: mockSidecarPath,
       spawnImpl: (() => {
         queueMicrotask(() => {
           fakeChild.stdin.emit("error", new Error("write EPIPE"));
@@ -179,6 +212,7 @@ describe("ADK sidecar lifecycle hardening", () => {
     const spamAdapter = new AdkSidecarRuntimeAdapter({
       llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
       logger,
+      resolveSidecarPath: mockSidecarPath,
       spawnImpl: (() => {
         queueMicrotask(() => {
           spamChild.stdout.write("X".repeat(600 * 1024));
@@ -212,6 +246,7 @@ describe("ADK sidecar lifecycle hardening", () => {
     const hangAdapter = new AdkSidecarRuntimeAdapter({
       llmSettings: { ...DEFAULT_LLM_SETTINGS, provider: "mock" },
       logger,
+      resolveSidecarPath: mockSidecarPath,
       spawnImpl: (() => {
         queueMicrotask(() => {
           hangChild.stdout.write(

@@ -121,7 +121,7 @@ Measured after Phase 06 (`OracleMaxP@5 = 0.355`, `r23`/`r26` negative queries up
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`29` test files, `104` tests).
+- `npm test`: Run Vitest suite (`29` test files, `105` tests).
 - `npm run build`: Build production extension bundle (`748.1 KB`), Webview bundle (`241.4 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 9 commands, search, navigation & agent round-trips, and SQLite persistence.
 

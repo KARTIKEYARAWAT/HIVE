@@ -300,6 +300,7 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly baseDistDir: string | undefined;
   private readonly mockProvider: MockModelProvider | undefined;
   private readonly spawnImpl: typeof spawn;
+  private readonly sidecarPathResolver: (baseDistDir?: string) => string | null;
 
   constructor(options: {
     readonly llmSettings: LlmSettings;
@@ -307,12 +308,14 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
     readonly baseDistDir?: string;
     readonly mockProvider?: MockModelProvider;
     readonly spawnImpl?: typeof spawn;
+    readonly resolveSidecarPath?: (baseDistDir?: string) => string | null;
   }) {
     this.llmSettings = options.llmSettings;
     this.logger = options.logger.child("adk-sidecar");
     this.baseDistDir = options.baseDistDir;
     this.mockProvider = options.mockProvider;
     this.spawnImpl = options.spawnImpl ?? spawn;
+    this.sidecarPathResolver = options.resolveSidecarPath ?? resolveAdkSidecarPath;
   }
 
   async *run(
@@ -329,7 +332,7 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
       return;
     }
 
-    const sidecarPath = resolveAdkSidecarPath(this.baseDistDir);
+    const sidecarPath = this.sidecarPathResolver(this.baseDistDir);
     if (!sidecarPath) {
       yield {
         type: "failed",
