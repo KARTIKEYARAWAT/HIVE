@@ -217,6 +217,13 @@ export const __mockState = {
       files: [{ oldUri: new MockUri(oldPath), newUri: new MockUri(newPath) }],
     });
   },
+  emitWorkspaceFoldersChanged(): void {
+    workspaceFoldersEmitter.fire();
+  },
+};
+
+export const env = {
+  appName: "VSCode-Test-Mock",
 };
 
 export const Uri = MockUri;

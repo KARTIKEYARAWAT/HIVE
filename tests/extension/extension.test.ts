@@ -51,6 +51,7 @@ describe("HIVE VS Code extension integration", () => {
     expect(__mockState.registeredCommands.has("hive.cancelScan")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.searchCode")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.navigateToSymbol")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.investigate")).toBe(true);
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith("**/*");
 
     // Resolve WebviewView
@@ -117,6 +118,17 @@ describe("HIVE VS Code extension integration", () => {
     await vscode.commands.executeCommand("hive.scanWorkspace");
     await vscode.commands.executeCommand("hive.cancelScan");
 
+    // Verify dynamic workspace folder changes immediately refresh Webview status snapshot
+    const snapshotCountBeforeFolderChange = mockView.webview.postMessage.mock.calls.filter(
+      (call) => (call[0] as { type?: string } | undefined)?.type === "state:snapshot"
+    ).length;
+    __mockState.emitWorkspaceFoldersChanged();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const snapshotCountAfterFolderChange = mockView.webview.postMessage.mock.calls.filter(
+      (call) => (call[0] as { type?: string } | undefined)?.type === "state:snapshot"
+    ).length;
+    expect(snapshotCountAfterFolderChange).toBeGreaterThan(snapshotCountBeforeFolderChange);
+
     // Simulate Webview navigation:open against missing workspace file (safe error response, no throw)
     mockView.webview.emitReceiveMessage({
       protocolVersion: PROTOCOL_VERSION,
@@ -168,7 +180,16 @@ describe("HIVE VS Code extension integration", () => {
     await vscode.commands.executeCommand("hive.scanWorkspace");
 
     const idB = createStableWorkspaceRootId(dirB);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await vi.waitFor(
+      () => {
+        expect(
+          __mockState.outputChannels[0]?.lines.some((line) =>
+            line.includes("Persistent workspace indexing complete")
+          )
+        ).toBe(true);
+      },
+      { timeout: 5000, interval: 20 }
+    );
 
     vi.mocked(vscode.window.showInputBox).mockResolvedValueOnce("bootApp");
     vi.mocked(vscode.window.showQuickPick).mockImplementationOnce(async (items) => {

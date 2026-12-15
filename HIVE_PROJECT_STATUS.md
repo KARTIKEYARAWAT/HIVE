@@ -1,7 +1,7 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 05 — VS Code Source Navigation** (Implemented & automated checks verified; live Electron Extension Development Host `F5` checklist remains manual before release sign-off)
+- **Phase 06 — Google ADK & Agent Orchestration** (Part A Feasibility & Part B Controlled Production Integration implemented and automatically verified; live Electron Extension Development Host `F5` UI walkthrough remains manual before release sign-off)
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -20,12 +20,17 @@
   - Exact line and column navigation to files, functions, classes, and nested symbols with `TextEditorRevealType.InCenter` centering, range selection highlighting, `rootId`-pinned disambiguation across duplicate-named multi-root folders, `stale_adjusted` clamping, `missing_file` errors, and QuickPick / Webview candidate choosers.
   - Pre-navigation revalidation against live workspace files and `HiveIndexRepository` (`findSymbolsByName`) to handle moved symbol ranges, clamp stale line/column positions (`stale_adjusted`), surface clear errors for deleted/missing files (`missing_file`), and disambiguate multi-root or multi-match symbols (`ambiguous` + QuickPick / Webview candidate chooser).
   - Enhanced `SearchCard` result items displaying symbol/result title, file path, line/column range, code snippet preview, and relevance explanation with click-to-open navigation, plus `hive.navigateToSymbol` and `hive.searchCode` QuickPick editor jumping.
+- **Phase 06**: Google ADK & Agent Orchestration (`src/agent/`, `dist/adk-sidecar.mjs`, `src/contracts/messages.ts`, `src/config/settings.ts`, `src/core/messageRouter.ts`, `src/extension/commands.ts`, `src/webview/components/AgentCard.tsx`):
+  - **Part A Feasibility**: Pinned `@google/adk@2.6.0` + `zod@4.6.7`. Proved CJS Extension Host bundling fails on 15+ dynamic optional `require(...)` calls (and would inflate `dist/extension.js` and risk `node-sqlite3-wasm` ESM incompatibilities), whereas isolating ADK into a minified Node ESM sidecar (`dist/adk-sidecar.mjs`, `4.1 MB`, launched via `ELECTRON_RUN_AS_NODE=1` / `process.execPath`) cleanly separates runtime dependencies, enables hard process cancellation, and keeps all workspace/SQLite/navigation permissions in the Extension Host.
+  - **Model & Runtime Adapters (`src/agent/modelProviders.ts`, `src/agent/runtimeAdapters.ts`)**: `OllamaModelProvider` (streaming NDJSON + native `tool_calls` + text-JSON / multi-object NDJSON fallback + schema-wrapper unwrapping for small local models such as `qwen2.5-coder:3b`) and `MockModelProvider`, powering `AdkSidecarRuntimeAdapter` (`Workflow` + `FunctionNode` + `LlmAgent` + `InMemoryRunner`) alongside `DirectModelRuntimeAdapter`.
+  - **9 Narrow Typed HIVE Tools (`src/agent/hiveTools.ts`, `src/agent/toolPermissions.ts`)**: Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, `openSourceLocation` (explicitly permission-gated), and `retrievePreviousInvestigation` (honestly reports unavailable until Phase 07+), enforcing workspace root containment, sensitive-file rejection, exclusion checks, symlink escape protection, bounded line reads, and `maxToolCalls` limits.
+  - **Coordinator & Routing Split (`src/agent/investigationCoordinator.ts`, `src/agent/graphWorkflows.ts`)**: Deterministic `search` (0 LLM calls via `HybridRetriever`), single-call grounded `explain` (1 model call), and multi-step `investigate` ADK/Direct trace workflows (`flagship_layer_trace` / `general_code_investigation`) with live trace streaming, `AbortSignal` cancellation, and `AgentCard` / `hive.investigate` integration.
 
 ## Existing Architecture
 ```text
 src/
-├── contracts/          # Typed Webview <-> Extension messages (incl. retrieval:* / navigation:*)
-├── config/             # Pure settings schema, defaults & normalization
+├── contracts/          # Typed Webview <-> Extension messages (retrieval:*, navigation:*, agent:*)
+├── config/             # Pure settings schema, defaults & normalization (incl. llm/agent settings)
 ├── logging/            # Structured logger, error types & sink abstraction
 ├── core/               # Pure domain services (HiveService, MessageRouter)
 ├── workspace/          # Workspace discovery, path normalization, filtering, watching, scheduling
@@ -42,6 +47,15 @@ src/
 │   ├── ripgrepSearcher.ts
 │   ├── sqliteCandidateRetriever.ts
 │   └── types.ts
+├── agent/              # Controlled ADK & direct model orchestration (zero vscode/DOM imports)
+│   ├── adkSidecarEntry.ts         # Isolated @google/adk@2.6.0 ESM sidecar -> dist/adk-sidecar.mjs
+│   ├── graphWorkflows.ts          # Workflow definitions & deterministic vs 1-call vs agent routing
+│   ├── hiveTools.ts               # 9 narrow Zod-validated HIVE tools & audit log
+│   ├── investigationCoordinator.ts# Orchestrator, execution state, streaming & AbortSignal cancellation
+│   ├── modelProviders.ts          # Ollama & Mock providers with text-JSON/NDJSON tool fallback
+│   ├── runtimeAdapters.ts         # AdkSidecarRuntimeAdapter & DirectModelRuntimeAdapter
+│   ├── toolPermissions.ts         # Path containment, sensitive/excluded & symlink boundary guards
+│   └── types.ts
 ├── extension/          # VS Code API adapters & source navigation
 │   ├── commands.ts
 │   ├── hiveViewProvider.ts
@@ -50,8 +64,16 @@ src/
 │   ├── vscodeSettings.ts
 │   └── vscodeWorkspaceWatcher.ts
 ├── extension.ts        # Thin VS Code activation/deactivation entry point
-└── webview/            # React 19 + Tailwind CSS sidebar UI (incl. clickable SearchCard)
+└── webview/            # React 19 + Tailwind CSS sidebar UI (SearchCard, AgentCard, etc.)
 ```
+
+## Phase 06 Evaluation (Flagship Trace: React CheckoutButton -> API -> Controller -> Service -> Repository)
+- **Scripted Multi-Layer Trace (`tests/agent/flagshipWorkflowAndBenchmark.test.ts`)**:
+  - `DirectModelRuntimeAdapter`: `status=completed`, `454ms`, `5/5` tools executed, `0` failed tools.
+  - `AdkSidecarRuntimeAdapter` (`dist/adk-sidecar.mjs`, `Workflow` + `LlmAgent`): `status=completed`, `509ms`, `5/5` tools executed, `0` failed tools, parent RSS delta `+1 MB`.
+- **Live Local Ollama (`qwen2.5-coder:3b`, 6-file full-stack checkout workspace)**:
+  - `Direct Ollama`: `status=completed`, `5227ms`, `4` tool calls, `7` deduplicated evidence items, `380`-char grounded answer.
+  - `ADK Sidecar + Ollama`: `status=completed`, `2128ms`, `3` tool calls, `5` deduplicated evidence items, `239`-char grounded answer.
 
 ## Retrieval Evaluation Results (Phase 04 Improvements & Quality Gate)
 
@@ -78,44 +100,41 @@ Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e
 - **Combined MRR / nDCG@5 / nDCG@10**: `1.000` / `0.988` / `0.988` (`natural_language` `R@5=1.000`, `MRR=1.000`; `architectural` `R@5=1.000`, `MRR=1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `6/6`
 
-### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 57 files, 26 queries)
-Measured after Phase 05 additions (`OracleMaxP@5 = 0.355`):
-- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`, up from `0.291` Strict P@5; `RetP@5` decreased from `0.544` under comparable conditions because Pass-1 unique-file diversity spreads top-5 across distinct files on single-file queries while `bodyMatchedTerms` boosts bystander Ripgrep matches, increasing the unique-returned denominator toward `5`)
-- **Recall@5 / Recall@10**: `0.932` / `0.966` (up from CI baseline `0.860`/`0.920`)
-- **MRR / nDCG@5 / nDCG@10**: `0.955` / `0.905` / `0.919` (natural-language `R@5`: `0.938`, `MRR`: `0.938`, `nDCG@5`: `0.861`; dependency `R@5`: `1.000`, `MRR`: `1.000`)
+### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 66 files, 26 queries)
+Measured after Phase 06 (`OracleMaxP@5 = 0.355`, `r23`/`r26` negative queries updated away from now-implemented Ollama/ADK terms):
+- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.441`)
+- **Recall@5 / Recall@10**: `0.932` / `0.943`
+- **MRR / nDCG@5 / nDCG@10**: `0.924` / `0.888` / `0.894`
 - **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
+- `src/agent/`: `adkSidecarEntry.ts`, `graphWorkflows.ts`, `hiveTools.ts`, `investigationCoordinator.ts`, `modelProviders.ts`, `runtimeAdapters.ts`, `toolPermissions.ts`, `types.ts`.
 - `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication (with fusion cap & `file_path` noise pruning), context assembly (`TokenEstimator` support), and formatting.
+- `tests/agent/`: `ensureSidecar.ts`, `toolPermissionsAndTools.test.ts`, `modelProvidersAndCoordinator.test.ts`, `flagshipWorkflowAndBenchmark.test.ts`.
 - `tests/retrieval/`: `hybridRetriever.test.ts`, `ripgrepReliability.test.ts`, `rankingAndContext.test.ts`, `evalMetrics.ts`, `evalDataset.ts`, `evaluation.test.ts`, `realRepoEvaluation.test.ts`, `independentBenchmark.test.ts`, and `externalRepoBenchmark.test.ts`.
 - `tests/fixtures/`: Controlled multi-project fixtures (`independent-benchmark/`) and pinned external OSS slices (`external-repos/` with `PROVENANCE.json` and `queries.json`).
 - `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest`.
-- `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep + WASM bundles in `dist/` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
-- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, platform assets, `.target`, POSIX executable bits, 8 command registrations, Webview HTML/CSP, bridge validation/search/navigation round-trips, `hive.searchCode`, and persisted SQLite restart.
+- `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep, WASM bundles, `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and `dist/adk-sidecar.mjs` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
+- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, platform assets, `.target`, POSIX executable bits, 9 command registrations, Webview HTML/CSP, bridge validation/search/navigation/agent round-trips, `hive.searchCode`, and persisted SQLite restart.
 
 ## Commands to Build and Test
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`25` test files, `87` tests).
-- `npm run build`: Build production extension bundle, Webview bundle, Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
-- `npm run verify:bundle`: Verify compiled `dist/extension.js`, WASM assets, `rg` binary, 8 commands, search & navigation round-trips, and SQLite persistence.
-
-## Phase 06 Prerequisite Readiness Audit (No Phase 06 Implemented)
-- **Retrieval & Navigation Foundations**: `HybridRetriever.retrieve(...)` returns typed `RetrievalResult` with `query`, `evidence`, `insufficientEvidence`, `totalTokens`, `durationMs`, and `formattedContext`, while `NavigationService` and `RetrievalEvidenceItem` (`rootId`, `rootName`, `startColumn`, `endColumn`) allow a future generator to attach click-to-source citations cleanly.
-- **Context Assembly**: `assembleContext(...)` enforces `maxTokens`, per-file diversity, subsumption deduplication, sensitive-file guards, and pluggable `TokenEstimator`.
-- **Extension & Bridge**: `MessageRouter` supports action injection (`scanActions`, `retrievalActions`, `navigationActions`) over validated `PROTOCOL_VERSION = 1` unions; Webview stays sandboxed behind `default-src 'none'` + nonce CSP without Node/network access.
-- **Configuration & Security**: `normalizeSettings` / `onDidChangeHiveSettings` handle validated settings; zero outbound network calls exist today. Remaining Phase 06 additions (intentionally out of scope now): `hive.llm.*` settings, streaming/abort bridge messages, system/history prompt token reservation, and Webview transport-error vs. transient-inference-error state separation.
+- `npm test`: Run Vitest suite (`28` test files, `95` tests).
+- `npm run build`: Build production extension bundle (`743.1 KB`), Webview bundle (`241.1 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 9 commands, search, navigation & agent round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
-- Retrieval uses deterministic lexical/structural signals (Ripgrep `--sort=path`, SQLite FTS5, Tree-sitter symbols, static relationships, and conservative domain concept hints) without vector embeddings or semantic re-ranking; abstract conceptual paraphrases without overlapping stems/hints can still miss or rank lower (`HIVE natural_language` `MRR = 0.938`).
-- `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; cross-target builds via `--target=<platform>-<arch>` fail fast unless target binaries are staged manually or built on native OS runners. Windows ARM64 and Linux ARM64 remain unverified.
+- Retrieval uses deterministic lexical/structural signals without vector embeddings or neural reranking (`HIVE natural_language` `MRR = 0.938`).
+- `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `verify-packaged-bundle.mjs` and Vitest exercise a mocked `vscode` API host; the interactive 20-point Desktop VS Code Extension Development Host (`F5`) checklist in `README.md` remains manual and pending before release sign-off.
-- Local LLM inference and grounded explanation (Ollama) remain deferred to **Phase 06**; agent orchestration (Google ADK) and local voice remain deferred to **Phase 07+**.
+- `retrievePreviousInvestigation` returns `available: false` in Phase 06 because persistent cross-session investigation memory belongs to Phase 07+.
+- Live Electron Desktop VS Code (`F5`) UI walkthrough for Search/Navigation/AgentCard remains manual and pending before release sign-off.
+- Local Ollama accuracy depends on the active local model tag (`qwen2.5-coder:3b` sometimes outputs schema-wrapped or NDJSON tool calls, mitigated by `tryExtractTextToolCalls` and budget termination).
 
 ## Next Phase
-- **Phase 06**: Local LLM inference & grounded explanation (Ollama integration consuming retrieval context and verified source references — scope to be defined at Phase 06 kickoff; **Phase 07+** covers Agent Orchestration & Local Voice).
+- **Phase 07+ — Persistent Investigation Memory & Local Voice**: Cross-session investigation persistence and local speech-to-text / voice companion.
 
 ## Outstanding Decisions
 - Confirm default local Ollama model recommendations and streaming bridge protocol for Phase 06.

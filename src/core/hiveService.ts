@@ -13,6 +13,7 @@ export interface WorkspaceSnapshotProvider {
 }
 
 export const PHASE_05_LABEL = "Phase 05 — VS Code Source Navigation";
+export const PHASE_06_LABEL = "Phase 06 — Google ADK & Agent Orchestration";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -64,10 +65,11 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   },
   {
     id: "reasoning",
-    name: "Evidence-Backed Reasoning",
-    phase: "Planned",
-    status: "planned",
-    description: "Local model integration (Ollama) and agent orchestration (Google ADK) for layered tracing.",
+    name: "Google ADK & Grounded Reasoning",
+    phase: "Phase 06",
+    status: "active",
+    description:
+      "Controlled Google ADK workflow sidecar, local Ollama provider, narrow HIVE tools, streaming traces, and cancellation.",
   },
   {
     id: "voice",
@@ -130,7 +132,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_05_LABEL,
+      phase: PHASE_06_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };

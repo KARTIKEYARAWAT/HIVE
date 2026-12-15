@@ -22,12 +22,14 @@ HIVE exists to:
 
 ## 2. Technology Decisions
 
-### Active Stack (Phase 05)
+### Active Stack (Phase 06)
 - **Phase 04 — Hybrid Retrieval & Basic RAG**: Implemented (`src/retrieval/`, Ripgrep + SQLite FTS5 + Tree-sitter symbols + cross-file relationships).
 - **Phase 05 — VS Code Source Navigation**: Implemented (`src/extension/navigationService.ts`, `hive.navigateToSymbol`, `hive.searchCode` QuickPick, clickable `SearchCard` evidence results).
+- **Phase 06 — Google ADK & Agent Orchestration**: Implemented via an isolated TypeScript ESM sidecar (`src/agent/adkSidecarEntry.ts` -> `dist/adk-sidecar.mjs` using `@google/adk@2.6.0` + `zod@4.6.7`), local `OllamaModelProvider`, narrow typed `HiveToolRegistry`, `InvestigationCoordinator`, `AgentCard`, and `hive.investigate`.
 - **VS Code Extension Host**: TypeScript (`strict: true`, ES2022 target, CJS bundle for VS Code).
 - **Webview UI**: React 19 + Tailwind CSS v3 (clean VS Code theme CSS variable integration).
-- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/<platform-arch>/rg(.exe)`).
+- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/<platform-arch>/rg(.exe)`).
+- **Agent Orchestration**: `@google/adk` (`2.6.0`) + `zod` (`4.6.7`) isolated inside `dist/adk-sidecar.mjs` (`ELECTRON_RUN_AS_NODE=1` / Node child process) communicating over strict stdio NDJSON with host tool permission checks.
 - **Syntax Parsing**: `web-tree-sitter` (`0.25.10` WASM runtime) + `@vscode/tree-sitter-wasm` (`0.3.1` prebuilt `.wasm` grammars).
 - **Local Storage**: `node-sqlite3-wasm` (`0.8.61` file-backed WASM SQLite with FTS5).
 - **Text Search**: `@vscode/ripgrep` (`1.18.0` bundling `ripgrep 15.0.0`).
@@ -36,8 +38,7 @@ HIVE exists to:
 - **CI**: GitHub Actions (`.github/workflows/ci.yml`).
 
 ### Planned Future Integrations (Do Not Introduce Prematurely)
-- **Phase 06 — Local LLM Inference & Grounded Explanation (Planned)**: Ollama
-- **Phase 07+ — Agent Orchestration & Local Voice (Planned)**: Google ADK and local speech-to-text / voice processing
+- **Phase 07+ — Persistent Investigation Memory & Local Voice (Planned)**: Local speech-to-text / voice companion and cross-session investigation memory.
 
 ---
 
@@ -56,13 +57,15 @@ Strict separation of responsibilities is mandatory:
 | **Persistent Storage** | `src/storage/` | `node-sqlite3-wasm`, Node `fs`/`crypto`/`path`, `contracts`, `logging`, `workspace`, `parser` | Versioned SQLite schema, migrations, prepared-statement repository, SHA-256 incremental indexing, cross-file resolution, backup/corruption recovery. Zero `vscode` or DOM imports. |
 | **Hybrid Retrieval** | `src/retrieval/` | Node `child_process`/`fs`/`path`, `contracts`, `logging`, `workspace`, `parser`, `storage` | Query normalization/classification, Ripgrep + FTS5 + symbol + relationship retrieval, ranking, deduplication, token-aware RAG context assembly. Zero `vscode` or DOM imports. |
 | **Navigation Service** | `src/extension/navigationService.ts` | `vscode`, Node `fs/promises`/`path`, `contracts`, `logging`, `storage`, `workspace` | Validated workspace-contained navigation, stable workspace root identifiers (`rootId`), sensitive-file and symlink boundary protection, live symbol revalidation, stale range clamping, and VS Code editor navigation adapters. |
-| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands (`hive.searchCode`, `hive.navigateToSymbol`, etc.), `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
-| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components (`WorkspaceCard`, `ScanSummaryCard`, clickable `SearchCard`) and `acquireVsCodeApi()` transport wrapper. |
+| **Agent Orchestration** | `src/agent/` | `@google/adk` (`adkSidecarEntry.ts` only), `zod`, Node `child_process`/`fs`/`path`, `contracts`, `logging`, `workspace`, `storage`, `retrieval` | Model providers (`Ollama`, `Mock`), isolated ADK sidecar & direct runtimes, 9 narrow permission-checked HIVE tools, graph workflows, `InvestigationCoordinator`, streaming trace steps, and cancellation. Zero `vscode` or DOM imports. |
+| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `agent`, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands (`hive.searchCode`, `hive.navigateToSymbol`, `hive.investigate`, etc.), `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
+| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components (`WorkspaceCard`, `ScanSummaryCard`, clickable `SearchCard`, `AgentCard`) and `acquireVsCodeApi()` transport wrapper. |
 
 ### Hard Boundary Rules
-1. `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
-2. `src/webview/` **must never import `vscode` or Node built-ins**.
-3. Cross-boundary communication between Extension Host and Webview must pass exclusively through `src/contracts/messages.ts` and be validated at runtime via `parseWebviewMessage` / `isExtensionMessage`.
+1. `src/agent/`, `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
+2. `@google/adk` must stay isolated inside `src/agent/adkSidecarEntry.ts` (`dist/adk-sidecar.mjs`) and must never be bundled into `dist/extension.js`.
+3. `src/webview/` **must never import `vscode` or Node built-ins**.
+4. Cross-boundary communication between Extension Host and Webview must pass exclusively through `src/contracts/messages.ts` and be validated at runtime via `parseWebviewMessage` / `isExtensionMessage`.
 
 ---
 

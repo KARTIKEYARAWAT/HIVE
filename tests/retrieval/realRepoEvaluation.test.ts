@@ -183,10 +183,10 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
     expectedPaths: ["src/retrieval/sqliteCandidateRetriever.ts", "src/storage/migrations.ts"],
   },
 
-  // Negative / unimplemented future-phase queries (4)
+  // Negative / unimplemented or non-existent feature queries (4)
   {
     id: "r23",
-    query: "Ollama streaming chat completion client",
+    query: "RedisClusterDistributedSessionLock",
     category: "negative",
     expectedPaths: [],
   },
@@ -204,7 +204,7 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
   },
   {
     id: "r26",
-    query: "GoogleADKMultiAgentPlannerTool",
+    query: "KubernetesHelmAutoscalerOperator",
     category: "negative",
     expectedPaths: [],
   },

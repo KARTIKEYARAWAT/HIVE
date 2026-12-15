@@ -120,6 +120,7 @@ describe("Ripgrep packaging diagnostics and process reliability", () => {
       scannerSettings: DEFAULT_SCANNER_SETTINGS,
       logger: createSilentLogger(),
       maxConcurrency: 2,
+      timeoutMs: 8000,
     });
 
     expect(out.diagnostics).toEqual([]);

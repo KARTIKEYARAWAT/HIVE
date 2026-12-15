@@ -1,9 +1,12 @@
 import {
   PROTOCOL_VERSION,
   parseWebviewMessage,
+  type AgentInvestigationState,
+  type AgentRuntimeKind,
   type BridgeCommandId,
   type DiagnosticEvent,
   type ExtensionToWebviewMessage,
+  type InvestigationMode,
   type NavigationOutcome,
   type NavigationSourceReference,
   type RetrievalSearchResponse,
@@ -38,6 +41,18 @@ export interface NavigationBridgeActions {
   openReference(reference: NavigationSourceReference): Promise<NavigationOutcome>;
 }
 
+export interface AgentBridgeActions {
+  investigate(
+    options: {
+      readonly query: string;
+      readonly mode?: InvestigationMode;
+      readonly runtime?: AgentRuntimeKind;
+    },
+    onUpdate: (state: AgentInvestigationState) => void
+  ): Promise<AgentInvestigationState>;
+  cancel(runId?: string): boolean;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -56,6 +71,7 @@ export class MessageRouter {
   private readonly scanActions: ScanBridgeActions | undefined;
   private readonly retrievalActions: RetrievalBridgeActions | undefined;
   private readonly navigationActions: NavigationBridgeActions | undefined;
+  private readonly agentActions: AgentBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -65,6 +81,7 @@ export class MessageRouter {
     scanActions?: ScanBridgeActions;
     retrievalActions?: RetrievalBridgeActions;
     navigationActions?: NavigationBridgeActions;
+    agentActions?: AgentBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
@@ -72,6 +89,7 @@ export class MessageRouter {
     this.scanActions = options.scanActions;
     this.retrievalActions = options.retrievalActions;
     this.navigationActions = options.navigationActions;
+    this.agentActions = options.agentActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -280,6 +298,54 @@ export class MessageRouter {
           `Executed command: ${message.payload.command}`
         );
         return;
+
+      case "agent:investigate": {
+        if (this.agentActions === undefined) {
+          await this.safePost(transport, {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: {
+              runId: `unavailable_${Date.now()}`,
+              query: message.payload.query,
+              mode: message.payload.mode ?? "investigate",
+              runtime: message.payload.runtime ?? "adk",
+              status: "failed",
+              workflowName: null,
+              modelText: "",
+              insufficientEvidence: true,
+              errorMessage: "Agent investigation runtime is not configured in the extension host.",
+              steps: [],
+              evidence: [],
+              durationMs: 0,
+            },
+          });
+          return;
+        }
+        const finalState = await this.agentActions.investigate(message.payload, (liveState) => {
+          void this.safePost(transport, {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: liveState,
+          });
+        });
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "agent:state",
+          payload: finalState,
+        });
+        return;
+      }
+
+      case "agent:cancel": {
+        const cancelled = this.agentActions?.cancel(message.payload?.runId) ?? false;
+        await this.sendDiagnosticEvent(
+          transport,
+          "info",
+          "extension",
+          cancelled ? "Investigation cancellation requested." : "No active investigation to cancel."
+        );
+        return;
+      }
     }
   }
 

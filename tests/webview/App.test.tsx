@@ -412,4 +412,86 @@ describe("HIVE Webview App", () => {
       }),
     });
   });
+
+  it("renders AgentCard, dispatches agent:investigate/agent:cancel, and navigates cited evidence", () => {
+    render(<App />);
+
+    const input = screen.getByLabelText("Investigation query");
+    fireEvent.change(input, { target: { value: "Trace CheckoutButton to OrderRepository" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "agent:investigate",
+      payload: { query: "Trace CheckoutButton to OrderRepository", mode: "investigate" },
+    });
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: {
+              runId: "inv_test_1",
+              query: "Trace CheckoutButton to OrderRepository",
+              mode: "investigate",
+              runtime: "adk",
+              status: "running",
+              workflowName: "flagship_layer_trace",
+              modelText: "Tracing layers...",
+              insufficientEvidence: false,
+              errorMessage: null,
+              steps: [
+                {
+                  id: "tc_1",
+                  kind: "tool",
+                  name: "searchWorkspace",
+                  status: "completed",
+                  summary: "2 matches",
+                  durationMs: 14,
+                },
+              ],
+              evidence: [
+                {
+                  rootId: "root-commerce",
+                  rootName: "commerce-app",
+                  relativePath: "frontend/CheckoutButton.tsx",
+                  startLine: 2,
+                  endLine: 6,
+                  symbolName: "CheckoutButton",
+                  method: "ripgrep",
+                  score: 1,
+                  rankingExplanation: "Exact match",
+                  snippet: "export function CheckoutButton() {}",
+                },
+              ],
+              durationMs: 25,
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByText(/searchWorkspace: 2 matches/)).toBeTruthy();
+    expect(screen.getByText("Tracing layers...")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "agent:cancel",
+      payload: { runId: "inv_test_1" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "frontend/CheckoutButton.tsx:L2" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: expect.objectContaining({
+        rootId: "root-commerce",
+        relativePath: "frontend/CheckoutButton.tsx",
+        startLine: 2,
+      }),
+    });
+  });
 });

@@ -1,6 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
+import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
+import { DEFAULT_LLM_SETTINGS } from "./config/settings.js";
 import { HiveService } from "./core/hiveService.js";
 import { MessageRouter } from "./core/messageRouter.js";
 import { createBridgeCommandExecutor, registerHiveCommands } from "./extension/commands.js";
@@ -154,6 +156,40 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  const investigationCoordinator = new InvestigationCoordinator({
+    retriever,
+    getRoots: getVscodeWorkspaceRoots,
+    getScannerSettings: () => hiveService.getSettings().scanner,
+    getLlmSettings: () => hiveService.getSettings().llm ?? DEFAULT_LLM_SETTINGS,
+    getRepository: () => repository,
+    getSelectedCode: async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.selection.isEmpty) {
+        return null;
+      }
+      const fsPath = editor.document.uri.fsPath;
+      const root = getVscodeWorkspaceRoots().find((candidate) => {
+        const rel = path.relative(candidate.rootPath, fsPath);
+        return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+      });
+      if (!root) {
+        return null;
+      }
+      const relativePath = path.relative(root.rootPath, fsPath).replace(/\\/g, "/");
+      return {
+        rootId: root.id,
+        rootName: root.name,
+        relativePath,
+        startLine: editor.selection.start.line + 1,
+        endLine: editor.selection.end.line + 1,
+        selectedText: editor.document.getText(editor.selection).slice(0, 4000),
+      };
+    },
+    openSourceLocation: (reference) => navigationService.navigateToReference(reference),
+    baseDistDir: distDir,
+    logger,
+  });
+
   const commandExecutor = createBridgeCommandExecutor({
     outputChannel,
     logger,
@@ -202,6 +238,15 @@ export function activate(context: vscode.ExtensionContext): void {
     navigationActions: {
       openReference: (reference) => navigationService.navigateToReference(reference),
     },
+    agentActions: {
+      investigate: (opts, onUpdate) =>
+        investigationCoordinator.investigate({
+          ...opts,
+          allowNavigation: false,
+          onStateUpdate: onUpdate,
+        }),
+      cancel: (runId) => investigationCoordinator.cancelActiveRun(runId),
+    },
     logger,
   });
 
@@ -222,6 +267,7 @@ export function activate(context: vscode.ExtensionContext): void {
     scanScheduler,
     retriever,
     navigationService,
+    investigationCoordinator,
     outputChannel,
     logger,
   });
@@ -232,6 +278,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     disposed = true;
+    investigationCoordinator.dispose();
     scanScheduler.cancelActiveScan();
     persistentIndexer?.requestShutdown();
     await persistentIndexer?.waitForIdle();
@@ -248,7 +295,11 @@ export function activate(context: vscode.ExtensionContext): void {
       void scanScheduler.scheduleScan("settings-changed");
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      logger.info("Workspace folders changed; scheduling workspace scan");
+      logger.info("Workspace folders changed; refreshing snapshot and scheduling workspace scan", {
+        workspaceName: vscode.workspace.name ?? null,
+        folderCount: vscode.workspace.workspaceFolders?.length ?? 0,
+      });
+      void viewProviderRef.current?.refresh();
       void scanScheduler.scheduleScan("workspace-folders-changed");
     }),
     {
@@ -261,10 +312,23 @@ export function activate(context: vscode.ExtensionContext): void {
   // Trigger non-blocking initial workspace discovery after activation completes.
   void scanScheduler.scheduleScan("activation");
 
+  const safeLaunchFlags = process.argv.filter(
+    (arg) => arg.startsWith("--extensionDevelopmentPath") || arg.startsWith("--user-data-dir")
+  );
   logger.info("HIVE extension activated", {
     version: extensionVersion,
     logLevel: initialSettings.logLevel,
     sqliteReady: persistentIndexer !== undefined,
+    appName: vscode.env?.appName ?? "vscode",
+    extensionUri: context.extensionUri.toString(),
+    extensionPath: context.extensionUri.fsPath,
+    workspaceName: vscode.workspace.name ?? null,
+    workspaceFile: vscode.workspace.workspaceFile?.toString() ?? null,
+    workspaceFolders: (vscode.workspace.workspaceFolders ?? []).map((f) => ({
+      name: f.name,
+      scheme: f.uri.scheme,
+    })),
+    launchFlags: safeLaunchFlags,
   });
 }
 

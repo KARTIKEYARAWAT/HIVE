@@ -2,15 +2,18 @@ import { useCallback, useEffect, useState, type JSX } from "react";
 import {
   PROTOCOL_VERSION,
   isExtensionMessage,
+  type AgentInvestigationState,
   type BridgeCommandId,
   type DiagnosticEvent,
   type HiveSettings,
+  type InvestigationMode,
   type NavigationOutcome,
   type NavigationSourceReference,
   type PlannedCapability,
   type RetrievalSearchResponse,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
+import { AgentCard } from "./components/AgentCard.js";
 import { CapabilitiesList } from "./components/CapabilitiesList.js";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
 import { Header, type ConnectionState } from "./components/Header.js";
@@ -30,6 +33,7 @@ export function App(): JSX.Element {
   const [liveProgress, setLiveProgress] = useState<LiveScanProgress | null>(null);
   const [searchResult, setSearchResult] = useState<RetrievalSearchResponse | null>(null);
   const [navigationOutcome, setNavigationOutcome] = useState<NavigationOutcome | null>(null);
+  const [agentState, setAgentState] = useState<AgentInvestigationState | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [lastPingLatency, setLastPingLatency] = useState<string | null>(null);
@@ -69,6 +73,10 @@ export function App(): JSX.Element {
 
         case "navigation:result":
           setNavigationOutcome(data.payload);
+          return;
+
+        case "agent:state":
+          setAgentState(data.payload);
           return;
 
         case "diagnostics:pong": {
@@ -144,6 +152,22 @@ export function App(): JSX.Element {
     });
   }, []);
 
+  const handleInvestigate = useCallback((query: string, mode: InvestigationMode) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "agent:investigate",
+      payload: { query, mode },
+    });
+  }, []);
+
+  const handleCancelInvestigation = useCallback((runId?: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "agent:cancel",
+      ...(runId !== undefined ? { payload: { runId } } : {}),
+    });
+  }, []);
+
   const handlePing = useCallback(() => {
     sendToExtension({
       protocolVersion: PROTOCOL_VERSION,
@@ -186,6 +210,13 @@ export function App(): JSX.Element {
         isSearching={isSearching}
         navigationOutcome={navigationOutcome}
         onSearch={handleSearch}
+        onNavigate={handleNavigate}
+      />
+
+      <AgentCard
+        state={agentState}
+        onInvestigate={handleInvestigate}
+        onCancel={handleCancelInvestigation}
         onNavigate={handleNavigate}
       />
 

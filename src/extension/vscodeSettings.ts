@@ -20,6 +20,15 @@ export function readVscodeHiveSettings(): HiveSettings {
       concurrency: config.get<unknown>("scanner.concurrency"),
       debounceMs: config.get<unknown>("scanner.debounceMs"),
     },
+    llm: {
+      provider: config.get<unknown>("llm.provider"),
+      endpoint: config.get<unknown>("llm.endpoint"),
+      model: config.get<unknown>("llm.model"),
+      runtime: config.get<unknown>("agent.runtime"),
+      maxSteps: config.get<unknown>("agent.maxSteps"),
+      maxToolCalls: config.get<unknown>("agent.maxToolCalls"),
+      requestTimeoutMs: config.get<unknown>("llm.requestTimeoutMs"),
+    },
   });
 }
 

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import type { InvestigationCoordinator } from "../agent/investigationCoordinator.js";
 import type { BridgeCommandId } from "../contracts/messages.js";
 import type { CommandExecutor } from "../core/messageRouter.js";
 import type { Logger } from "../logging/logger.js";
@@ -17,6 +18,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly scanScheduler: ScanScheduler;
   readonly retriever?: HybridRetriever;
   readonly navigationService?: NavigationService;
+  readonly investigationCoordinator?: InvestigationCoordinator;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -199,5 +201,58 @@ export function registerHiveCommands(
       return;
     }
     await deps.navigationService.navigateToSymbol(query);
+  });
+
+  register("hive.investigate", async () => {
+    if (deps.investigationCoordinator === undefined) {
+      logger.warn("Executed hive.investigate without configured InvestigationCoordinator");
+      return;
+    }
+    const query =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Ask HIVE to explain a symbol or trace a flow across layers",
+            placeHolder: "e.g. Trace CheckoutButton -> api -> controller -> service -> repository",
+          })
+        : undefined;
+    if (query === undefined || query.trim() === "") {
+      return;
+    }
+
+    const controller = new AbortController();
+    const runInvestigation = () =>
+      deps.investigationCoordinator!.investigate({
+        query,
+        mode: "investigate",
+        signal: controller.signal,
+      });
+
+    const outcome =
+      typeof vscode.window.withProgress === "function"
+        ? await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Window,
+              title: "HIVE: Investigating codebase",
+              cancellable: true,
+            },
+            async (_progress, token) => {
+              const sub = token.onCancellationRequested(() => controller.abort());
+              try {
+                return await runInvestigation();
+              } finally {
+                sub.dispose();
+              }
+            }
+          )
+        : await runInvestigation();
+
+    deps.outputChannel.appendLine(`[HIVE Investigation] (${outcome.status}) ${outcome.query}`);
+    if (outcome.modelText.trim() !== "") {
+      deps.outputChannel.appendLine(outcome.modelText);
+    }
+    if (outcome.errorMessage) {
+      deps.outputChannel.appendLine(`[Error] ${outcome.errorMessage}`);
+    }
+    deps.outputChannel.show(true);
   });
 }
