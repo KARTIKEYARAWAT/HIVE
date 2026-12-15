@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvestigationCoordinator } from "../../src/agent/investigationCoordinator.js";
 import type { ModelProviderAdapter, ModelStreamChunk } from "../../src/agent/types.js";
 import { DEFAULT_LLM_SETTINGS, DEFAULT_SCANNER_SETTINGS } from "../../src/config/settings.js";
@@ -618,6 +618,188 @@ describe("ConversationManager concurrency and persistence race hardening", () =>
     } finally {
       h.manager.dispose();
       h.connection.close();
+    }
+  });
+
+  it("handles an already-aborted external AbortSignal without invoking coordinator and persists cancellation", async () => {
+    const h = await setupDeferredRaceHarness();
+    try {
+      const created = await h.manager.createNewSession("Pre-aborted Signal");
+      const sessionId = created.session.sessionId;
+
+      const extController = new AbortController();
+      extController.abort();
+      const addSpy = vi.spyOn(extController.signal, "addEventListener");
+
+      const result = await h.manager.sendMessage({
+        query: "pre-cancelled prompt",
+        sessionId,
+        signal: extController.signal,
+      });
+
+      expect(h.pendingCalls).toHaveLength(0);
+      expect(addSpy).not.toHaveBeenCalled();
+      expect(result.session.isRunning).toBe(false);
+      expect(result.session.lastInvestigationStatus).toBe("cancelled");
+      expect(result.session.messages).toHaveLength(2);
+      expect(result.session.messages[0]?.status).toBe("completed");
+      expect(result.session.messages[0]?.content).toBe("pre-cancelled prompt");
+      expect(result.session.messages[1]?.status).toBe("cancelled");
+      expect(result.session.messages[1]?.errorMessage).toBe("Conversation turn cancelled.");
+
+      const persisted = h.store.getSession(sessionId);
+      expect(persisted?.messages).toHaveLength(2);
+      expect(persisted?.messages[1]?.status).toBe("cancelled");
+      expect(persisted?.lastInvestigationStatus).toBe("cancelled");
+    } finally {
+      h.manager.dispose();
+      h.connection.close();
+    }
+  });
+
+  it("cancels cleanly and removes the abort listener when aborted while active-editor context is pending", async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-conv-ctx-abort-"));
+    tempDirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, "ctx-abort.sqlite");
+    const logger = createLogger("conv-ctx-abort", { write: () => undefined }, "warn");
+    const connection = openManagedSqliteDatabase({ dbPath, logger });
+    const store = new SqliteConversationStore(connection);
+    const investigateSpy = vi.fn();
+    const ctxDeferred = createDeferred<ActiveEditorContextSummary | null>();
+    let stallContext = false;
+
+    const manager = new ConversationManager({
+      coordinator: {
+        investigate: investigateSpy,
+        cancelActiveRun: () => true,
+        dispose: () => undefined,
+      } as unknown as InvestigationCoordinator,
+      store,
+      getWorkspaceInfo: () => ({ workspaceId: "root-conv-1", workspaceName: "commerce" }),
+      getDefaultPersonality: () => ({ mode: "senior_developer", humourLevel: "low" }),
+      getActiveEditorContext: () => (stallContext ? ctxDeferred.promise : Promise.resolve(null)),
+      logger,
+    });
+
+    try {
+      const created = await manager.createNewSession("Pending Context Abort");
+      const sessionId = created.session.sessionId;
+      const extController = new AbortController();
+      const removeSpy = vi.spyOn(extController.signal, "removeEventListener");
+
+      stallContext = true;
+      const sendPromise = manager.sendMessage({
+        query: "explain active symbol while context loads",
+        sessionId,
+        signal: extController.signal,
+      });
+
+      // Abort while getActiveEditorContext() is still unresolved
+      extController.abort();
+      stallContext = false;
+      ctxDeferred.resolve({
+        rootId: "root-conv-1",
+        rootName: "commerce",
+        relativePath: "src/checkoutService.ts",
+        cursorLine: 4,
+        currentSymbol: null,
+        selectedCode: null,
+      });
+
+      const outcome = await sendPromise;
+      expect(investigateSpy).not.toHaveBeenCalled();
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+      expect(outcome.session.isRunning).toBe(false);
+      expect(outcome.session.lastInvestigationStatus).toBe("cancelled");
+      expect(outcome.session.messages).toHaveLength(2);
+      expect(outcome.session.messages[1]?.status).toBe("cancelled");
+
+      const persisted = store.getSession(sessionId);
+      expect(persisted?.messages).toHaveLength(2);
+      expect(persisted?.messages[1]?.status).toBe("cancelled");
+    } finally {
+      manager.dispose();
+      connection.close();
+    }
+  });
+
+  it("prevents a pending-context cancelled request from mutating a newly switched session", async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-conv-ctx-switch-"));
+    tempDirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, "ctx-switch.sqlite");
+    const logger = createLogger("conv-ctx-switch", { write: () => undefined }, "warn");
+    const connection = openManagedSqliteDatabase({ dbPath, logger });
+    const store = new SqliteConversationStore(connection);
+    const investigateSpy = vi.fn(async () =>
+      makeCompletedState("prompt in S2", "Answer inside S2 only.")
+    );
+    const ctxDeferred1 = createDeferred<ActiveEditorContextSummary | null>();
+    let stallFirstSend = false;
+
+    const manager = new ConversationManager({
+      coordinator: {
+        investigate: investigateSpy,
+        cancelActiveRun: () => true,
+        dispose: () => undefined,
+      } as unknown as InvestigationCoordinator,
+      store,
+      getWorkspaceInfo: () => ({ workspaceId: "root-conv-1", workspaceName: "commerce" }),
+      getDefaultPersonality: () => ({ mode: "senior_developer", humourLevel: "low" }),
+      getActiveEditorContext: () => {
+        if (stallFirstSend) {
+          stallFirstSend = false;
+          return ctxDeferred1.promise;
+        }
+        return Promise.resolve(null);
+      },
+      logger,
+    });
+
+    try {
+      const s1Snap = await manager.createNewSession("Session One");
+      const s2Snap = await manager.createNewSession("Session Two");
+      const s1Id = s1Snap.session.sessionId;
+      const s2Id = s2Snap.session.sessionId;
+
+      await manager.switchSession(s1Id);
+      const extController = new AbortController();
+      const removeSpy = vi.spyOn(extController.signal, "removeEventListener");
+
+      // S1 starts and stalls in getActiveEditorContext()
+      stallFirstSend = true;
+      const s1Promise = manager.sendMessage({
+        query: "prompt in S1",
+        sessionId: s1Id,
+        signal: extController.signal,
+      });
+
+      // Switch to S2 while S1 context is still pending, then send in S2
+      await manager.switchSession(s2Id);
+      const s2Result = await manager.sendMessage({
+        query: "prompt in S2",
+        sessionId: s2Id,
+      });
+      expect(s2Result.session.sessionId).toBe(s2Id);
+      expect(s2Result.session.messages[1]?.content).toBe("Answer inside S2 only.");
+
+      // Now abort and unblock S1's old context promise
+      extController.abort();
+      ctxDeferred1.resolve(null);
+      await s1Promise;
+
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+      expect(investigateSpy).toHaveBeenCalledTimes(1);
+
+      const finalSnap = await manager.getSnapshot();
+      expect(finalSnap.session.sessionId).toBe(s2Id);
+      expect(finalSnap.session.messages).toHaveLength(2);
+      expect(finalSnap.session.messages[1]?.content).toBe("Answer inside S2 only.");
+      expect(finalSnap.session.isRunning).toBe(false);
+    } finally {
+      manager.dispose();
+      connection.close();
     }
   });
 });
