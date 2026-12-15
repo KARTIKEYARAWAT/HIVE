@@ -23,6 +23,7 @@ export function readVscodeHiveSettings(): HiveSettings {
     llm: {
       provider: config.get<unknown>("llm.provider"),
       endpoint: config.get<unknown>("llm.endpoint"),
+      allowRemoteEndpoint: config.get<unknown>("llm.allowRemoteEndpoint"),
       model: config.get<unknown>("llm.model"),
       runtime: config.get<unknown>("agent.runtime"),
       maxSteps: config.get<unknown>("agent.maxSteps"),

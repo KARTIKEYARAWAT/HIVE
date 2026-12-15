@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { z } from "zod";
 import type { RetrievalEvidenceItem } from "../contracts/messages.js";
@@ -17,54 +18,70 @@ function zodObjectToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   return z.toJSONSchema(schema) as Record<string, unknown>;
 }
 
-const searchWorkspaceSchema = z.object({
-  query: z.string().min(1).max(400).describe("Symbol name, path fragment, or feature question"),
-  maxResults: z.number().int().min(1).max(8).optional().describe("Maximum snippets to return (1-8)"),
-});
+const searchWorkspaceSchema = z
+  .object({
+    query: z.string().min(1).max(400).describe("Symbol name, path fragment, or feature question"),
+    maxResults: z.number().int().min(1).max(8).optional().describe("Maximum snippets to return (1-8)"),
+  })
+  .strict();
 
-const searchSymbolSchema = z.object({
-  symbolName: z.string().min(1).max(200).describe("Function, class, method, or interface name"),
-  limit: z.number().int().min(1).max(15).optional().describe("Maximum matches to return (1-15)"),
-});
+const searchSymbolSchema = z
+  .object({
+    symbolName: z.string().min(1).max(200).describe("Function, class, method, or interface name"),
+    limit: z.number().int().min(1).max(15).optional().describe("Maximum matches to return (1-15)"),
+  })
+  .strict();
 
-const retrieveSnippetSchema = z.object({
-  relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
-  startLine: z.number().int().min(1).describe("1-based start line number"),
-  endLine: z.number().int().min(1).describe("1-based inclusive end line number"),
-  rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
-});
+const retrieveSnippetSchema = z
+  .object({
+    relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
+    startLine: z.number().int().min(1).describe("1-based start line number"),
+    endLine: z.number().int().min(1).describe("1-based inclusive end line number"),
+    rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
+  })
+  .strict();
 
-const getFileContentsSchema = z.object({
-  relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
-  startLine: z.number().int().min(1).optional().describe("1-based start line (default 1)"),
-  maxLines: z.number().int().min(1).max(120).optional().describe("Max lines to return (default 80)"),
-  rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
-});
+const getFileContentsSchema = z
+  .object({
+    relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
+    startLine: z.number().int().min(1).optional().describe("1-based start line (default 1)"),
+    maxLines: z.number().int().min(1).max(120).optional().describe("Max lines to return (default 80)"),
+    rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
+  })
+  .strict();
 
-const getSelectedCodeSchema = z.object({});
+const getSelectedCodeSchema = z.object({}).strict();
 
-const findUsagesSchema = z.object({
-  symbolName: z.string().min(1).max(200).describe("Symbol name to find references/usages for"),
-  relativePath: z.string().max(1024).optional().describe("Optional defining file path to prioritize"),
-});
+const findUsagesSchema = z
+  .object({
+    symbolName: z.string().min(1).max(200).describe("Symbol name to find references/usages for"),
+    relativePath: z.string().max(1024).optional().describe("Optional defining file path to prioritize"),
+  })
+  .strict();
 
-const retrieveImportsSchema = z.object({
-  relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
-  rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
-});
+const retrieveImportsSchema = z
+  .object({
+    relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
+    rootId: z.string().max(512).optional().describe("Optional stable workspace rootId"),
+  })
+  .strict();
 
-const openSourceLocationSchema = z.object({
-  relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
-  startLine: z.number().int().min(1).describe("1-based line number"),
-  endLine: z.number().int().min(1).optional(),
-  startColumn: z.number().int().min(1).optional(),
-  symbolName: z.string().max(200).optional(),
-  rootId: z.string().max(512).optional(),
-});
+const openSourceLocationSchema = z
+  .object({
+    relativePath: z.string().min(1).max(1024).describe("Workspace-relative file path"),
+    startLine: z.number().int().min(1).describe("1-based line number"),
+    endLine: z.number().int().min(1).optional(),
+    startColumn: z.number().int().min(1).optional(),
+    symbolName: z.string().max(200).optional(),
+    rootId: z.string().max(512).optional(),
+  })
+  .strict();
 
-const retrievePreviousInvestigationSchema = z.object({
-  query: z.string().min(1).max(300).describe("Topic of previous investigation if available"),
-});
+const retrievePreviousInvestigationSchema = z
+  .object({
+    query: z.string().min(1).max(300).describe("Topic of previous investigation if available"),
+  })
+  .strict();
 
 function summarizeArgs(args: Record<string, unknown>): string {
   const entries = Object.entries(args)
@@ -209,6 +226,7 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
       const denied =
         resolved.code === "SENSITIVE_FILE" ||
         resolved.code === "EXCLUDED_FILE" ||
+        resolved.code === "OVERSIZED_FILE" ||
         resolved.code === "INVALID_PATH" ||
         resolved.code === "SYMLINK_ESCAPE";
       return {
@@ -218,7 +236,52 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
       };
     }
 
-    const buffer = await fs.readFile(resolved.absolutePath);
+    const maxBytes = deps.getScannerSettings().maxFileSizeKb * 1024;
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = await fs.open(resolved.realPath, openFlags);
+    let buffer: Buffer;
+    try {
+      const fdStat = await handle.stat();
+      if (!fdStat.isFile()) {
+        return {
+          ok: false,
+          denied: true,
+          data: { error: `Target "${resolved.relativePath}" is not a regular file.` },
+        };
+      }
+      if (
+        (resolved.ino > 0 && Number(fdStat.ino) !== resolved.ino) ||
+        (resolved.dev > 0 && Number(fdStat.dev) !== resolved.dev)
+      ) {
+        return {
+          ok: false,
+          denied: true,
+          data: { error: `Access denied: "${resolved.relativePath}" changed unexpectedly during open.` },
+        };
+      }
+      if (fdStat.size > maxBytes) {
+        return {
+          ok: false,
+          denied: true,
+          data: {
+            error: `Access denied: "${resolved.relativePath}" (${fdStat.size} bytes) exceeds maxFileSizeKb.`,
+            code: "OVERSIZED_FILE",
+          },
+        };
+      }
+      const chunk = Buffer.allocUnsafe(fdStat.size);
+      let totalRead = 0;
+      while (totalRead < fdStat.size) {
+        const { bytesRead } = await handle.read(chunk, totalRead, fdStat.size - totalRead, totalRead);
+        if (bytesRead === 0) {
+          break;
+        }
+        totalRead += bytesRead;
+      }
+      buffer = chunk.subarray(0, totalRead);
+    } finally {
+      await handle.close();
+    }
     if (containsBinaryBytes(buffer.subarray(0, 4096))) {
       return {
         ok: false,
@@ -590,16 +653,21 @@ export class HiveToolRegistry {
       });
       return result;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const errCode =
+        error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
+          ? error.code
+          : "TOOL_ERROR";
+      const safeMsg = rawMsg.replace(/[a-zA-Z]:\\[^\s'"]+|\/(?:Users|home|etc|var|tmp)\/[^\s'"]+/g, "[redacted-path]");
       this.auditLog.push({
         toolName,
         argsSummary,
         ok: false,
         deniedByPermission: false,
         durationMs: Math.max(0, Date.now() - started),
-        errorMessage: msg,
+        errorMessage: `${errCode}: ${safeMsg}`,
       });
-      return { ok: false, data: { error: `Tool "${toolName}" failed: ${msg}` } };
+      return { ok: false, data: { error: `Tool "${toolName}" failed (${errCode}): ${safeMsg}` } };
     }
   }
 }

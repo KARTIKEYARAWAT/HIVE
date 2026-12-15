@@ -199,6 +199,7 @@ export type SidecarInboundCommand =
         | {
             readonly provider: "ollama";
             readonly endpoint: string;
+            readonly allowRemoteEndpoint?: boolean;
             readonly model: string;
             readonly timeoutMs: number;
           }

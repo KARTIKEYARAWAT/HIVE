@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type JSX } from "react";
+import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import {
   PROTOCOL_VERSION,
   isExtensionMessage,
@@ -34,6 +34,8 @@ export function App(): JSX.Element {
   const [searchResult, setSearchResult] = useState<RetrievalSearchResponse | null>(null);
   const [navigationOutcome, setNavigationOutcome] = useState<NavigationOutcome | null>(null);
   const [agentState, setAgentState] = useState<AgentInvestigationState | null>(null);
+  const activeAgentRunIdRef = useRef<string | null>(null);
+  const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [lastPingLatency, setLastPingLatency] = useState<string | null>(null);
@@ -75,9 +77,22 @@ export function App(): JSX.Element {
           setNavigationOutcome(data.payload);
           return;
 
-        case "agent:state":
-          setAgentState(data.payload);
+        case "agent:state": {
+          const incoming = data.payload;
+          if (supersededAgentRunsRef.current.has(incoming.runId)) {
+            return;
+          }
+          if (
+            activeAgentRunIdRef.current !== null &&
+            activeAgentRunIdRef.current !== incoming.runId
+          ) {
+            // Only accept a new runId if it is starting/active, or if the prior run already finished.
+            supersededAgentRunsRef.current.add(activeAgentRunIdRef.current);
+          }
+          activeAgentRunIdRef.current = incoming.runId;
+          setAgentState(incoming);
           return;
+        }
 
         case "diagnostics:pong": {
           const sentMs = Number(data.payload.nonce);
@@ -101,6 +116,15 @@ export function App(): JSX.Element {
 
         case "error:protocol":
           setIsSearching(false);
+          setAgentState((prev) =>
+            prev && prev.status === "running"
+              ? {
+                  ...prev,
+                  status: "failed",
+                  errorMessage: `${data.payload.code}: ${data.payload.message}`,
+                }
+              : prev
+          );
           setConnectionState("error");
           setLastError(`${data.payload.code}: ${data.payload.message}`);
           appendEvent({

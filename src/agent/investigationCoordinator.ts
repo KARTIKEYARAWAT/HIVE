@@ -63,7 +63,6 @@ function deduplicateEvidence(items: readonly RetrievalEvidenceItem[]): readonly 
 export class InvestigationCoordinator {
   private readonly deps: InvestigationCoordinatorDeps;
   private readonly logger: Logger;
-  private readonly toolRegistry = new HiveToolRegistry();
   private activeRun: { readonly runId: string; readonly controller: AbortController } | null = null;
   private latestState: AgentInvestigationState | null = null;
   private runSequence = 0;
@@ -105,6 +104,7 @@ export class InvestigationCoordinator {
     }
     return new OllamaModelProvider({
       endpoint: llmSettings.endpoint,
+      allowRemoteEndpoint: llmSettings.allowRemoteEndpoint === true,
       model: llmSettings.model,
       timeoutMs: llmSettings.requestTimeoutMs,
     });
@@ -149,9 +149,11 @@ export class InvestigationCoordinator {
     this.cancelActiveRun();
 
     this.runSequence += 1;
-    const runId = `inv_${Date.now()}_${this.runSequence}`;
+    const runSeq = this.runSequence;
+    const runId = `inv_${Date.now()}_${runSeq}`;
     const controller = new AbortController();
     this.activeRun = { runId, controller };
+    const isSuperseded = (): boolean => this.runSequence !== runSeq;
 
     const onExternalAbort = (): void => controller.abort();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
@@ -183,10 +185,20 @@ export class InvestigationCoordinator {
         evidence: deduplicateEvidence(collectedEvidence),
         durationMs: Math.max(0, Date.now() - startedMs),
       };
-      this.latestState = state;
-      options.onStateUpdate?.(state);
+      if (!isSuperseded()) {
+        this.latestState = state;
+        options.onStateUpdate?.(state);
+      }
       return state;
     };
+
+    if (trimmedQuery.length === 0) {
+      return publish({
+        status: "failed",
+        insufficientEvidence: true,
+        errorMessage: "Investigation query cannot be empty.",
+      });
+    }
 
     try {
       steps.push({
@@ -367,7 +379,8 @@ export class InvestigationCoordinator {
         allowNavigation: options.allowNavigation ?? false,
         maxToolCallsPerRun: llmSettings.maxToolCalls,
       };
-      this.toolRegistry.resetRunCounters();
+      // Per-run isolated registry avoids shared mutable call counts/audit logs across concurrent or superseded runs.
+      const runToolRegistry = new HiveToolRegistry();
       const toolDeps: ToolExecutionDeps = {
         retriever: this.deps.retriever,
         getRoots: this.deps.getRoots,
@@ -384,8 +397,7 @@ export class InvestigationCoordinator {
           publish({});
         },
       };
-
-      const declarations = this.toolRegistry.getDeclarations();
+      const declarations = runToolRegistry.getDeclarations();
       const runtimeAdapter = this.createRuntimeAdapter(resolvedRuntime, llmSettings);
       let accumulatedText = "";
 
@@ -400,7 +412,7 @@ export class InvestigationCoordinator {
           temperature: 0.1,
           signal: controller.signal,
         },
-        (toolName, args, signal) => this.toolRegistry.executeTool(toolName, args, toolDeps, signal),
+        (toolName, args, signal) => runToolRegistry.executeTool(toolName, args, toolDeps, signal),
         declarations
       )) {
         if (event.type === "workflow_stage") {

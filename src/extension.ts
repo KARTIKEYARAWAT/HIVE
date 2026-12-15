@@ -292,6 +292,7 @@ export function activate(context: vscode.ExtensionContext): void {
     registerVscodeWorkspaceWatcher(watchCoordinator, logger),
     onDidChangeHiveSettings((updatedSettings) => {
       hiveService.updateSettings(updatedSettings);
+      void viewProviderRef.current?.refresh();
       void scanScheduler.scheduleScan("settings-changed");
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {

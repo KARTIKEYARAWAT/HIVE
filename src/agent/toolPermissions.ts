@@ -26,6 +26,10 @@ export type PermittedFileResolution =
       readonly root: WorkspaceRoot;
       readonly relativePath: string;
       readonly absolutePath: string;
+      readonly realPath: string;
+      readonly sizeBytes: number;
+      readonly dev: number;
+      readonly ino: number;
     }
   | {
       readonly ok: false;
@@ -34,6 +38,7 @@ export type PermittedFileResolution =
         | "INVALID_PATH"
         | "SENSITIVE_FILE"
         | "EXCLUDED_FILE"
+        | "OVERSIZED_FILE"
         | "UNKNOWN_ROOT"
         | "AMBIGUOUS_ROOT"
         | "SYMLINK_ESCAPE"
@@ -198,7 +203,15 @@ export async function resolvePermittedWorkspaceFile(options: {
     };
   }
 
-  const found: Array<{ root: WorkspaceRoot; absolutePath: string }> = [];
+  const found: Array<{
+    root: WorkspaceRoot;
+    absolutePath: string;
+    realPath: string;
+    sizeBytes: number;
+    dev: number;
+    ino: number;
+  }> = [];
+  const maxBytes = options.scannerSettings.maxFileSizeKb * 1024;
   for (const root of candidateRoots) {
     const targetPath = path.resolve(root.rootPath, ...relativePath.split("/"));
     if (!isPathInsideRoot(targetPath, root.rootPath)) {
@@ -222,8 +235,45 @@ export async function resolvePermittedWorkspaceFile(options: {
           reason: `Access denied: "${relativePath}" resolves outside workspace root "${root.name}" via symlink.`,
         };
       }
+      const canonicalRel = toPosixPath(path.relative(normalizeFsPath(realRoot), normalizeFsPath(realTarget)));
+      if (!isSafeToolRelativePath(canonicalRel) || isSensitiveRelativePath(canonicalRel)) {
+        return {
+          ok: false,
+          code: "SENSITIVE_FILE",
+          reason: `Access denied: "${relativePath}" resolves to a restricted or sensitive target.`,
+        };
+      }
+      const canonicalSegments = canonicalRel.split("/");
+      for (let i = 0; i < canonicalSegments.length - 1; i += 1) {
+        if (
+          !filter.shouldDescendDirectory(
+            canonicalSegments[i]!,
+            canonicalSegments.slice(0, i + 1).join("/")
+          )
+        ) {
+          return {
+            ok: false,
+            code: "EXCLUDED_FILE",
+            reason: `Access denied: "${relativePath}" resolves inside an excluded directory.`,
+          };
+        }
+      }
+      if (filter.evaluateFileSize(stat.size) !== null || stat.size > maxBytes) {
+        return {
+          ok: false,
+          code: "OVERSIZED_FILE",
+          reason: `Access denied: "${relativePath}" (${stat.size} bytes) exceeds maxFileSizeKb (${options.scannerSettings.maxFileSizeKb} KB).`,
+        };
+      }
       if (stat.isFile()) {
-        found.push({ root, absolutePath: targetPath });
+        found.push({
+          root,
+          absolutePath: targetPath,
+          realPath: realTarget,
+          sizeBytes: stat.size,
+          dev: Number(stat.dev),
+          ino: Number(stat.ino),
+        });
       }
     } catch {
       // File missing in this candidate root; continue checking other roots if unscoped.
@@ -250,5 +300,9 @@ export async function resolvePermittedWorkspaceFile(options: {
     root: found[0]!.root,
     relativePath,
     absolutePath: found[0]!.absolutePath,
+    realPath: found[0]!.realPath,
+    sizeBytes: found[0]!.sizeBytes,
+    dev: found[0]!.dev,
+    ino: found[0]!.ino,
   };
 }

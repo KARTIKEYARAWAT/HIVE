@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import path from "node:path";
-import * as readline from "node:readline";
 import type { LlmSettings } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import type { MockModelProvider } from "./modelProviders.js";
@@ -278,23 +277,42 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
   }
 }
 
+export function buildSidecarChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  versions: NodeJS.ProcessVersions = process.versions
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  if ("electron" in versions) {
+    childEnv["ELECTRON_RUN_AS_NODE"] = "1";
+  } else {
+    delete childEnv["ELECTRON_RUN_AS_NODE"];
+  }
+  return childEnv;
+}
+
+const MAX_SIDECAR_LINE_CHARS = 512 * 1024;
+const MAX_SIDECAR_STDERR_CHARS = 2048;
+
 export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
   readonly runtimeKind = "adk" as const;
   private readonly llmSettings: LlmSettings;
   private readonly logger: Logger;
   private readonly baseDistDir: string | undefined;
   private readonly mockProvider: MockModelProvider | undefined;
+  private readonly spawnImpl: typeof spawn;
 
   constructor(options: {
     readonly llmSettings: LlmSettings;
     readonly logger: Logger;
     readonly baseDistDir?: string;
     readonly mockProvider?: MockModelProvider;
+    readonly spawnImpl?: typeof spawn;
   }) {
     this.llmSettings = options.llmSettings;
     this.logger = options.logger.child("adk-sidecar");
     this.baseDistDir = options.baseDistDir;
     this.mockProvider = options.mockProvider;
+    this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
   async *run(
@@ -322,51 +340,101 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     const queue = new AsyncEventQueue<AgentRuntimeEvent>();
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    if ("electron" in process.versions) {
-      childEnv["ELECTRON_RUN_AS_NODE"] = "1";
+    const childEnv = buildSidecarChildEnv();
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = this.spawnImpl(process.execPath, [sidecarPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: childEnv,
+        windowsHide: true,
+      });
+    } catch (error) {
+      yield {
+        type: "failed",
+        code: "SIDECAR_SPAWN_ERROR",
+        message: `Failed to launch ADK sidecar: ${error instanceof Error ? error.message : String(error)}`,
+      };
+      return;
     }
-
-    const child = spawn(process.execPath, [sidecarPath], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: childEnv,
-      windowsHide: true,
-    });
-
-    const writeCommand = (cmd: SidecarInboundCommand): void => {
-      if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
-        child.stdin.write(`${JSON.stringify(cmd)}\n`);
-      }
-    };
 
     let terminalEmitted = false;
     let stderrBuffer = "";
+    let stdoutLineBuffer = "";
     const inFlightTools = new Set<Promise<void>>();
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const emitTerminalOnce = (event: Extract<AgentRuntimeEvent, { type: "completed" | "cancelled" | "failed" }>): void => {
+      if (terminalEmitted) {
+        return;
+      }
+      terminalEmitted = true;
+      queue.push(event);
+      queue.finish();
+    };
+
+    const writeCommand = (cmd: SidecarInboundCommand): void => {
+      try {
+        if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.write(`${JSON.stringify(cmd)}\n`);
+        }
+      } catch (error) {
+        this.logger.warn("Failed writing command to ADK sidecar stdin", {
+          type: cmd.type,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
 
     const terminateChild = (): void => {
+      writeCommand({ type: "abort", runId: input.runId });
       try {
-        writeCommand({ type: "abort", runId: input.runId });
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.destroy();
+        }
       } catch {
-        // Ignore broken pipe
+        // Ignore stream cleanup errors
       }
-      if (!child.killed) {
-        child.kill();
+      try {
+        if (!child.killed && child.exitCode === null) {
+          child.kill("SIGTERM");
+          forceKillTimer = setTimeout(() => {
+            try {
+              if (!child.killed && child.exitCode === null) {
+                child.kill("SIGKILL");
+              }
+            } catch {
+              // Process already exited
+            }
+          }, 500);
+          forceKillTimer.unref?.();
+        }
+      } catch {
+        // Process already exited
       }
     };
 
     const onAbort = (): void => {
-      if (!terminalEmitted) {
-        terminalEmitted = true;
-        queue.push({ type: "cancelled", reason: "Investigation cancelled by user." });
-      }
+      emitTerminalOnce({ type: "cancelled", reason: "Investigation cancelled by user." });
       terminateChild();
-      queue.finish();
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on("line", (line) => {
-      if (line.trim() === "") {
+    const onStdinError = (error: Error): void => {
+      this.logger.warn("ADK sidecar stdin stream error", { message: error.message });
+    };
+    const onStdoutError = (error: Error): void => {
+      this.logger.warn("ADK sidecar stdout stream error", { message: error.message });
+    };
+    const onStderrError = (error: Error): void => {
+      this.logger.warn("ADK sidecar stderr stream error", { message: error.message });
+    };
+    child.stdin?.on("error", onStdinError);
+    child.stdout?.on("error", onStdoutError);
+    child.stderr?.on("error", onStderrError);
+
+    const handleSidecarLine = (line: string): void => {
+      if (terminalEmitted || line.trim() === "") {
         return;
       }
       let msg: SidecarOutboundEvent;
@@ -391,6 +459,9 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
         const t0 = Date.now();
         const task = executeTool(msg.toolName, msg.args, input.signal)
           .then((outcome) => {
+            if (terminalEmitted || input.signal?.aborted) {
+              return;
+            }
             const durationMs = Math.max(0, Date.now() - t0);
             queue.push({
               type: "tool_end",
@@ -408,6 +479,9 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
             });
           })
           .catch((error) => {
+            if (terminalEmitted || input.signal?.aborted) {
+              return;
+            }
             const errMsg = error instanceof Error ? error.message : String(error);
             queue.push({
               type: "tool_end",
@@ -437,48 +511,84 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
       }
 
       if (msg.type === "completed" || msg.type === "cancelled" || msg.type === "failed") {
-        terminalEmitted = true;
-        queue.push(msg);
-        queue.finish();
+        emitTerminalOnce(msg);
         if (child.stdin && !child.stdin.destroyed) {
           child.stdin.end();
         }
       }
-    });
+    };
 
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBuffer.length < 2048) {
-        stderrBuffer += chunk.toString("utf8");
+    const onStdoutData = (chunk: Buffer | string): void => {
+      if (terminalEmitted) {
+        return;
       }
-    });
-
-    child.on("error", (error) => {
-      if (!terminalEmitted) {
-        terminalEmitted = true;
-        queue.push({
+      const textChunk = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (stdoutLineBuffer.length + textChunk.length > MAX_SIDECAR_LINE_CHARS && !textChunk.includes("\n")) {
+        stdoutLineBuffer = "";
+        emitTerminalOnce({
           type: "failed",
-          code: "SIDECAR_SPAWN_ERROR",
-          message: `Failed to launch ADK sidecar: ${error.message}`,
+          code: "SIDECAR_OUTPUT_LIMIT",
+          message: `ADK sidecar exceeded ${MAX_SIDECAR_LINE_CHARS} character line limit without newline.`,
         });
+        terminateChild();
+        return;
       }
-      queue.finish();
-    });
+      stdoutLineBuffer += textChunk;
+      const lines = stdoutLineBuffer.split(/\r?\n/);
+      stdoutLineBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.length > MAX_SIDECAR_LINE_CHARS) {
+          emitTerminalOnce({
+            type: "failed",
+            code: "SIDECAR_OUTPUT_LIMIT",
+            message: `ADK sidecar emitted oversized event exceeding ${MAX_SIDECAR_LINE_CHARS} characters.`,
+          });
+          terminateChild();
+          return;
+        }
+        handleSidecarLine(line);
+      }
+    };
 
-    child.on("close", (code, signal) => {
+    const onStderrData = (chunk: Buffer | string): void => {
+      if (stderrBuffer.length < MAX_SIDECAR_STDERR_CHARS) {
+        const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        stderrBuffer += str.slice(0, MAX_SIDECAR_STDERR_CHARS - stderrBuffer.length);
+      }
+    };
+
+    const onChildError = (error: Error): void => {
+      emitTerminalOnce({
+        type: "failed",
+        code: "SIDECAR_SPAWN_ERROR",
+        message: `Failed to launch ADK sidecar: ${error.message}`,
+      });
+    };
+
+    const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (stdoutLineBuffer.trim() !== "" && !terminalEmitted) {
+        if (stdoutLineBuffer.length <= MAX_SIDECAR_LINE_CHARS) {
+          handleSidecarLine(stdoutLineBuffer);
+        }
+        stdoutLineBuffer = "";
+      }
       if (!terminalEmitted) {
-        terminalEmitted = true;
         if (input.signal?.aborted) {
-          queue.push({ type: "cancelled", reason: "ADK sidecar aborted." });
+          emitTerminalOnce({ type: "cancelled", reason: "ADK sidecar aborted." });
         } else {
-          queue.push({
+          emitTerminalOnce({
             type: "failed",
             code: "SIDECAR_EXITED",
             message: `ADK sidecar exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrBuffer ? `: ${stderrBuffer.trim().slice(0, 240)}` : "."}`,
           });
         }
       }
-      queue.finish();
-    });
+    };
+
+    child.stdout?.on("data", onStdoutData);
+    child.stderr?.on("data", onStderrData);
+    child.on("error", onChildError);
+    child.on("close", onChildClose);
 
     const modelConfig =
       this.llmSettings.provider === "mock" || this.mockProvider !== undefined
@@ -490,6 +600,7 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
         : {
             provider: "ollama" as const,
             endpoint: this.llmSettings.endpoint,
+            allowRemoteEndpoint: this.llmSettings.allowRemoteEndpoint === true,
             model: this.llmSettings.model,
             timeoutMs: this.llmSettings.requestTimeoutMs,
           };
@@ -513,11 +624,25 @@ export class AdkSidecarRuntimeAdapter implements AgentRuntimeAdapter {
       }
     } finally {
       input.signal?.removeEventListener("abort", onAbort);
-      rl.close();
+      if (forceKillTimer !== undefined) {
+        clearTimeout(forceKillTimer);
+      }
+      child.stdout?.off("data", onStdoutData);
+      child.stderr?.off("data", onStderrData);
+      child.stdin?.off("error", onStdinError);
+      child.stdout?.off("error", onStdoutError);
+      child.stderr?.off("error", onStderrError);
+      child.off("error", onChildError);
+      child.off("close", onChildClose);
+      stdoutLineBuffer = "";
+      queue.finish();
       await Promise.allSettled(inFlightTools);
       if (!child.killed && child.exitCode === null) {
         child.kill();
       }
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     }
   }
 }

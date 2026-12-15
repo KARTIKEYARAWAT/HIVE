@@ -25,6 +25,7 @@ export type AgentStepStatus = "running" | "completed" | "failed" | "cancelled";
 export interface LlmSettings {
   readonly provider: LlmProviderKind;
   readonly endpoint: string;
+  readonly allowRemoteEndpoint?: boolean;
   readonly model: string;
   readonly runtime: AgentRuntimeKind;
   readonly maxSteps: number;

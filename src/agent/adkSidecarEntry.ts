@@ -14,6 +14,7 @@ import {
   type LlmResponse,
 } from "@google/adk";
 import { z } from "zod";
+import { isLoopbackHttpEndpoint } from "../config/settings.js";
 import {
   safeParseToolArguments,
   toOllamaToolSpecs,
@@ -95,6 +96,7 @@ function adkRequestToMessages(req: LlmRequest): ModelMessage[] {
 
 class SidecarOllamaAdkLlm extends BaseLlm {
   private readonly endpoint: string;
+  private readonly allowRemoteEndpoint: boolean;
   private readonly timeoutMs: number;
   private readonly temperature: number;
   private readonly toolDecls: readonly ModelToolDeclaration[];
@@ -103,6 +105,7 @@ class SidecarOllamaAdkLlm extends BaseLlm {
 
   constructor(options: {
     endpoint: string;
+    allowRemoteEndpoint?: boolean;
     model: string;
     timeoutMs: number;
     temperature: number;
@@ -112,6 +115,7 @@ class SidecarOllamaAdkLlm extends BaseLlm {
   }) {
     super({ model: options.model });
     this.endpoint = options.endpoint.replace(/\/+$/, "");
+    this.allowRemoteEndpoint = options.allowRemoteEndpoint === true;
     this.timeoutMs = options.timeoutMs;
     this.temperature = options.temperature;
     this.toolDecls = options.toolDecls;
@@ -126,6 +130,14 @@ class SidecarOllamaAdkLlm extends BaseLlm {
   ): AsyncGenerator<LlmResponse, void> {
     if (abortSignal?.aborted) {
       yield { interrupted: true, errorCode: "CANCELLED", errorMessage: "Cancelled before LLM call." };
+      return;
+    }
+    if (!this.allowRemoteEndpoint && !isLoopbackHttpEndpoint(this.endpoint)) {
+      yield {
+        errorCode: "REMOTE_ENDPOINT_BLOCKED",
+        errorMessage:
+          "Blocked non-loopback Ollama endpoint under local-first policy. Use 127.0.0.1/localhost or enable hive.llm.allowRemoteEndpoint.",
+      };
       return;
     }
 
@@ -200,12 +212,17 @@ class SidecarOllamaAdkLlm extends BaseLlm {
             parts.push({ text: content });
           }
           nativeCalls.forEach((tc, i) => {
+            if (!allowedNames.has(tc.function.name)) {
+              return;
+            }
             const parsed = safeParseToolArguments(tc.function.arguments);
             parts.push({
               functionCall: {
                 id: `ollama_fc_${Date.now()}_${i}`,
                 name: tc.function.name,
-                args: parsed.ok ? parsed.args : {},
+                args: parsed.ok
+                  ? parsed.args
+                  : { __malformedToolArguments: parsed.raw },
               },
             });
           });
@@ -249,6 +266,93 @@ class SidecarOllamaAdkLlm extends BaseLlm {
       let fullText = "";
       const collectedNative: Array<Record<string, unknown>> = [];
 
+      const processLine = (line: string): LlmResponse | null => {
+        if (line.trim() === "") {
+          return null;
+        }
+        let chunk: {
+          message?: {
+            content?: string;
+            tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> | string } }>;
+          };
+          done?: boolean;
+          prompt_eval_count?: number;
+          eval_count?: number;
+        };
+        try {
+          chunk = JSON.parse(line) as {
+            message?: {
+              content?: string;
+              tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> | string } }>;
+            };
+            done?: boolean;
+            prompt_eval_count?: number;
+            eval_count?: number;
+          };
+        } catch {
+          return {
+            errorCode: "OLLAMA_MALFORMED_JSON",
+            errorMessage: `Ollama returned malformed NDJSON stream chunk: ${line.slice(0, 120)}`,
+          };
+        }
+        if (chunk.message?.tool_calls) {
+          chunk.message.tool_calls.forEach((tc, i) => {
+            if (!allowedNames.has(tc.function.name)) {
+              return;
+            }
+            const parsed = safeParseToolArguments(tc.function.arguments);
+            collectedNative.push({
+              functionCall: {
+                id: `ollama_fc_${Date.now()}_${collectedNative.length + i}`,
+                name: tc.function.name,
+                args: parsed.ok
+                  ? parsed.args
+                  : { __malformedToolArguments: parsed.raw },
+              },
+            });
+          });
+        }
+        if (chunk.done) {
+          const finalParts: Array<Record<string, unknown>> = [];
+          if (chunk.message?.content) {
+            fullText += chunk.message.content;
+          }
+          const textFallback =
+            collectedNative.length === 0 ? tryExtractTextToolCalls(fullText, allowedNames) : [];
+          if (textFallback.length > 0) {
+            textFallback.forEach((tc, i) => {
+              finalParts.push({
+                functionCall: { id: `ollama_txt_${Date.now()}_${i}`, name: tc.name, args: tc.args },
+              });
+            });
+          } else {
+            if (fullText.length > 0) {
+              finalParts.push({ text: fullText });
+            }
+            finalParts.push(...collectedNative);
+          }
+          return {
+            content: { role: "model", parts: finalParts as never },
+            partial: false,
+            turnComplete: true,
+            usageMetadata: {
+              promptTokenCount: chunk.prompt_eval_count ?? 0,
+              candidatesTokenCount: chunk.eval_count ?? 0,
+              totalTokenCount: (chunk.prompt_eval_count ?? 0) + (chunk.eval_count ?? 0),
+            },
+          };
+        }
+        if (chunk.message?.content) {
+          fullText += chunk.message.content;
+          return {
+            content: { role: "model", parts: [{ text: chunk.message.content }] },
+            partial: true,
+          };
+        }
+        return null;
+      };
+
+      let finalTurnYielded = false;
       while (true) {
         if (abortSignal?.aborted) {
           await reader.cancel().catch(() => undefined);
@@ -263,65 +367,56 @@ class SidecarOllamaAdkLlm extends BaseLlm {
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? "";
         for (const line of lines) {
-          if (line.trim() === "") {
-            continue;
-          }
-          const chunk = JSON.parse(line) as {
-            message?: {
-              content?: string;
-              tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> | string } }>;
-            };
-            done?: boolean;
-            prompt_eval_count?: number;
-            eval_count?: number;
-          };
-          if (chunk.message?.content) {
-            fullText += chunk.message.content;
-            yield {
-              content: { role: "model", parts: [{ text: chunk.message.content }] },
-              partial: true,
-            };
-          }
-          if (chunk.message?.tool_calls) {
-            chunk.message.tool_calls.forEach((tc, i) => {
-              const parsed = safeParseToolArguments(tc.function.arguments);
-              collectedNative.push({
-                functionCall: {
-                  id: `ollama_fc_${Date.now()}_${collectedNative.length + i}`,
-                  name: tc.function.name,
-                  args: parsed.ok ? parsed.args : {},
-                },
-              });
-            });
-          }
-          if (chunk.done) {
-            const finalParts: Array<Record<string, unknown>> = [];
-            const textFallback =
-              collectedNative.length === 0 ? tryExtractTextToolCalls(fullText, allowedNames) : [];
-            if (textFallback.length > 0) {
-              textFallback.forEach((tc, i) => {
-                finalParts.push({
-                  functionCall: { id: `ollama_txt_${Date.now()}_${i}`, name: tc.name, args: tc.args },
-                });
-              });
-            } else {
-              if (fullText.length > 0) {
-                finalParts.push({ text: fullText });
-              }
-              finalParts.push(...collectedNative);
+          const out = processLine(line);
+          if (out) {
+            if (out.errorCode) {
+              await reader.cancel().catch(() => undefined);
+              yield out;
+              return;
             }
-            yield {
-              content: { role: "model", parts: finalParts as never },
-              partial: false,
-              turnComplete: true,
-              usageMetadata: {
-                promptTokenCount: chunk.prompt_eval_count ?? 0,
-                candidatesTokenCount: chunk.eval_count ?? 0,
-                totalTokenCount: (chunk.prompt_eval_count ?? 0) + (chunk.eval_count ?? 0),
-              },
-            };
+            if (out.turnComplete) {
+              finalTurnYielded = true;
+            }
+            yield out;
           }
         }
+      }
+
+      if (buffer.trim() !== "") {
+        const trailing = processLine(buffer);
+        if (trailing) {
+          if (trailing.errorCode) {
+            yield trailing;
+            return;
+          }
+          if (trailing.turnComplete) {
+            finalTurnYielded = true;
+          }
+          yield trailing;
+        }
+      }
+
+      if (!finalTurnYielded) {
+        const finalParts: Array<Record<string, unknown>> = [];
+        const textFallback =
+          collectedNative.length === 0 ? tryExtractTextToolCalls(fullText, allowedNames) : [];
+        if (textFallback.length > 0) {
+          textFallback.forEach((tc, i) => {
+            finalParts.push({
+              functionCall: { id: `ollama_txt_${Date.now()}_${i}`, name: tc.name, args: tc.args },
+            });
+          });
+        } else {
+          if (fullText.length > 0) {
+            finalParts.push({ text: fullText });
+          }
+          finalParts.push(...collectedNative);
+        }
+        yield {
+          content: { role: "model", parts: finalParts as never },
+          partial: false,
+          turnComplete: true,
+        };
       }
     } catch (error) {
       if (abortSignal?.aborted) {
@@ -508,6 +603,7 @@ async function handleRunCommand(
       cmd.modelConfig.provider === "ollama"
         ? new SidecarOllamaAdkLlm({
             endpoint: cmd.modelConfig.endpoint,
+            allowRemoteEndpoint: cmd.modelConfig.allowRemoteEndpoint === true,
             model: cmd.modelConfig.model,
             timeoutMs: cmd.modelConfig.timeoutMs,
             temperature: cmd.temperature,

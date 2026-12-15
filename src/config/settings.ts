@@ -18,6 +18,7 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
 export const DEFAULT_LLM_SETTINGS: LlmSettings = {
   provider: "ollama",
   endpoint: "http://127.0.0.1:11434",
+  allowRemoteEndpoint: false,
   model: "qwen2.5-coder:3b",
   runtime: "adk",
   maxSteps: 6,
@@ -92,6 +93,56 @@ export function normalizeScannerSettings(
   };
 }
 
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "localhost",
+  "::1",
+  "[::1]",
+]);
+
+/**
+ * Validates that an HTTP(S) URL points strictly to a loopback host (and contains no embedded credentials).
+ */
+export function isLoopbackHttpEndpoint(rawEndpoint: string): boolean {
+  try {
+    const parsed = new URL(rawEndpoint);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeLlmEndpoint(rawEndpointInput: unknown, allowRemoteEndpoint: boolean): string {
+  if (typeof rawEndpointInput !== "string") {
+    return DEFAULT_LLM_SETTINGS.endpoint;
+  }
+  const trimmed = rawEndpointInput.trim();
+  if (trimmed === "") {
+    return DEFAULT_LLM_SETTINGS.endpoint;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return DEFAULT_LLM_SETTINGS.endpoint;
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      return DEFAULT_LLM_SETTINGS.endpoint;
+    }
+    if (!allowRemoteEndpoint && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return DEFAULT_LLM_SETTINGS.endpoint;
+    }
+    return trimmed.replace(/\/+$/, "");
+  } catch {
+    return DEFAULT_LLM_SETTINGS.endpoint;
+  }
+}
+
 export function normalizeLlmSettings(
   input: Partial<Record<keyof LlmSettings, unknown>> | undefined
 ): LlmSettings {
@@ -104,11 +155,8 @@ export function normalizeLlmSettings(
       ? input.provider
       : DEFAULT_LLM_SETTINGS.provider;
 
-  const rawEndpoint = typeof input.endpoint === "string" ? input.endpoint.trim() : "";
-  const endpoint =
-    rawEndpoint.startsWith("http://") || rawEndpoint.startsWith("https://")
-      ? rawEndpoint.replace(/\/+$/, "")
-      : DEFAULT_LLM_SETTINGS.endpoint;
+  const allowRemoteEndpoint = input.allowRemoteEndpoint === true;
+  const endpoint = normalizeLlmEndpoint(input.endpoint, allowRemoteEndpoint);
 
   const model =
     typeof input.model === "string" && input.model.trim().length > 0
@@ -123,6 +171,7 @@ export function normalizeLlmSettings(
   return {
     provider,
     endpoint,
+    allowRemoteEndpoint,
     model,
     runtime,
     maxSteps: clampInteger(input.maxSteps, DEFAULT_LLM_SETTINGS.maxSteps, 1, 12),

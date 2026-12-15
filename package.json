@@ -143,7 +143,14 @@
         "hive.llm.endpoint": {
           "type": "string",
           "default": "http://127.0.0.1:11434",
-          "description": "Local Ollama HTTP endpoint URL."
+          "scope": "application",
+          "description": "Local Ollama HTTP endpoint URL (restricted to loopback unless hive.llm.allowRemoteEndpoint is enabled)."
+        },
+        "hive.llm.allowRemoteEndpoint": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Explicit opt-in allowing hive.llm.endpoint to target a non-loopback self-hosted Ollama server."
         },
         "hive.llm.model": {
           "type": "string",

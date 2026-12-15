@@ -1,3 +1,4 @@
+import { isLoopbackHttpEndpoint } from "../config/settings.js";
 import type {
   ModelGenerateOptions,
   ModelMessage,
@@ -215,16 +216,19 @@ export class OllamaModelProvider implements ModelProviderAdapter {
   readonly providerKind = "ollama" as const;
   readonly modelName: string;
   private readonly endpoint: string;
+  private readonly allowRemoteEndpoint: boolean;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: {
     readonly endpoint: string;
+    readonly allowRemoteEndpoint?: boolean;
     readonly model: string;
     readonly timeoutMs?: number;
     readonly fetchImpl?: typeof fetch;
   }) {
     this.endpoint = options.endpoint.replace(/\/+$/, "");
+    this.allowRemoteEndpoint = options.allowRemoteEndpoint === true;
     this.modelName = options.model;
     this.timeoutMs = options.timeoutMs ?? 45_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -233,6 +237,15 @@ export class OllamaModelProvider implements ModelProviderAdapter {
   async *generate(options: ModelGenerateOptions): AsyncIterable<ModelStreamChunk> {
     if (options.signal?.aborted) {
       yield { type: "error", code: "CANCELLED", message: "Generation cancelled before request." };
+      return;
+    }
+    if (!this.allowRemoteEndpoint && !isLoopbackHttpEndpoint(this.endpoint)) {
+      yield {
+        type: "error",
+        code: "REMOTE_ENDPOINT_BLOCKED",
+        message:
+          "Blocked non-loopback Ollama endpoint under local-first policy. Use 127.0.0.1/localhost or enable hive.llm.allowRemoteEndpoint.",
+      };
       return;
     }
 
@@ -273,20 +286,41 @@ export class OllamaModelProvider implements ModelProviderAdapter {
       }
 
       if (!stream) {
-        const json = (await response.json()) as {
+        let json: {
           message?: OllamaWireMessage;
           prompt_eval_count?: number;
           eval_count?: number;
         };
+        try {
+          json = (await response.json()) as {
+            message?: OllamaWireMessage;
+            prompt_eval_count?: number;
+            eval_count?: number;
+          };
+        } catch {
+          yield {
+            type: "error",
+            code: "OLLAMA_MALFORMED_JSON",
+            message: "Ollama returned malformed JSON in non-streaming response.",
+          };
+          return;
+        }
         const content = json.message?.content ?? "";
-        const nativeCalls = (json.message?.tool_calls ?? []).map((tc, index): ModelToolCall => {
+        const nativeCalls: ModelToolCall[] = [];
+        for (let index = 0; index < (json.message?.tool_calls ?? []).length; index += 1) {
+          const tc = json.message!.tool_calls![index]!;
+          if (!allowedNames.has(tc.function.name)) {
+            continue;
+          }
           const parsedArgs = safeParseToolArguments(tc.function.arguments);
-          return {
+          nativeCalls.push({
             id: `ollama_tc_${Date.now()}_${index}`,
             name: tc.function.name,
-            args: parsedArgs.ok ? parsedArgs.args : {},
-          };
-        });
+            args: parsedArgs.ok
+              ? parsedArgs.args
+              : { __malformedToolArguments: parsedArgs.raw },
+          });
+        }
         const toolCalls =
           nativeCalls.length > 0 ? nativeCalls : tryExtractTextToolCalls(content, allowedNames);
         yield {
@@ -312,6 +346,57 @@ export class OllamaModelProvider implements ModelProviderAdapter {
       let promptTokens = 0;
       let completionTokens = 0;
 
+      const processStreamLine = (line: string): ModelStreamChunk | null => {
+        if (line.trim() === "") {
+          return null;
+        }
+        let chunk: {
+          message?: OllamaWireMessage;
+          done?: boolean;
+          prompt_eval_count?: number;
+          eval_count?: number;
+        };
+        try {
+          chunk = JSON.parse(line) as {
+            message?: OllamaWireMessage;
+            done?: boolean;
+            prompt_eval_count?: number;
+            eval_count?: number;
+          };
+        } catch {
+          return {
+            type: "error",
+            code: "OLLAMA_MALFORMED_JSON",
+            message: `Ollama returned malformed NDJSON stream chunk: ${line.slice(0, 120)}`,
+          };
+        }
+        if (chunk.message?.tool_calls) {
+          for (let i = 0; i < chunk.message.tool_calls.length; i += 1) {
+            const tc = chunk.message.tool_calls[i]!;
+            if (!allowedNames.has(tc.function.name)) {
+              continue;
+            }
+            const parsedArgs = safeParseToolArguments(tc.function.arguments);
+            collectedNativeCalls.push({
+              id: `ollama_tc_${Date.now()}_${collectedNativeCalls.length + i}`,
+              name: tc.function.name,
+              args: parsedArgs.ok
+                ? parsedArgs.args
+                : { __malformedToolArguments: parsedArgs.raw },
+            });
+          }
+        }
+        if (chunk.done) {
+          promptTokens = chunk.prompt_eval_count ?? 0;
+          completionTokens = chunk.eval_count ?? 0;
+        }
+        if (chunk.message?.content) {
+          fullText += chunk.message.content;
+          return { type: "text_delta", text: chunk.message.content };
+        }
+        return null;
+      };
+
       while (true) {
         if (options.signal?.aborted) {
           await reader.cancel().catch(() => undefined);
@@ -326,34 +411,26 @@ export class OllamaModelProvider implements ModelProviderAdapter {
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? "";
         for (const line of lines) {
-          if (line.trim() === "") {
-            continue;
+          const out = processStreamLine(line);
+          if (out?.type === "error") {
+            await reader.cancel().catch(() => undefined);
+            yield out;
+            return;
           }
-          const chunk = JSON.parse(line) as {
-            message?: OllamaWireMessage;
-            done?: boolean;
-            prompt_eval_count?: number;
-            eval_count?: number;
-          };
-          if (chunk.message?.content) {
-            fullText += chunk.message.content;
-            yield { type: "text_delta", text: chunk.message.content };
+          if (out) {
+            yield out;
           }
-          if (chunk.message?.tool_calls) {
-            for (let i = 0; i < chunk.message.tool_calls.length; i += 1) {
-              const tc = chunk.message.tool_calls[i]!;
-              const parsedArgs = safeParseToolArguments(tc.function.arguments);
-              collectedNativeCalls.push({
-                id: `ollama_tc_${Date.now()}_${collectedNativeCalls.length + i}`,
-                name: tc.function.name,
-                args: parsedArgs.ok ? parsedArgs.args : {},
-              });
-            }
-          }
-          if (chunk.done) {
-            promptTokens = chunk.prompt_eval_count ?? 0;
-            completionTokens = chunk.eval_count ?? 0;
-          }
+        }
+      }
+
+      if (buffer.trim() !== "") {
+        const trailing = processStreamLine(buffer);
+        if (trailing?.type === "error") {
+          yield trailing;
+          return;
+        }
+        if (trailing) {
+          yield trailing;
         }
       }
 
