@@ -587,4 +587,184 @@ describe("HIVE Webview App", () => {
     expect(screen.getByRole("button", { name: "Run" })).toBeTruthy();
     expect(screen.getAllByText("HANDLER_ERROR: Unexpected crash").length).toBeGreaterThanOrEqual(2);
   });
+
+  it("renders ConversationCard, switches personality modes, sends follow-ups, cancels, and cites evidence", () => {
+    render(<App />);
+    postMessageSpy.mockClear();
+
+    const makeSession = (overrides: Record<string, unknown> = {}) => ({
+      sessionId: "sess-ui-1",
+      title: "Checkout Trace",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:01.000Z",
+      workspaceName: "HIVE",
+      activeEditorContext: {
+        rootId: "root-1",
+        rootName: "HIVE",
+        relativePath: "src/checkout.tsx",
+        cursorLine: 42,
+        currentSymbol: {
+          name: "handleCheckout",
+          kind: "function",
+          startLine: 35,
+          endLine: 55,
+        },
+        selectedCode: {
+          startLine: 40,
+          endLine: 45,
+          text: "submitOrder(cart)",
+        },
+      },
+      pinnedFiles: [],
+      personality: { mode: "senior_developer", humourLevel: "low" },
+      lastInvestigationSummary: null,
+      lastInvestigationStatus: null,
+      isRunning: false,
+      statusMessage: null,
+      humourSuppressedReason: null,
+      messages: [
+        {
+          id: "msg-1",
+          sessionId: "sess-ui-1",
+          role: "user",
+          modality: "text",
+          content: "How does checkout submit?",
+          timestamp: "2026-12-15T00:00:00.000Z",
+          personalityMode: "senior_developer",
+          mode: "explain",
+          evidence: [],
+          status: "completed",
+          errorMessage: null,
+        },
+        {
+          id: "msg-2",
+          sessionId: "sess-ui-1",
+          role: "assistant",
+          modality: "text",
+          content: "handleCheckout dispatches POST /api/checkout from src/checkout.tsx.",
+          timestamp: "2026-12-15T00:00:01.000Z",
+          personalityMode: "senior_developer",
+          mode: "explain",
+          evidence: [
+            {
+              rootId: "root-1",
+              rootName: "HIVE",
+              relativePath: "src/checkout.tsx",
+              filePath: "/repo/src/checkout.tsx",
+              startLine: 35,
+              endLine: 55,
+              symbolName: "handleCheckout",
+              symbolKind: "function",
+              method: "symbol_index",
+              matchedMethods: ["symbol_index"],
+              score: 0.95,
+              rankingExplanation: "Exact symbol",
+              snippet: "function handleCheckout() {}",
+              estimatedTokens: 10,
+              truncated: false,
+            },
+          ],
+          status: "completed",
+          errorMessage: null,
+        },
+      ],
+      ...overrides,
+    });
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "conversation:state",
+            payload: {
+              session: makeSession(),
+              sessions: [
+                {
+                  sessionId: "sess-ui-1",
+                  title: "Checkout Trace",
+                  updatedAt: "2026-12-15T00:00:01.000Z",
+                  messageCount: 2,
+                  personalityMode: "senior_developer",
+                },
+              ],
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByText("src/checkout.tsx:L42")).toBeTruthy();
+    expect(screen.getByText("handleCheckout")).toBeTruthy();
+    expect(screen.getByText(/handleCheckout dispatches POST/)).toBeTruthy();
+
+    // Switch personality mode to teaching
+    fireEvent.change(screen.getByLabelText("Personality mode"), {
+      target: { value: "teaching" },
+    });
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:setPersonality",
+      payload: { mode: "teaching", sessionId: "sess-ui-1" },
+    });
+
+    // Click citation to open source location
+    fireEvent.click(screen.getByText("src/checkout.tsx:L35"));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "navigation:open",
+      payload: {
+        rootId: "root-1",
+        rootName: "HIVE",
+        relativePath: "src/checkout.tsx",
+        startLine: 35,
+        endLine: 55,
+        symbolName: "handleCheckout",
+      },
+    });
+
+    // Send a follow-up question
+    fireEvent.change(screen.getByLabelText("Conversation message"), {
+      target: { value: "Why does it retry there?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:send",
+      payload: {
+        query: "Why does it retry there?",
+        mode: "explain",
+        sessionId: "sess-ui-1",
+        modality: "text",
+      },
+    });
+
+    // Running turn enables Cancel button & shows suppression reason when serious
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "conversation:state",
+            payload: {
+              session: makeSession({
+                isRunning: true,
+                humourSuppressedReason: "critical debugging / error triage",
+              }),
+              sessions: [],
+            },
+          },
+        })
+      );
+    });
+    expect(screen.getByLabelText("Humour suppression status").textContent).toContain(
+      "critical debugging / error triage"
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:cancel",
+      payload: { sessionId: "sess-ui-1" },
+    });
+  });
 });

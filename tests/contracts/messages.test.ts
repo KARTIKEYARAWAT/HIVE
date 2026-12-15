@@ -262,4 +262,78 @@ describe("isExtensionMessage", () => {
       })
     ).toBe(true);
   });
+
+  it("validates conversation:* envelopes and rejects invalid personality or modality", () => {
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: {
+          query: "How does this validate inputs?",
+          mode: "explain",
+          sessionId: "sess-1",
+          modality: "voice",
+        },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: {
+          query: "How does this validate inputs?",
+          mode: "explain",
+          sessionId: "sess-1",
+          modality: "voice",
+        },
+      },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: { query: "   " },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: { query: "hi", modality: "telepathy" },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:setPersonality",
+        payload: { mode: "best_friend", humourLevel: "medium", sessionId: "sess-1" },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:setPersonality",
+        payload: { mode: "best_friend", humourLevel: "medium", sessionId: "sess-1" },
+      },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:setPersonality",
+        payload: { mode: "comedian" },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:state",
+        payload: { session: { sessionId: "sess-1" }, sessions: [] },
+      })
+    ).toBe(true);
+  });
 });

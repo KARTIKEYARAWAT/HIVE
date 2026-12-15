@@ -1,7 +1,13 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 06 — Google ADK & Agent Orchestration** (Part A Feasibility & Part B Controlled Production Integration implemented and automatically verified; live Electron Extension Development Host `F5` UI walkthrough remains manual before release sign-off)
+- **Phase 07 — Unified Conversation & Personality** (Implemented and verified with automated tests and packaged-bundle verification; live Electron Extension Development Host `F5` UI walkthrough remains manual and pending before production sign-off)
+
+### Deferred Validation Record (Phase 06 Boundary)
+- **Phase 06 automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`, previously verified across Windows, Ubuntu, and macOS CI).
+- **Phase 06 manual F5 integration validation:** PENDING.
+- **Reason:** Unresolved Extension Development Host workspace-launch issue (kept out of Phase 07 scope).
+- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–07 before declaring HIVE production-ready.
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -25,17 +31,21 @@
   - **Model & Runtime Adapters (`src/agent/modelProviders.ts`, `src/agent/runtimeAdapters.ts`)**: `OllamaModelProvider` (streaming NDJSON + native `tool_calls` + text-JSON / multi-object NDJSON fallback + schema-wrapper unwrapping + malformed JSON/chunk isolation + loopback-by-default endpoint validation unless `allowRemoteEndpoint: true`) and `MockModelProvider`, powering `AdkSidecarRuntimeAdapter` (isolated ESM child process with `ELECTRON_RUN_AS_NODE` only under Electron, `EPIPE`/stream error handling, 512 KB line cap, listener cleanup, `SIGTERM->SIGKILL` cancellation escalation) alongside `DirectModelRuntimeAdapter`.
   - **9 Narrow Typed HIVE Tools (`src/agent/hiveTools.ts`, `src/agent/toolPermissions.ts`)**: `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, `openSourceLocation` (explicitly permission-gated), and `retrievePreviousInvestigation` (honestly reports unavailable until Phase 07+), enforcing workspace root containment, canonical `realpath` symlink checks, `O_NOFOLLOW` file-descriptor verification, sensitive/excluded/oversized (`maxFileSizeKb`)/binary rejection, and central per-run `maxToolCalls` limits.
   - **Coordinator & Routing Split (`src/agent/investigationCoordinator.ts`, `src/agent/graphWorkflows.ts`)**: Deterministic `search` (0 LLM calls via `HybridRetriever`), single-call grounded `explain` (1 model call), and multi-step `investigate` ADK/Direct trace workflows with monotonic stale-run guards, `AbortSignal` cancellation, and `AgentCard` / `hive.investigate` UI recovery on `error:protocol`.
+- **Phase 07**: Unified Conversation & Personality (`src/conversation/`, `src/storage/conversationStore.ts`, `src/storage/migrations.ts` schema v4, `src/contracts/messages.ts`, `src/config/settings.ts`, `src/core/messageRouter.ts`, `src/extension/commands.ts`, `src/webview/components/ConversationCard.tsx`):
+  - **Unified Conversation Store & Schema v4 (`SqliteConversationStore`, `InMemoryConversationStore`)**: Persistent SQLite tables (`conversations`, `conversation_messages`) storing session IDs, active workspace metadata, active editor context, pinned source files, investigation status/summary, personality config, rolling humour window, and unified `modality: "text" | "voice"` messages in one shared store.
+  - **Context-Aware `ConversationManager` (`src/conversation/conversationManager.ts`)**: Reuses Phase 06 `InvestigationCoordinator` (no duplicated agent/retrieval pipelines), enriches deictic follow-ups (`this`/`that`/`it`/`there`) using active file, cursor line, innermost indexed AST symbol, selected code, pinned files, and recent turns, supports session creation/switching/cancellation, and surfaces actionable provider errors while preserving conversation history.
+  - **5 Personality Modes & Dynamic Humour (`src/conversation/personalityEngine.ts`)**: Implements `best_friend`, `roast`, `professional`, `senior_developer`, and `teaching` with `off`/`low`/`medium`/`high` humour levels (`hive.companion.personalityMode`, `hive.companion.humourLevel`, `hive.newConversation`, `hive.switchPersonality`). Technical accuracy always comes first in the same single model call; humour automatically suppresses for security inquiries, critical debugging/outages, user frustration, sensitive topics, `off`, and `professional` mode, while similarity checks against a rolling 15-item history allow at most 1 regeneration attempt.
 
 ## Existing Architecture
 ```text
 src/
-├── contracts/          # Typed Webview <-> Extension messages (retrieval:*, navigation:*, agent:*)
-├── config/             # Pure settings schema, defaults & normalization (incl. llm/agent settings)
+├── contracts/          # Typed Webview <-> Extension messages (retrieval:*, navigation:*, agent:*, conversation:*)
+├── config/             # Pure settings schema, defaults & normalization (incl. llm/agent & personality settings)
 ├── logging/            # Structured logger, error types & sink abstraction
 ├── core/               # Pure domain services (HiveService, MessageRouter)
 ├── workspace/          # Workspace discovery, path normalization, filtering, watching, scheduling
 ├── parser/             # WASM Tree-sitter runtime, language adapters, incremental parsing
-├── storage/            # SQLite connection, v1->v3 migrations, repository, incremental indexer, CrossFileResolver
+├── storage/            # SQLite connection, v1->v4 migrations, repository, ConversationStore, indexer, CrossFileResolver
 ├── retrieval/          # Hybrid retrieval pipeline (normalizer, classifier, ripgrep, sqlite, ranker, assembler, formatter)
 │   ├── contextAssembler.ts
 │   ├── evidenceFormatter.ts
@@ -56,15 +66,18 @@ src/
 │   ├── runtimeAdapters.ts         # AdkSidecarRuntimeAdapter & DirectModelRuntimeAdapter
 │   ├── toolPermissions.ts         # Path containment, sensitive/excluded & symlink boundary guards
 │   └── types.ts
+├── conversation/       # Unified multi-turn ConversationManager & PersonalityEngine (zero vscode/DOM imports)
+│   ├── conversationManager.ts     # Session state, follow-up enrichment, streaming/cancel, <=1 repetition retry
+│   └── personalityEngine.ts       # 5 personality modes, humour suppression guards & rolling similarity checks
 ├── extension/          # VS Code API adapters & source navigation
-│   ├── commands.ts
+│   ├── commands.ts                # 11 VS Code commands (incl. hive.newConversation, hive.switchPersonality)
 │   ├── hiveViewProvider.ts
 │   ├── navigationService.ts   # Validated workspace-contained navigation, rootId matching, symlink/sensitive checks, symbol revalidation, stale clamping
 │   ├── outputChannelSink.ts
 │   ├── vscodeSettings.ts
 │   └── vscodeWorkspaceWatcher.ts
 ├── extension.ts        # Thin VS Code activation/deactivation entry point
-└── webview/            # React 19 + Tailwind CSS sidebar UI (SearchCard, AgentCard, etc.)
+└── webview/            # React 19 + Tailwind CSS sidebar UI (SearchCard, ConversationCard, AgentCard, etc.)
 ```
 
 ## Phase 06 Evaluation (Flagship Trace: React CheckoutButton -> API -> Controller -> Service -> Repository)
@@ -100,49 +113,53 @@ Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e
 - **Combined MRR / nDCG@5 / nDCG@10**: `1.000` / `0.988` / `0.988` (`natural_language` `R@5=1.000`, `MRR=1.000`; `architectural` `R@5=1.000`, `MRR=1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `6/6`
 
-### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 66 files, 26 queries)
-Measured after Phase 06 (`OracleMaxP@5 = 0.355`, `r23`/`r26` negative queries updated away from now-implemented Ollama/ADK terms):
-- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.441`)
+### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 70 files, 26 queries)
+Measured after Phase 07 (`OracleMaxP@5 = 0.355`, `r24` negative query adjusted away from now-implemented `voice` modality keyword to `audio`):
+- **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`)
 - **Recall@5 / Recall@10**: `0.932` / `0.943`
-- **MRR / nDCG@5 / nDCG@10**: `0.924` / `0.888` / `0.894`
+- **MRR / nDCG@5 / nDCG@10**: `0.920` / `0.886` / `0.892`
 - **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
+- `src/conversation/`: `conversationManager.ts`, `personalityEngine.ts`.
+- `src/storage/`: `conversationStore.ts`, `migrations.ts` (v4), `hiveIndexRepository.ts`, `persistentIndexer.ts`, `crossFileResolver.ts`, `sqliteDatabase.ts`.
 - `src/agent/`: `adkSidecarEntry.ts`, `graphWorkflows.ts`, `hiveTools.ts`, `investigationCoordinator.ts`, `modelProviders.ts`, `runtimeAdapters.ts`, `toolPermissions.ts`, `types.ts`.
 - `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication (with fusion cap & `file_path` noise pruning), context assembly (`TokenEstimator` support), and formatting.
-- `tests/agent/`: `ensureSidecar.ts`, `toolPermissionsAndTools.test.ts`, `modelProvidersAndCoordinator.test.ts`, `flagshipWorkflowAndBenchmark.test.ts`.
+- `tests/conversation/`: `personalityEngine.test.ts`, `conversationManagerAndPersistence.test.ts`.
+- `tests/agent/`: `ensureSidecar.ts`, `toolPermissionsAndTools.test.ts`, `modelProvidersAndCoordinator.test.ts`, `flagshipWorkflowAndBenchmark.test.ts`, `sidecarLifecycleAndSecurity.test.ts`.
 - `tests/retrieval/`: `hybridRetriever.test.ts`, `ripgrepReliability.test.ts`, `rankingAndContext.test.ts`, `evalMetrics.ts`, `evalDataset.ts`, `evaluation.test.ts`, `realRepoEvaluation.test.ts`, `independentBenchmark.test.ts`, and `externalRepoBenchmark.test.ts`.
 - `tests/fixtures/`: Controlled multi-project fixtures (`independent-benchmark/`) and pinned external OSS slices (`external-repos/` with `PROVENANCE.json` and `queries.json`).
 - `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest`.
 - `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep, WASM bundles, `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and `dist/adk-sidecar.mjs` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
-- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, platform assets, `.target`, POSIX executable bits, 9 command registrations, Webview HTML/CSP, bridge validation/search/navigation/agent round-trips, `hive.searchCode`, and persisted SQLite restart.
+- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, platform assets, `.target`, POSIX executable bits, 11 command registrations, Webview HTML/CSP, bridge validation/search/navigation/agent/conversation round-trips, `hive.searchCode`, and persisted SQLite restart.
 
 ## Commands to Build and Test
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`29` test files, `105` tests).
-- `npm run build`: Build production extension bundle (`748.1 KB`), Webview bundle (`241.4 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
-- `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 9 commands, search, navigation & agent round-trips, and SQLite persistence.
+- `npm test`: Run Vitest suite (`31` test files, `114` tests).
+- `npm run build`: Build production extension bundle (`777.7 KB`), Webview bundle (`249.2 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 11 commands, search, navigation, agent & conversation round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
 - Retrieval uses deterministic lexical/structural signals without vector embeddings or neural reranking (`HIVE natural_language` `MRR = 0.938`).
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `retrievePreviousInvestigation` returns `available: false` in Phase 06 because persistent cross-session investigation memory belongs to Phase 07+.
-- Live Electron Desktop VS Code (`F5`) UI walkthrough for Search/Navigation/AgentCard remains manual and pending before release sign-off.
+- `retrievePreviousInvestigation` still returns `{ available: false }` until Phase 08+ cross-session investigation recall connects structured trace lookup to the shared SQLite persistence layer.
+- Live Electron Desktop VS Code (`F5`) UI walkthrough for Search/Navigation/AgentCard/ConversationCard remains manual and pending before production sign-off.
 - Local Ollama accuracy depends on the active local model tag (`qwen2.5-coder:3b` sometimes outputs schema-wrapped or NDJSON tool calls, mitigated by `tryExtractTextToolCalls` and budget termination).
 
 ## Next Phase
-- **Phase 07+ — Persistent Investigation Memory & Local Voice**: Cross-session investigation persistence and local speech-to-text / voice companion.
+- **Phase 08+ — Local Voice Companion & Investigation Memory Recall**: Local speech-to-text / voice synthesis wired into `ConversationManager` (`modality: "voice"`) and structured cross-session recall for `retrievePreviousInvestigation`.
 
 ## Outstanding Decisions
 1. **Default Ollama model recommendations — Implemented (Phase 06)**:
    - Settled on `qwen2.5-coder:3b` at loopback `http://127.0.0.1:11434` (`DEFAULT_LLM_SETTINGS` in `src/config/settings.ts` and `package.json` `hive.llm.*` / `hive.agent.*`), restricted to loopback unless `application`-scoped `hive.llm.allowRemoteEndpoint` is `true`, with `tryExtractTextToolCalls` and budget termination mitigating small-model JSON quirks.
-2. **Streaming bridge protocol — Implemented (Phase 06)**:
-   - Settled on validated `PROTOCOL_VERSION = 1` Webview messages (`agent:investigate`, `agent:cancel`, and streaming `agent:state` in `src/contracts/messages.ts` / `src/core/messageRouter.ts` / `src/webview/components/AgentCard.tsx`) backed by NDJSON stdio sidecar IPC (`dist/adk-sidecar.mjs`).
-3. **Optional per-model context token budgets — Deliberately deferred (Open for Phase 07+)**:
-   - Not exposed in user settings yet (`src/config/settings.ts` / `package.json`); Phase 06 uses fixed bounded defaults (`maxTokens: 1600` in `hiveTools.ts` `searchWorkspace`, `maxTokens: 2200` in `investigationCoordinator.ts` `explain` mode, `maxFileLinesPerRead: 120` in `toolPermissions.ts`, and `num_ctx: 8192` in `modelProviders.ts` / `adkSidecarEntry.ts`). Supporting model-specific adaptive retrieval token budgets (`hive.agent.contextMaxTokens`) remains open for Phase 07+.
-4. **Phase 07+ Architecture Decisions — Undecided / Open**:
-   - Persistent investigation memory storage schema (SQLite tables and retention policy) for `retrievePreviousInvestigation`.
-   - Cross-platform local speech-to-text / voice synthesis runtime compatible with VS Code extension packaging.
+2. **Streaming bridge protocol — Implemented (Phase 06–07)**:
+   - Settled on validated `PROTOCOL_VERSION = 1` Webview messages (`agent:investigate`, `agent:cancel`, `agent:state`, and `conversation:send`, `conversation:cancel`, `conversation:newSession`, `conversation:switchSession`, `conversation:setPersonality`, `conversation:state` in `src/contracts/messages.ts` / `src/core/messageRouter.ts`) backed by NDJSON stdio sidecar IPC (`dist/adk-sidecar.mjs`).
+3. **Unified text/voice conversation storage — Implemented (Phase 07)**:
+   - Settled on SQLite v4 tables (`conversations` + `conversation_messages` storing `modality: "text" | "voice"` in `src/storage/conversationStore.ts`) shared by `ConversationManager`.
+4. **Optional per-model context token budgets — Deliberately deferred (Open for Phase 08+)**:
+   - Not exposed in user settings yet (`src/config/settings.ts` / `package.json`); Phases 06–07 use fixed bounded defaults (`maxTokens: 1600` in `hiveTools.ts` `searchWorkspace`, `maxTokens: 2200` in `investigationCoordinator.ts` `explain` mode, `maxFileLinesPerRead: 120` in `toolPermissions.ts`, and `num_ctx: 8192` in `modelProviders.ts` / `adkSidecarEntry.ts`).
+5. **Phase 08+ Local Voice Architecture — Undecided / Open**:
+   - Cross-platform local speech-to-text / voice synthesis runtime compatible with VS Code extension packaging, and structured trace recall indexing for `retrievePreviousInvestigation`.

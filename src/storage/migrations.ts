@@ -8,7 +8,7 @@ export interface MigrationDefinition {
   readonly statements: readonly string[];
 }
 
-export const LATEST_SCHEMA_VERSION = 2;
+export const LATEST_SCHEMA_VERSION = 4;
 
 export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
   {
@@ -212,6 +212,42 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
       `CREATE INDEX IF NOT EXISTS idx_relationships_target_file ON relationships(target_file_id);`,
       `CREATE INDEX IF NOT EXISTS idx_relationships_type ON relationships(relationship_type);`,
       `CREATE INDEX IF NOT EXISTS idx_relationships_status ON relationships(resolution_status);`,
+    ],
+  },
+  {
+    version: 4,
+    name: "conversation_sessions_v4",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        workspace_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        personality_mode TEXT NOT NULL,
+        humour_level TEXT NOT NULL,
+        active_context_json TEXT,
+        pinned_refs_json TEXT NOT NULL,
+        investigation_state_json TEXT,
+        rolling_humour_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);`,
+      `CREATE TABLE IF NOT EXISTS conversation_messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        modality TEXT NOT NULL DEFAULT 'text',
+        content TEXT NOT NULL,
+        personality_mode TEXT NOT NULL,
+        investigation_mode TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error_message TEXT,
+        created_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_conv_messages_session_seq ON conversation_messages(session_id, seq);`,
     ],
   },
 ];

@@ -1,6 +1,11 @@
 import * as vscode from "vscode";
 import type { InvestigationCoordinator } from "../agent/investigationCoordinator.js";
-import type { BridgeCommandId } from "../contracts/messages.js";
+import type {
+  BridgeCommandId,
+  HumourLevel,
+  PersonalityMode,
+} from "../contracts/messages.js";
+import type { ConversationManager } from "../conversation/conversationManager.js";
 import type { CommandExecutor } from "../core/messageRouter.js";
 import type { Logger } from "../logging/logger.js";
 import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
@@ -19,6 +24,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly retriever?: HybridRetriever;
   readonly navigationService?: NavigationService;
   readonly investigationCoordinator?: InvestigationCoordinator;
+  readonly conversationManager?: ConversationManager;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -254,5 +260,66 @@ export function registerHiveCommands(
       deps.outputChannel.appendLine(`[Error] ${outcome.errorMessage}`);
     }
     deps.outputChannel.show(true);
+  });
+
+  register("hive.newConversation", async () => {
+    if (deps.conversationManager === undefined) {
+      logger.warn("Executed hive.newConversation without configured ConversationManager");
+      return;
+    }
+    const title =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Optional title for the new HIVE conversation",
+            placeHolder: "Leave empty for automatic title",
+          })
+        : undefined;
+    await deps.conversationManager.createNewSession(title?.trim() || undefined);
+    deps.viewProvider.reveal(false);
+    await deps.viewProvider.refreshConversation();
+  });
+
+  register("hive.switchPersonality", async () => {
+    if (deps.conversationManager === undefined) {
+      logger.warn("Executed hive.switchPersonality without configured ConversationManager");
+      return;
+    }
+    const modes: Array<vscode.QuickPickItem & { mode: PersonalityMode }> = [
+      { label: "Senior Developer", description: "Concise architectural partner (dry wit)", mode: "senior_developer" },
+      { label: "Best Friend", description: "Warm collaborative buddy with casual humour", mode: "best_friend" },
+      { label: "Roast", description: "Playful snark toward questionable patterns, never inaccurate", mode: "roast" },
+      { label: "Professional", description: "Direct, formal engineering prose with humour disabled", mode: "professional" },
+      { label: "Teaching", description: "Step-by-step mentor with light analogies", mode: "teaching" },
+    ];
+    const pickedMode =
+      typeof vscode.window.showQuickPick === "function"
+        ? await vscode.window.showQuickPick(modes, { placeHolder: "Select HIVE personality mode" })
+        : modes[0];
+    if (!pickedMode) {
+      return;
+    }
+
+    let humourLevel: HumourLevel | undefined;
+    if (pickedMode.mode !== "professional" && typeof vscode.window.showQuickPick === "function") {
+      const levels: Array<vscode.QuickPickItem & { level: HumourLevel }> = [
+        { label: "Low", description: "Subtle wit (default)", level: "low" },
+        { label: "Medium", description: "Noticeable playful side-comments", level: "medium" },
+        { label: "High", description: "Expressive personality while staying strictly factual", level: "high" },
+        { label: "Off", description: "Disable humour completely", level: "off" },
+      ];
+      const pickedLevel = await vscode.window.showQuickPick(levels, {
+        placeHolder: "Select humour intensity",
+      });
+      if (!pickedLevel) {
+        return;
+      }
+      humourLevel = pickedLevel.level;
+    }
+
+    await deps.conversationManager.setPersonality({
+      mode: pickedMode.mode,
+      ...(humourLevel !== undefined ? { humourLevel } : {}),
+    });
+    await deps.viewProvider.refreshConversation();
   });
 }

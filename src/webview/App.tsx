@@ -4,17 +4,22 @@ import {
   isExtensionMessage,
   type AgentInvestigationState,
   type BridgeCommandId,
+  type ConversationSessionSnapshot,
+  type ConversationSummaryItem,
   type DiagnosticEvent,
   type HiveSettings,
+  type HumourLevel,
   type InvestigationMode,
   type NavigationOutcome,
   type NavigationSourceReference,
+  type PersonalityMode,
   type PlannedCapability,
   type RetrievalSearchResponse,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
 import { AgentCard } from "./components/AgentCard.js";
 import { CapabilitiesList } from "./components/CapabilitiesList.js";
+import { ConversationCard } from "./components/ConversationCard.js";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
 import { Header, type ConnectionState } from "./components/Header.js";
 import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummaryCard.js";
@@ -34,6 +39,11 @@ export function App(): JSX.Element {
   const [searchResult, setSearchResult] = useState<RetrievalSearchResponse | null>(null);
   const [navigationOutcome, setNavigationOutcome] = useState<NavigationOutcome | null>(null);
   const [agentState, setAgentState] = useState<AgentInvestigationState | null>(null);
+  const [conversationSession, setConversationSession] =
+    useState<ConversationSessionSnapshot | null>(null);
+  const [conversationSessions, setConversationSessions] = useState<
+    readonly ConversationSummaryItem[]
+  >([]);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
@@ -94,6 +104,11 @@ export function App(): JSX.Element {
           return;
         }
 
+        case "conversation:state":
+          setConversationSession(data.payload.session);
+          setConversationSessions(data.payload.sessions);
+          return;
+
         case "diagnostics:pong": {
           const sentMs = Number(data.payload.nonce);
           const label = Number.isFinite(sentMs)
@@ -122,6 +137,15 @@ export function App(): JSX.Element {
                   ...prev,
                   status: "failed",
                   errorMessage: `${data.payload.code}: ${data.payload.message}`,
+                }
+              : prev
+          );
+          setConversationSession((prev) =>
+            prev && prev.isRunning
+              ? {
+                  ...prev,
+                  isRunning: false,
+                  statusMessage: `${data.payload.code}: ${data.payload.message}`,
                 }
               : prev
           );
@@ -192,6 +216,60 @@ export function App(): JSX.Element {
     });
   }, []);
 
+  const handleConversationSend = useCallback(
+    (query: string, mode: InvestigationMode, sessionId?: string) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: {
+          query,
+          mode,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          modality: "text",
+        },
+      });
+    },
+    []
+  );
+
+  const handleConversationCancel = useCallback((sessionId?: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:cancel",
+      ...(sessionId !== undefined ? { payload: { sessionId } } : {}),
+    });
+  }, []);
+
+  const handleConversationNewSession = useCallback(() => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:newSession",
+    });
+  }, []);
+
+  const handleConversationSwitchSession = useCallback((sessionId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:switchSession",
+      payload: { sessionId },
+    });
+  }, []);
+
+  const handleConversationSetPersonality = useCallback(
+    (update: {
+      readonly mode?: PersonalityMode;
+      readonly humourLevel?: HumourLevel;
+      readonly sessionId?: string;
+    }) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:setPersonality",
+        payload: update,
+      });
+    },
+    []
+  );
+
   const handlePing = useCallback(() => {
     sendToExtension({
       protocolVersion: PROTOCOL_VERSION,
@@ -234,6 +312,17 @@ export function App(): JSX.Element {
         isSearching={isSearching}
         navigationOutcome={navigationOutcome}
         onSearch={handleSearch}
+        onNavigate={handleNavigate}
+      />
+
+      <ConversationCard
+        session={conversationSession}
+        sessions={conversationSessions}
+        onSend={handleConversationSend}
+        onCancel={handleConversationCancel}
+        onNewSession={handleConversationNewSession}
+        onSwitchSession={handleConversationSwitchSession}
+        onSetPersonality={handleConversationSetPersonality}
         onNavigate={handleNavigate}
       />
 

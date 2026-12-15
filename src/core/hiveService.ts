@@ -14,6 +14,7 @@ export interface WorkspaceSnapshotProvider {
 
 export const PHASE_05_LABEL = "Phase 05 — VS Code Source Navigation";
 export const PHASE_06_LABEL = "Phase 06 — Google ADK & Agent Orchestration";
+export const PHASE_07_LABEL = "Phase 07 — Unified Conversation & Personality";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -70,6 +71,14 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
     status: "active",
     description:
       "Controlled Google ADK workflow sidecar, local Ollama provider, narrow HIVE tools, streaming traces, and cancellation.",
+  },
+  {
+    id: "conversation",
+    name: "Unified Conversation & Personality",
+    phase: "Phase 07",
+    status: "active",
+    description:
+      "Persistent multi-turn companion sessions, editor/symbol context, 5 personality modes, and bounded contextual humour.",
   },
   {
     id: "voice",
@@ -132,7 +141,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_06_LABEL,
+      phase: PHASE_07_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };

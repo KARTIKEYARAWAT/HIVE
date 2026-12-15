@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–05 and **Phase 06 (Google ADK & Agent Orchestration)** are implemented and verified with automated unit, contract, security, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing across Windows, Linux, and macOS CI; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 07+** (Persistent Investigation Memory & Local Voice) is planned and not yet implemented.
+> **Current Stage:** Phases 00–06 and **Phase 07 (Unified Conversation & Personality)** are implemented and verified with automated unit, contract, security, conversation/personality, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 08+** (Local Voice Companion & Cross-Session Investigation Memory Recall) is planned and not yet implemented.
 
 ---
 
@@ -15,8 +15,9 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ VS Code Extension Host (src/extension.ts, src/extension/)                  │
-│  • Activation, 9 commands (searchCode, navigateToSymbol, investigate, ...) │
-│  • OutputChannel logging, FileSystemWatcher, settings adapter              │
+│  • Activation, 11 commands (searchCode, navigateToSymbol, investigate,     │
+│    newConversation, switchPersonality, ...)                                │
+│  • OutputChannel logging, FileSystemWatcher, settings & editor adapters    │
 │  • HiveViewProvider (CSP-hardened WebviewViewProvider)                     │
 │  • NavigationService (src/extension/navigationService.ts) ──► VS Code Editor
 │  • Spawns dist/adk-sidecar.mjs on demand (ELECTRON_RUN_AS_NODE in VS Code) │
@@ -24,12 +25,14 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
                 │ Typed Bridge                      │ Host-Owned Engine:
                 │ (src/contracts/messages.ts:       │  • Core, Config, Logging
                 │  retrieval:*, navigation:*,       │  • Workspace Scanner (src/workspace/)
-                │  agent:*)                         │  • Tree-sitter WASM (src/parser/)
-                ▼                                   │  • SQLite + FTS5 (src/storage/)
+                │  agent:*, conversation:*)         │  • Tree-sitter WASM (src/parser/)
+                ▼                                   │  • SQLite v4 + FTS5 (src/storage/)
 ┌───────────────────────────────────┐               │  • Hybrid Retrieval (src/retrieval/)
-│ React Webview UI (src/webview/)   │               │  • InvestigationCoordinator &
-│  • WorkspaceCard & ScanSummaryCard│               │    9 Narrow HIVE Tools (src/agent/)
-│  • SearchCard (clickable evidence)│               └───────────────┬────────┘
+│ React Webview UI (src/webview/)   │               │  • Unified ConversationManager &
+│  • WorkspaceCard & ScanSummaryCard│               │    PersonalityEngine (src/conversation/)
+│  • SearchCard (clickable evidence)│               │  • InvestigationCoordinator &
+│  • ConversationCard (sessions,    │               │    9 Narrow HIVE Tools (src/agent/)
+│    tones, follow-ups, citations)  │               └───────────────┬────────┘
 │  • AgentCard (modes, trace, abort)│                               │ NDJSON Stdio RPC
 │  • Diagnostics & Capabilities     │                               ▼
 └───────────────────────────────────┘               ┌────────────────────────┐
@@ -79,6 +82,11 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
    - **9 Narrow Typed HIVE Tools**: Strict `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, permission-gated `openSourceLocation`, and `retrievePreviousInvestigation` (returns `{ available: false }` until Phase 07+), enforcing `maxToolCalls` budgets, `maxFileSizeKb`, sensitive/excluded path guards, canonical `realpath` symlink checks, and `O_NOFOLLOW` descriptor bounds.
    - **Routing Split & Webview AgentCard**: Deterministic `search` (0 LLM calls), 1-call grounded `explain`, and multi-step `investigate` workflows with live trace updates, stale-run protection, `error:protocol` recovery, and clickable citations.
 
+8. **Unified Conversation & Personality (`src/conversation/`, `src/storage/conversationStore.ts`, `src/webview/components/ConversationCard.tsx`)**
+   - **Shared Persistent Store (`SqliteConversationStore`, schema v4)**: Persists sessions, messages (`modality: "text" | "voice"`), personality preferences, active editor focus, pinned source references, recent investigation summaries, and rolling humour phrasing across restarts so future voice interactions share the exact same store as text.
+   - **Context & Follow-Up Resolution (`ConversationManager`)**: Tracks workspace state, active file + cursor line + innermost indexed AST symbol, selected code, and prior turns; resolves deictic follow-ups without duplicating retrieval or orchestration layers.
+   - **5 Personality Modes & Dynamic Humour (`PersonalityEngine`)**: Supports `senior_developer`, `best_friend`, `roast`, `professional`, and `teaching` with `off` / `low` / `medium` / `high` humour intensity. Generates technical answers and humour in the same single model call, suppresses humour automatically during security investigations, critical debugging, user frustration, or sensitive topics, and limits similarity-based regeneration against a 15-item rolling window to at most 1 retry.
+
 ---
 
 ## Available VS Code Commands & Settings
@@ -90,6 +98,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 - `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, prints cited evidence to the HIVE Output Channel, and opens a QuickPick to navigate directly to a match.
 - `HIVE: Go to Indexed Symbol` (`hive.navigateToSymbol`) — Resolves an indexed workspace symbol (with ambiguity chooser when multiple matches exist) and jumps to its exact range in the editor.
 - `HIVE: Investigate Across Layers` (`hive.investigate`) — Prompts for a question/layer trace, runs `InvestigationCoordinator` with progress and cancellation support, and logs results to the HIVE Output Channel.
+- `HIVE: New Conversation` (`hive.newConversation`) — Starts a fresh persistent HIVE companion conversation session and opens the sidebar view.
+- `HIVE: Switch Personality Mode` (`hive.switchPersonality`) — Lets you pick a personality mode and humour intensity via QuickPick.
 - `HIVE: Refresh Workspace Status` (`hive.refreshStatus`) — Refreshes workspace and scan summary state in the Webview.
 - `HIVE: Show Output Logs` (`hive.showLogs`) — Reveals the `HIVE` Output Channel.
 - `HIVE: Open Settings` (`hive.openSettings`) — Opens VS Code settings filtered to `hive.`.
@@ -110,6 +120,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 - `hive.agent.maxSteps` (`number`, default `6`, `1–12`)
 - `hive.agent.maxToolCalls` (`number`, default `8`, `1–20`)
 - `hive.llm.requestTimeoutMs` (`number`, default `45000`, `2000–180000`)
+- `hive.companion.personalityMode` (`"best_friend" | "roast" | "professional" | "senior_developer" | "teaching"`, default `"senior_developer"`)
+- `hive.companion.humourLevel` (`"off" | "low" | "medium" | "high"`, default `"low"`)
 
 ---
 
@@ -162,6 +174,7 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 19. Test with a multi-root workspace (including duplicate folder display names) and confirm **WorkspaceCard** lists all root folders while search and click-to-navigate open the exact root via `rootId` (displaying readable `[rootName]` badges cleanly).
 20. Confirm no Electron UI freeze occurs during large scans or retrieval/sidecar execution, and verify clean SQLite shutdown without stale lock files.
 21. Verify **Investigation & Agent** card (`AgentCard`) and `HIVE: Investigate Across Layers`: test `Search (0 LLM)`, `Explain (1 call)`, and `Trace Flow (ADK)` against local Ollama (and verify clear error reporting when Ollama is stopped), confirm streaming trace steps + clickable citations work, and confirm mid-run **Cancel** terminates the ADK sidecar child cleanly.
+22. Verify **Companion Chat** (`ConversationCard`), `HIVE: New Conversation`, and `HIVE: Switch Personality Mode`: verify active editor file/symbol/selection focus updates, ask deictic follow-ups across turns, switch between all 5 personality modes and humour levels, verify humour suppression on a security/outage prompt, click response citations, confirm mid-turn **Cancel** works, and reload the window to verify session history restores from SQLite.
 
 ---
 
@@ -221,4 +234,5 @@ Metric definitions:
 - **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed; automated evaluation & cross-platform CI verified)
 - **Phase 05 — VS Code Source Navigation** (Completed; automated navigation, contract, bridge & Webview tests verified)
 - **Phase 06 — Google ADK & Agent Orchestration** (Implemented; ADK sidecar, Ollama provider, 9 narrow tools, `AgentCard`, automated CI & bundle checks verified; live VS Code `F5` Electron walkthrough pending)
-- **Phase 07+ — Persistent Investigation Memory & Local Voice** (Planned: cross-session investigation memory and local speech-to-text / voice companion)
+- **Phase 07 — Unified Conversation & Personality** (Implemented; unified `ConversationManager`, SQLite v4 session persistence, 5 personality modes, bounded contextual humour, `ConversationCard`, and automated tests; live VS Code `F5` Electron walkthrough pending)
+- **Phase 08+ — Local Voice Companion & Investigation Memory Recall** (Planned: local speech-to-text / voice synthesis wired into `ConversationManager` and cross-session recall for `retrievePreviousInvestigation`)

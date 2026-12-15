@@ -168,4 +168,91 @@ describe("MessageRouter", () => {
       payload: { ok: true, status: "navigated" },
     });
   });
+
+  it("routes conversation:* messages and cancellation safely", async () => {
+    const logs: string[] = [];
+    const logger = createLogger("hive-test", { write: (l) => logs.push(l) }, "debug");
+    const hiveService = new HiveService({
+      extensionVersion: "0.1.0",
+      workspaceProvider: {
+        getWorkspaceName: () => "HIVE",
+        getWorkspaceFolders: () => [{ name: "HIVE", uri: "/repo/HIVE" }],
+      },
+      settings: { logLevel: "debug", autoRefreshOnFocus: true, scanner: DEFAULT_SCANNER_SETTINGS },
+      logger,
+    });
+
+    const bundle = {
+      session: {
+        sessionId: "sess-1",
+        title: "Test Session",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:00.000Z",
+        workspaceName: "HIVE",
+        activeEditorContext: null,
+        pinnedFiles: [],
+        personality: { mode: "roast" as const, humourLevel: "low" as const },
+        lastInvestigationSummary: null,
+        lastInvestigationStatus: null,
+        isRunning: false,
+        statusMessage: null,
+        humourSuppressedReason: null,
+        messages: [],
+      },
+      sessions: [],
+    };
+    const send = vi.fn(async (_opts, onUpdate) => {
+      onUpdate({ ...bundle, session: { ...bundle.session, isRunning: true } });
+      return bundle;
+    });
+    const cancel = vi.fn(() => true);
+    const router = new MessageRouter({
+      hiveService,
+      commandExecutor: { executeBridgeCommand: async () => undefined },
+      conversationActions: {
+        getSnapshot: async () => bundle,
+        send,
+        cancel,
+        newSession: async () => bundle,
+        switchSession: async () => bundle,
+        setPersonality: async () => bundle,
+      },
+      logger,
+    });
+
+    const posted: ExtensionToWebviewMessage[] = [];
+    const transport: MessageTransport = {
+      async postMessage(message) {
+        posted.push(message);
+        return true;
+      },
+    };
+
+    await router.handleRawMessage(
+      { protocolVersion: PROTOCOL_VERSION, type: "webview:ready" },
+      transport
+    );
+    expect(posted.map((m) => m.type)).toEqual(["state:snapshot", "conversation:state", "diagnostics:event"]);
+
+    posted.length = 0;
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: { query: "Follow up on this", mode: "explain", modality: "voice" },
+      },
+      transport
+    );
+    expect(send).toHaveBeenCalledWith(
+      { query: "Follow up on this", mode: "explain", modality: "voice" },
+      expect.any(Function)
+    );
+    expect(posted.filter((m) => m.type === "conversation:state")).toHaveLength(2);
+
+    await router.handleRawMessage(
+      { protocolVersion: PROTOCOL_VERSION, type: "conversation:cancel", payload: { sessionId: "sess-1" } },
+      transport
+    );
+    expect(cancel).toHaveBeenCalledWith("sess-1");
+  });
 });

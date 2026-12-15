@@ -1,9 +1,12 @@
 import type {
   AgentRuntimeKind,
   HiveSettings,
+  HumourLevel,
   LlmProviderKind,
   LlmSettings,
   LogLevel,
+  PersonalityConfig,
+  PersonalityMode,
   ScannerSettings,
 } from "../contracts/messages.js";
 
@@ -26,11 +29,17 @@ export const DEFAULT_LLM_SETTINGS: LlmSettings = {
   requestTimeoutMs: 45_000,
 };
 
+export const DEFAULT_PERSONALITY_CONFIG: PersonalityConfig = {
+  mode: "senior_developer",
+  humourLevel: "low",
+};
+
 export const DEFAULT_SETTINGS: HiveSettings = {
   logLevel: "info",
   autoRefreshOnFocus: true,
   scanner: DEFAULT_SCANNER_SETTINGS,
   llm: DEFAULT_LLM_SETTINGS,
+  personality: DEFAULT_PERSONALITY_CONFIG,
 };
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>([
@@ -185,11 +194,44 @@ export function normalizeLlmSettings(
   };
 }
 
+const VALID_PERSONALITY_MODES: ReadonlySet<string> = new Set<PersonalityMode>([
+  "best_friend",
+  "roast",
+  "professional",
+  "senior_developer",
+  "teaching",
+]);
+
+const VALID_HUMOUR_LEVELS: ReadonlySet<string> = new Set<HumourLevel>([
+  "off",
+  "low",
+  "medium",
+  "high",
+]);
+
+export function normalizePersonalityConfig(
+  input: Partial<Record<keyof PersonalityConfig, unknown>> | undefined
+): PersonalityConfig {
+  if (input === undefined) {
+    return DEFAULT_PERSONALITY_CONFIG;
+  }
+  const mode: PersonalityMode =
+    typeof input.mode === "string" && VALID_PERSONALITY_MODES.has(input.mode)
+      ? (input.mode as PersonalityMode)
+      : DEFAULT_PERSONALITY_CONFIG.mode;
+  const humourLevel: HumourLevel =
+    typeof input.humourLevel === "string" && VALID_HUMOUR_LEVELS.has(input.humourLevel)
+      ? (input.humourLevel as HumourLevel)
+      : DEFAULT_PERSONALITY_CONFIG.humourLevel;
+  return { mode, humourLevel };
+}
+
 export interface RawHiveSettingsInput {
   readonly logLevel?: unknown;
   readonly autoRefreshOnFocus?: unknown;
   readonly scanner?: Partial<Record<keyof ScannerSettings, unknown>> | undefined;
   readonly llm?: Partial<Record<keyof LlmSettings, unknown>> | undefined;
+  readonly personality?: Partial<Record<keyof PersonalityConfig, unknown>> | undefined;
 }
 
 /**
@@ -207,5 +249,6 @@ export function normalizeSettings(input: RawHiveSettingsInput): HiveSettings {
     autoRefreshOnFocus,
     scanner: normalizeScannerSettings(input.scanner),
     llm: normalizeLlmSettings(input.llm),
+    personality: normalizePersonalityConfig(input.personality),
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_LLM_SETTINGS,
+  DEFAULT_PERSONALITY_CONFIG,
   DEFAULT_SETTINGS,
   normalizeSettings,
 } from "../../src/config/settings.js";
@@ -37,6 +38,10 @@ describe("normalizeSettings", () => {
           maxToolCalls: 0,
           requestTimeoutMs: 500,
         },
+        personality: {
+          mode: "roast",
+          humourLevel: "high",
+        },
       })
     ).toEqual({
       logLevel: "debug",
@@ -58,7 +63,19 @@ describe("normalizeSettings", () => {
         maxToolCalls: 1,
         requestTimeoutMs: 2000,
       },
+      personality: {
+        mode: "roast",
+        humourLevel: "high",
+      },
     });
+
+    const proSettings = normalizeSettings({
+      personality: { mode: "professional", humourLevel: "high" },
+    });
+    expect(proSettings.personality).toEqual({ mode: "professional", humourLevel: "high" });
+    expect(normalizeSettings({ personality: { mode: "bad" } }).personality).toEqual(
+      DEFAULT_PERSONALITY_CONFIG
+    );
   });
 
   it("blocks remote endpoints unless allowRemoteEndpoint is explicitly enabled", () => {

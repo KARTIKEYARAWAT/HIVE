@@ -4,11 +4,16 @@ import {
   type AgentInvestigationState,
   type AgentRuntimeKind,
   type BridgeCommandId,
+  type ConversationModality,
+  type ConversationSessionSnapshot,
+  type ConversationSummaryItem,
   type DiagnosticEvent,
   type ExtensionToWebviewMessage,
+  type HumourLevel,
   type InvestigationMode,
   type NavigationOutcome,
   type NavigationSourceReference,
+  type PersonalityMode,
   type RetrievalSearchResponse,
   type ScanState,
   type WebviewToExtensionMessage,
@@ -53,6 +58,32 @@ export interface AgentBridgeActions {
   cancel(runId?: string): boolean;
 }
 
+export interface ConversationStateBundle {
+  readonly session: ConversationSessionSnapshot;
+  readonly sessions: readonly ConversationSummaryItem[];
+}
+
+export interface ConversationBridgeActions {
+  getSnapshot(): Promise<ConversationStateBundle>;
+  send(
+    options: {
+      readonly query: string;
+      readonly mode?: InvestigationMode;
+      readonly sessionId?: string;
+      readonly modality?: ConversationModality;
+    },
+    onUpdate: (bundle: ConversationStateBundle) => void
+  ): Promise<ConversationStateBundle>;
+  cancel(sessionId?: string): boolean;
+  newSession(title?: string): Promise<ConversationStateBundle>;
+  switchSession(sessionId: string): Promise<ConversationStateBundle>;
+  setPersonality(options: {
+    readonly mode?: PersonalityMode;
+    readonly humourLevel?: HumourLevel;
+    readonly sessionId?: string;
+  }): Promise<ConversationStateBundle>;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -72,6 +103,7 @@ export class MessageRouter {
   private readonly retrievalActions: RetrievalBridgeActions | undefined;
   private readonly navigationActions: NavigationBridgeActions | undefined;
   private readonly agentActions: AgentBridgeActions | undefined;
+  private readonly conversationActions: ConversationBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -82,6 +114,7 @@ export class MessageRouter {
     retrievalActions?: RetrievalBridgeActions;
     navigationActions?: NavigationBridgeActions;
     agentActions?: AgentBridgeActions;
+    conversationActions?: ConversationBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
@@ -90,6 +123,7 @@ export class MessageRouter {
     this.retrievalActions = options.retrievalActions;
     this.navigationActions = options.navigationActions;
     this.agentActions = options.agentActions;
+    this.conversationActions = options.conversationActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -137,6 +171,18 @@ export class MessageRouter {
     });
   }
 
+  async sendConversationState(transport: MessageTransport): Promise<void> {
+    if (this.conversationActions === undefined) {
+      return;
+    }
+    const bundle = await this.conversationActions.getSnapshot();
+    await this.safePost(transport, {
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:state",
+      payload: bundle,
+    });
+  }
+
   async sendScanProgress(
     transport: MessageTransport,
     progress: ScanProgressNotification
@@ -176,6 +222,7 @@ export class MessageRouter {
       case "webview:ready":
         this.logger.info("Webview connected and ready");
         await this.sendSnapshot(transport);
+        await this.sendConversationState(transport);
         await this.sendDiagnosticEvent(
           transport,
           "info",
@@ -344,6 +391,83 @@ export class MessageRouter {
           "extension",
           cancelled ? "Investigation cancellation requested." : "No active investigation to cancel."
         );
+        return;
+      }
+
+      case "conversation:send": {
+        if (this.conversationActions === undefined) {
+          await this.safePost(transport, {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "error:protocol",
+            payload: {
+              code: "CONVERSATION_UNAVAILABLE",
+              message: "Conversation manager is not configured in the extension host.",
+            },
+          });
+          return;
+        }
+        const finalBundle = await this.conversationActions.send(message.payload, (liveBundle) => {
+          void this.safePost(transport, {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "conversation:state",
+            payload: liveBundle,
+          });
+        });
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:state",
+          payload: finalBundle,
+        });
+        return;
+      }
+
+      case "conversation:cancel": {
+        const cancelled = this.conversationActions?.cancel(message.payload?.sessionId) ?? false;
+        await this.sendDiagnosticEvent(
+          transport,
+          "info",
+          "extension",
+          cancelled ? "Conversation turn cancellation requested." : "No active conversation turn to cancel."
+        );
+        return;
+      }
+
+      case "conversation:newSession": {
+        if (this.conversationActions === undefined) {
+          return;
+        }
+        const bundle = await this.conversationActions.newSession(message.payload?.title);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:state",
+          payload: bundle,
+        });
+        return;
+      }
+
+      case "conversation:switchSession": {
+        if (this.conversationActions === undefined) {
+          return;
+        }
+        const bundle = await this.conversationActions.switchSession(message.payload.sessionId);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:state",
+          payload: bundle,
+        });
+        return;
+      }
+
+      case "conversation:setPersonality": {
+        if (this.conversationActions === undefined) {
+          return;
+        }
+        const bundle = await this.conversationActions.setPersonality(message.payload);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:state",
+          payload: bundle,
+        });
         return;
       }
     }

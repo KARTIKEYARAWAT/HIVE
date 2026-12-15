@@ -73,6 +73,14 @@
       {
         "command": "hive.investigate",
         "title": "HIVE: Investigate Across Layers"
+      },
+      {
+        "command": "hive.newConversation",
+        "title": "HIVE: New Conversation"
+      },
+      {
+        "command": "hive.switchPersonality",
+        "title": "HIVE: Switch Companion Personality"
       }
     ],
     "configuration": {
@@ -186,6 +194,29 @@
           "minimum": 2000,
           "maximum": 180000,
           "description": "Timeout in milliseconds for local LLM generation requests."
+        },
+        "hive.companion.personalityMode": {
+          "type": "string",
+          "enum": [
+            "best_friend",
+            "roast",
+            "professional",
+            "senior_developer",
+            "teaching"
+          ],
+          "default": "senior_developer",
+          "description": "Default conversational personality mode for HIVE."
+        },
+        "hive.companion.humourLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "low",
+          "description": "Default contextual humour intensity (automatically suppressed during critical debugging, security issues, or distress)."
         }
       }
     }

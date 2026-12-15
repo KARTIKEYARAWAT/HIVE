@@ -134,6 +134,13 @@ export class HiveViewProvider implements vscode.WebviewViewProvider {
     );
   }
 
+  async refreshConversation(): Promise<void> {
+    if (this.activeTransport === undefined) {
+      return;
+    }
+    await this.messageRouter.sendConversationState(this.activeTransport);
+  }
+
   async postScanProgress(progress: ScanProgressNotification): Promise<void> {
     if (this.activeTransport === undefined) {
       return;

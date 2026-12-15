@@ -57,6 +57,81 @@ export interface AgentInvestigationState {
   readonly durationMs: number;
 }
 
+export type PersonalityMode =
+  | "best_friend"
+  | "roast"
+  | "professional"
+  | "senior_developer"
+  | "teaching";
+
+export type HumourLevel = "off" | "low" | "medium" | "high";
+
+export interface PersonalityConfig {
+  readonly mode: PersonalityMode;
+  readonly humourLevel: HumourLevel;
+}
+
+export type ConversationRole = "user" | "assistant" | "system";
+
+export type ConversationModality = "text" | "voice";
+
+export interface ActiveEditorContextSummary {
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly relativePath: string | null;
+  readonly cursorLine: number | null;
+  readonly currentSymbol: {
+    readonly name: string;
+    readonly kind: string;
+    readonly startLine: number;
+    readonly endLine: number;
+  } | null;
+  readonly selectedCode: {
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly text: string;
+  } | null;
+}
+
+export interface ConversationMessageRecord {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly role: ConversationRole;
+  readonly modality: ConversationModality;
+  readonly content: string;
+  readonly timestamp: string;
+  readonly personalityMode: PersonalityMode;
+  readonly mode: InvestigationMode;
+  readonly evidence: readonly RetrievalEvidenceItem[];
+  readonly status: "streaming" | "completed" | "cancelled" | "failed";
+  readonly errorMessage: string | null;
+}
+
+export interface ConversationSessionSnapshot {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly workspaceName: string;
+  readonly activeEditorContext: ActiveEditorContextSummary | null;
+  readonly pinnedFiles: readonly NavigationSourceReference[];
+  readonly personality: PersonalityConfig;
+  readonly lastInvestigationSummary: string | null;
+  readonly lastInvestigationStatus: AgentExecutionStatus | null;
+  readonly isRunning: boolean;
+  readonly statusMessage: string | null;
+  readonly humourSuppressedReason: string | null;
+  readonly messages: readonly ConversationMessageRecord[];
+}
+
+export interface ConversationSummaryItem {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messageCount: number;
+  readonly personalityMode: PersonalityMode;
+}
+
 export interface ScannerSettings {
   readonly includePatterns: readonly string[];
   readonly excludePatterns: readonly string[];
@@ -70,6 +145,7 @@ export interface HiveSettings {
   readonly autoRefreshOnFocus: boolean;
   readonly scanner: ScannerSettings;
   readonly llm?: LlmSettings;
+  readonly personality?: PersonalityConfig;
 }
 
 export interface WorkspaceFolderSummary {
@@ -236,6 +312,46 @@ export type WebviewToExtensionMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:send";
+      readonly payload: {
+        readonly query: string;
+        readonly mode?: InvestigationMode;
+        readonly sessionId?: string;
+        readonly modality?: ConversationModality;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:cancel";
+      readonly payload?: {
+        readonly sessionId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:newSession";
+      readonly payload?: {
+        readonly title?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:switchSession";
+      readonly payload: {
+        readonly sessionId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:setPersonality";
+      readonly payload: {
+        readonly mode?: PersonalityMode;
+        readonly humourLevel?: HumourLevel;
+        readonly sessionId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:ping";
       readonly payload: {
         readonly nonce: string;
@@ -285,6 +401,14 @@ export type ExtensionToWebviewMessage =
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "agent:state";
       readonly payload: AgentInvestigationState;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "conversation:state";
+      readonly payload: {
+        readonly session: ConversationSessionSnapshot;
+        readonly sessions: readonly ConversationSummaryItem[];
+      };
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -560,6 +684,156 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       };
     }
 
+    case "conversation:send": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["query"] !== "string" || payload["query"].trim() === "") {
+        return { ok: false, reason: "conversation:send requires a non-empty string payload.query." };
+      }
+      const modeRaw = payload["mode"];
+      if (modeRaw !== undefined && modeRaw !== "search" && modeRaw !== "explain" && modeRaw !== "investigate") {
+        return { ok: false, reason: "conversation:send payload.mode must be search, explain, or investigate." };
+      }
+      const sessionIdRaw = payload["sessionId"];
+      if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== "string" || sessionIdRaw.trim() === "")) {
+        return { ok: false, reason: "conversation:send payload.sessionId must be a non-empty string." };
+      }
+      const modalityRaw = payload["modality"];
+      if (modalityRaw !== undefined && modalityRaw !== "text" && modalityRaw !== "voice") {
+        return { ok: false, reason: "conversation:send payload.modality must be text or voice." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:send",
+          payload: {
+            query: payload["query"].trim(),
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+            ...(typeof sessionIdRaw === "string" ? { sessionId: sessionIdRaw.trim() } : {}),
+            ...(modalityRaw !== undefined ? { modality: modalityRaw } : {}),
+          },
+        },
+      };
+    }
+
+    case "conversation:cancel": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "conversation:cancel" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "conversation:cancel payload must be an object when provided." };
+      }
+      const sessionIdRaw = payload["sessionId"];
+      if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== "string" || sessionIdRaw.trim() === "")) {
+        return { ok: false, reason: "conversation:cancel payload.sessionId must be a non-empty string." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:cancel",
+          ...(typeof sessionIdRaw === "string" ? { payload: { sessionId: sessionIdRaw.trim() } } : {}),
+        },
+      };
+    }
+
+    case "conversation:newSession": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "conversation:newSession" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "conversation:newSession payload must be an object when provided." };
+      }
+      const titleRaw = payload["title"];
+      if (titleRaw !== undefined && typeof titleRaw !== "string") {
+        return { ok: false, reason: "conversation:newSession payload.title must be a string." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:newSession",
+          ...(typeof titleRaw === "string" && titleRaw.trim() !== ""
+            ? { payload: { title: titleRaw.trim().slice(0, 120) } }
+            : {}),
+        },
+      };
+    }
+
+    case "conversation:switchSession": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["sessionId"] !== "string" ||
+        payload["sessionId"].trim() === ""
+      ) {
+        return {
+          ok: false,
+          reason: "conversation:switchSession requires a non-empty string payload.sessionId.",
+        };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:switchSession",
+          payload: { sessionId: payload["sessionId"].trim() },
+        },
+      };
+    }
+
+    case "conversation:setPersonality": {
+      const payload = raw["payload"];
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "conversation:setPersonality requires an object payload." };
+      }
+      const modeRaw = payload["mode"];
+      if (
+        modeRaw !== undefined &&
+        modeRaw !== "best_friend" &&
+        modeRaw !== "roast" &&
+        modeRaw !== "professional" &&
+        modeRaw !== "senior_developer" &&
+        modeRaw !== "teaching"
+      ) {
+        return { ok: false, reason: "conversation:setPersonality payload.mode is invalid." };
+      }
+      const humourRaw = payload["humourLevel"];
+      if (
+        humourRaw !== undefined &&
+        humourRaw !== "off" &&
+        humourRaw !== "low" &&
+        humourRaw !== "medium" &&
+        humourRaw !== "high"
+      ) {
+        return { ok: false, reason: "conversation:setPersonality payload.humourLevel is invalid." };
+      }
+      const sessionIdRaw = payload["sessionId"];
+      if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== "string" || sessionIdRaw.trim() === "")) {
+        return { ok: false, reason: "conversation:setPersonality payload.sessionId must be a non-empty string." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "conversation:setPersonality",
+          payload: {
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+            ...(humourRaw !== undefined ? { humourLevel: humourRaw } : {}),
+            ...(typeof sessionIdRaw === "string" ? { sessionId: sessionIdRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -600,6 +874,7 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "retrieval:result" ||
     type === "navigation:result" ||
     type === "agent:state" ||
+    type === "conversation:state" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

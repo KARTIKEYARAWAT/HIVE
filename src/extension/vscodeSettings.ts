@@ -30,6 +30,10 @@ export function readVscodeHiveSettings(): HiveSettings {
       maxToolCalls: config.get<unknown>("agent.maxToolCalls"),
       requestTimeoutMs: config.get<unknown>("llm.requestTimeoutMs"),
     },
+    personality: {
+      mode: config.get<unknown>("companion.personalityMode"),
+      humourLevel: config.get<unknown>("companion.humourLevel"),
+    },
   });
 }
 

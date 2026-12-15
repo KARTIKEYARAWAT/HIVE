@@ -225,6 +225,8 @@ async function main() {
       "hive.searchCode",
       "hive.navigateToSymbol",
       "hive.investigate",
+      "hive.newConversation",
+      "hive.switchPersonality",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -334,6 +336,38 @@ async function main() {
     const agentOut = await agentPromise;
     if (!agentOut.payload.evidence.some((e) => e.relativePath === "src/a.ts")) {
       throw new Error("Packaged agent:investigate deterministic search did not return src/a.ts.");
+    }
+
+    const convNewPromise = waitForPostedMessage(
+      (m) => m.type === "conversation:state" && m.payload.session.title === "Pkg Session"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "conversation:newSession",
+      payload: { title: "Pkg Session" },
+    });
+    const convNew = await convNewPromise;
+    const convSendPromise = waitForPostedMessage(
+      (m) =>
+        m.type === "conversation:state" &&
+        m.payload.session.sessionId === convNew.payload.session.sessionId &&
+        !m.payload.session.isRunning &&
+        m.payload.session.messages.some(
+          (msg) => msg.role === "assistant" && msg.status === "completed"
+        )
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "conversation:send",
+      payload: {
+        query: "helloPkg",
+        mode: "search",
+        sessionId: convNew.payload.session.sessionId,
+      },
+    });
+    const convSent = await convSendPromise;
+    if (!convSent.payload.session.pinnedFiles.some((f) => f.relativePath === "src/a.ts")) {
+      throw new Error("Packaged conversation:send search turn did not pin src/a.ts.");
     }
     await ext.deactivate();
 

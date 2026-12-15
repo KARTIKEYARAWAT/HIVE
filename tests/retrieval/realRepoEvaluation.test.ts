@@ -192,7 +192,7 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
   },
   {
     id: "r24",
-    query: "WebRTC microphone voice transcription pipeline",
+    query: "WebRTC microphone audio transcription pipeline",
     category: "negative",
     expectedPaths: [],
   },

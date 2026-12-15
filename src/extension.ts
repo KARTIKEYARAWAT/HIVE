@@ -2,7 +2,9 @@ import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
 import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
-import { DEFAULT_LLM_SETTINGS } from "./config/settings.js";
+import { DEFAULT_LLM_SETTINGS, DEFAULT_PERSONALITY_CONFIG } from "./config/settings.js";
+import type { ActiveEditorContextSummary } from "./contracts/messages.js";
+import { ConversationManager } from "./conversation/conversationManager.js";
 import { HiveService } from "./core/hiveService.js";
 import { MessageRouter } from "./core/messageRouter.js";
 import { createBridgeCommandExecutor, registerHiveCommands } from "./extension/commands.js";
@@ -21,9 +23,14 @@ import { CodeParserService } from "./parser/codeParserService.js";
 import { createDefaultWasmAssetPaths } from "./parser/treeSitterRuntime.js";
 import { HybridRetriever } from "./retrieval/hybridRetriever.js";
 import { resolveRipgrepBinaryWithDiagnostics } from "./retrieval/ripgrepSearcher.js";
+import {
+  InMemoryConversationStore,
+  SqliteConversationStore,
+  type ConversationStore,
+} from "./storage/conversationStore.js";
 import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
 import { PersistentIndexer } from "./storage/persistentIndexer.js";
-import { openManagedSqliteDatabase } from "./storage/sqliteDatabase.js";
+import { openManagedSqliteDatabase, type ManagedSqliteConnection } from "./storage/sqliteDatabase.js";
 import { WorkspaceWatchCoordinator } from "./workspace/fileWatcher.js";
 import { ScanScheduler } from "./workspace/scanScheduler.js";
 
@@ -65,11 +72,12 @@ export function activate(context: vscode.ExtensionContext): void {
     path.join(os.tmpdir(), "hive-storage");
   const dbPath = path.join(storageBaseDir, "hive-index.sqlite");
 
+  let dbConnection: ManagedSqliteConnection | undefined;
   let repository: HiveIndexRepository | undefined;
   let persistentIndexer: PersistentIndexer | undefined;
   try {
-    const connection = openManagedSqliteDatabase({ dbPath, logger });
-    repository = new HiveIndexRepository(connection);
+    dbConnection = openManagedSqliteDatabase({ dbPath, logger });
+    repository = new HiveIndexRepository(dbConnection);
     persistentIndexer = new PersistentIndexer({
       repository,
       parserService,
@@ -190,6 +198,90 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  let conversationStore: ConversationStore;
+  if (dbConnection !== undefined) {
+    try {
+      conversationStore = new SqliteConversationStore(dbConnection);
+    } catch (error) {
+      logger.error("Failed to initialize SQLite conversation store; using in-memory fallback", error);
+      conversationStore = new InMemoryConversationStore();
+    }
+  } else {
+    conversationStore = new InMemoryConversationStore();
+  }
+
+  const getActiveEditorContext = async (): Promise<ActiveEditorContextSummary | null> => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      return null;
+    }
+    const fsPath = editor.document.uri.fsPath;
+    const root = getVscodeWorkspaceRoots().find((candidate) => {
+      const rel = path.relative(candidate.rootPath, fsPath);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    });
+    if (!root) {
+      return null;
+    }
+    const relativePath = path.relative(root.rootPath, fsPath).replace(/\\/g, "/");
+    const cursorLine = editor.selection.active.line + 1;
+
+    let currentSymbol: ActiveEditorContextSummary["currentSymbol"] = null;
+    if (repository !== undefined && !repository.isClosed()) {
+      const fileRecord = repository.getFileByPath(fsPath);
+      if (fileRecord !== null) {
+        const symbols = repository.getSymbolsForFile(fileRecord.id);
+        let bestSpan = Number.POSITIVE_INFINITY;
+        for (const sym of symbols) {
+          if (sym.startLine <= cursorLine && cursorLine <= sym.endLine) {
+            const span = sym.endLine - sym.startLine;
+            if (span <= bestSpan) {
+              bestSpan = span;
+              currentSymbol = {
+                name: sym.name,
+                kind: sym.kind,
+                startLine: sym.startLine,
+                endLine: sym.endLine,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    const hasSelection = !editor.selection.isEmpty;
+    return {
+      rootId: root.id,
+      rootName: root.name,
+      relativePath,
+      cursorLine,
+      currentSymbol,
+      selectedCode: hasSelection
+        ? {
+            startLine: editor.selection.start.line + 1,
+            endLine: editor.selection.end.line + 1,
+            text: editor.document.getText(editor.selection).slice(0, 4000),
+          }
+        : null,
+    };
+  };
+
+  const conversationManager = new ConversationManager({
+    coordinator: investigationCoordinator,
+    store: conversationStore,
+    getWorkspaceInfo: () => {
+      const roots = getVscodeWorkspaceRoots();
+      return {
+        workspaceId: roots[0]?.id ?? null,
+        workspaceName: hiveService.getWorkspaceStatus().workspaceName,
+      };
+    },
+    getDefaultPersonality: () =>
+      hiveService.getSettings().personality ?? DEFAULT_PERSONALITY_CONFIG,
+    getActiveEditorContext,
+    logger,
+  });
+
   const commandExecutor = createBridgeCommandExecutor({
     outputChannel,
     logger,
@@ -247,6 +339,14 @@ export function activate(context: vscode.ExtensionContext): void {
         }),
       cancel: (runId) => investigationCoordinator.cancelActiveRun(runId),
     },
+    conversationActions: {
+      getSnapshot: () => conversationManager.getSnapshot(),
+      send: (opts, onUpdate) => conversationManager.sendMessage(opts, onUpdate),
+      cancel: (sessionId) => conversationManager.cancelActiveTurn(sessionId),
+      newSession: (title) => conversationManager.createNewSession(title),
+      switchSession: (sessionId) => conversationManager.switchSession(sessionId),
+      setPersonality: (opts) => conversationManager.setPersonality(opts),
+    },
     logger,
   });
 
@@ -268,6 +368,7 @@ export function activate(context: vscode.ExtensionContext): void {
     retriever,
     navigationService,
     investigationCoordinator,
+    conversationManager,
     outputChannel,
     logger,
   });
@@ -278,6 +379,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     disposed = true;
+    conversationManager.dispose();
     investigationCoordinator.dispose();
     scanScheduler.cancelActiveScan();
     persistentIndexer?.requestShutdown();
@@ -301,8 +403,16 @@ export function activate(context: vscode.ExtensionContext): void {
         folderCount: vscode.workspace.workspaceFolders?.length ?? 0,
       });
       void viewProviderRef.current?.refresh();
+      void viewProviderRef.current?.refreshConversation();
       void scanScheduler.scheduleScan("workspace-folders-changed");
     }),
+    ...(typeof vscode.window.onDidChangeActiveTextEditor === "function"
+      ? [
+          vscode.window.onDidChangeActiveTextEditor(() => {
+            void viewProviderRef.current?.refreshConversation();
+          }),
+        ]
+      : []),
     {
       dispose: () => {
         void shutdownSync();

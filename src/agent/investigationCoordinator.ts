@@ -134,6 +134,9 @@ export class InvestigationCoordinator {
 
   async investigate(options: {
     readonly query: string;
+    readonly retrievalQuery?: string;
+    readonly modelPromptOverride?: string;
+    readonly systemInstructionAppendix?: string;
     readonly mode?: InvestigationMode;
     readonly runtime?: AgentRuntimeKind;
     readonly allowNavigation?: boolean;
@@ -141,6 +144,8 @@ export class InvestigationCoordinator {
     readonly signal?: AbortSignal;
   }): Promise<AgentInvestigationState> {
     const trimmedQuery = options.query.trim();
+    const effectiveRetrievalQuery = (options.retrievalQuery ?? trimmedQuery).trim() || trimmedQuery;
+    const effectiveModelQuery = (options.modelPromptOverride ?? trimmedQuery).trim() || trimmedQuery;
     const llmSettings = this.deps.getLlmSettings();
     const resolvedMode = resolveExecutionMode(trimmedQuery, options.mode);
     const resolvedRuntime = options.runtime ?? llmSettings.runtime;
@@ -217,7 +222,7 @@ export class InvestigationCoordinator {
 
       // 1. Simple search stays deterministic via HybridRetriever without any LLM call.
       if (resolvedMode === "search") {
-        const result = await this.deps.retriever.retrieve(trimmedQuery, {
+        const result = await this.deps.retriever.retrieve(effectiveRetrievalQuery, {
           signal: controller.signal,
         });
         for (const e of result.evidence) {
@@ -249,7 +254,7 @@ export class InvestigationCoordinator {
       // 2. Straightforward explanation: single retrieval + 1 grounded model call.
       if (resolvedMode === "explain") {
         const retStart = Date.now();
-        const retrieval = await this.deps.retriever.retrieve(trimmedQuery, {
+        const retrieval = await this.deps.retriever.retrieve(effectiveRetrievalQuery, {
           maxResults: 6,
           maxTokens: 2200,
           signal: controller.signal,
@@ -310,16 +315,20 @@ export class InvestigationCoordinator {
         let modelError: string | null = null;
         const modelStart = Date.now();
 
+        const explainSystemPrompt = [
+          "Explain the code strictly from the supplied HIVE source evidence. Cite relative file paths and line numbers. Never invent unprinted behavior.",
+          ...(options.systemInstructionAppendix ? [options.systemInstructionAppendix] : []),
+        ].join("\n\n");
+
         for await (const chunk of provider.generate({
           messages: [
             {
               role: "system",
-              content:
-                "Explain the code strictly from the supplied HIVE source evidence. Cite relative file paths and line numbers. Never invent unprinted behavior.",
+              content: explainSystemPrompt,
             },
             {
               role: "user",
-              content: `Question: ${trimmedQuery}\n\n${retrieval.formattedContext}`,
+              content: `Question: ${effectiveModelQuery}\n\n${retrieval.formattedContext}`,
             },
           ],
           stream: true,
@@ -401,11 +410,16 @@ export class InvestigationCoordinator {
       const runtimeAdapter = this.createRuntimeAdapter(resolvedRuntime, llmSettings);
       let accumulatedText = "";
 
+      const baseSystemInstruction = buildInvestigationSystemInstruction(workflow);
+      const fullSystemInstruction = options.systemInstructionAppendix
+        ? `${baseSystemInstruction}\n\n${options.systemInstructionAppendix}`
+        : baseSystemInstruction;
+
       for await (const event of runtimeAdapter.run(
         {
           runId,
-          query: trimmedQuery,
-          systemInstruction: buildInvestigationSystemInstruction(workflow),
+          query: effectiveModelQuery,
+          systemInstruction: fullSystemInstruction,
           workflow,
           maxSteps: llmSettings.maxSteps,
           maxToolCalls: llmSettings.maxToolCalls,
