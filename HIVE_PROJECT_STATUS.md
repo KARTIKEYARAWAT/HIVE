@@ -22,9 +22,9 @@
   - Enhanced `SearchCard` result items displaying symbol/result title, file path, line/column range, code snippet preview, and relevance explanation with click-to-open navigation, plus `hive.navigateToSymbol` and `hive.searchCode` QuickPick editor jumping.
 - **Phase 06**: Google ADK & Agent Orchestration (`src/agent/`, `dist/adk-sidecar.mjs`, `src/contracts/messages.ts`, `src/config/settings.ts`, `src/core/messageRouter.ts`, `src/extension/commands.ts`, `src/webview/components/AgentCard.tsx`):
   - **Part A Feasibility**: Pinned `@google/adk@2.6.0` + `zod@4.6.7`. Proved CJS Extension Host bundling fails on 15+ dynamic optional `require(...)` calls (and would inflate `dist/extension.js` and risk `node-sqlite3-wasm` ESM incompatibilities), whereas isolating ADK into a minified Node ESM sidecar (`dist/adk-sidecar.mjs`, `4.1 MB`, launched via `ELECTRON_RUN_AS_NODE=1` / `process.execPath`) cleanly separates runtime dependencies, enables hard process cancellation, and keeps all workspace/SQLite/navigation permissions in the Extension Host.
-  - **Model & Runtime Adapters (`src/agent/modelProviders.ts`, `src/agent/runtimeAdapters.ts`)**: `OllamaModelProvider` (streaming NDJSON + native `tool_calls` + text-JSON / multi-object NDJSON fallback + schema-wrapper unwrapping for small local models such as `qwen2.5-coder:3b`) and `MockModelProvider`, powering `AdkSidecarRuntimeAdapter` (`Workflow` + `FunctionNode` + `LlmAgent` + `InMemoryRunner`) alongside `DirectModelRuntimeAdapter`.
-  - **9 Narrow Typed HIVE Tools (`src/agent/hiveTools.ts`, `src/agent/toolPermissions.ts`)**: Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, `openSourceLocation` (explicitly permission-gated), and `retrievePreviousInvestigation` (honestly reports unavailable until Phase 07+), enforcing workspace root containment, sensitive-file rejection, exclusion checks, symlink escape protection, bounded line reads, and `maxToolCalls` limits.
-  - **Coordinator & Routing Split (`src/agent/investigationCoordinator.ts`, `src/agent/graphWorkflows.ts`)**: Deterministic `search` (0 LLM calls via `HybridRetriever`), single-call grounded `explain` (1 model call), and multi-step `investigate` ADK/Direct trace workflows (`flagship_layer_trace` / `general_code_investigation`) with live trace streaming, `AbortSignal` cancellation, and `AgentCard` / `hive.investigate` integration.
+  - **Model & Runtime Adapters (`src/agent/modelProviders.ts`, `src/agent/runtimeAdapters.ts`)**: `OllamaModelProvider` (streaming NDJSON + native `tool_calls` + text-JSON / multi-object NDJSON fallback + schema-wrapper unwrapping + malformed JSON/chunk isolation + loopback-by-default endpoint validation unless `allowRemoteEndpoint: true`) and `MockModelProvider`, powering `AdkSidecarRuntimeAdapter` (isolated ESM child process with `ELECTRON_RUN_AS_NODE` only under Electron, `EPIPE`/stream error handling, 512 KB line cap, listener cleanup, `SIGTERM->SIGKILL` cancellation escalation) alongside `DirectModelRuntimeAdapter`.
+  - **9 Narrow Typed HIVE Tools (`src/agent/hiveTools.ts`, `src/agent/toolPermissions.ts`)**: `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, `openSourceLocation` (explicitly permission-gated), and `retrievePreviousInvestigation` (honestly reports unavailable until Phase 07+), enforcing workspace root containment, canonical `realpath` symlink checks, `O_NOFOLLOW` file-descriptor verification, sensitive/excluded/oversized (`maxFileSizeKb`)/binary rejection, and central per-run `maxToolCalls` limits.
+  - **Coordinator & Routing Split (`src/agent/investigationCoordinator.ts`, `src/agent/graphWorkflows.ts`)**: Deterministic `search` (0 LLM calls via `HybridRetriever`), single-call grounded `explain` (1 model call), and multi-step `investigate` ADK/Direct trace workflows with monotonic stale-run guards, `AbortSignal` cancellation, and `AgentCard` / `hive.investigate` UI recovery on `error:protocol`.
 
 ## Existing Architecture
 ```text
@@ -121,8 +121,8 @@ Measured after Phase 06 (`OracleMaxP@5 = 0.355`, `r23`/`r26` negative queries up
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`28` test files, `95` tests).
-- `npm run build`: Build production extension bundle (`743.1 KB`), Webview bundle (`241.1 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
+- `npm test`: Run Vitest suite (`29` test files, `104` tests).
+- `npm run build`: Build production extension bundle (`748.1 KB`), Webview bundle (`241.4 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 9 commands, search, navigation & agent round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
@@ -137,5 +137,12 @@ Measured after Phase 06 (`OracleMaxP@5 = 0.355`, `r23`/`r26` negative queries up
 - **Phase 07+ — Persistent Investigation Memory & Local Voice**: Cross-session investigation persistence and local speech-to-text / voice companion.
 
 ## Outstanding Decisions
-- Confirm default local Ollama model recommendations and streaming bridge protocol for Phase 06.
-- Confirm whether Phase 06 should support optional user-configurable context token budgets per model window.
+1. **Default Ollama model recommendations — Implemented (Phase 06)**:
+   - Settled on `qwen2.5-coder:3b` at loopback `http://127.0.0.1:11434` (`DEFAULT_LLM_SETTINGS` in `src/config/settings.ts` and `package.json` `hive.llm.*` / `hive.agent.*`), restricted to loopback unless `application`-scoped `hive.llm.allowRemoteEndpoint` is `true`, with `tryExtractTextToolCalls` and budget termination mitigating small-model JSON quirks.
+2. **Streaming bridge protocol — Implemented (Phase 06)**:
+   - Settled on validated `PROTOCOL_VERSION = 1` Webview messages (`agent:investigate`, `agent:cancel`, and streaming `agent:state` in `src/contracts/messages.ts` / `src/core/messageRouter.ts` / `src/webview/components/AgentCard.tsx`) backed by NDJSON stdio sidecar IPC (`dist/adk-sidecar.mjs`).
+3. **Optional per-model context token budgets — Deliberately deferred (Open for Phase 07+)**:
+   - Not exposed in user settings yet (`src/config/settings.ts` / `package.json`); Phase 06 uses fixed bounded defaults (`maxTokens: 1600` in `hiveTools.ts` `searchWorkspace`, `maxTokens: 2200` in `investigationCoordinator.ts` `explain` mode, `maxFileLinesPerRead: 120` in `toolPermissions.ts`, and `num_ctx: 8192` in `modelProviders.ts` / `adkSidecarEntry.ts`). Supporting model-specific adaptive retrieval token budgets (`hive.agent.contextMaxTokens`) remains open for Phase 07+.
+4. **Phase 07+ Architecture Decisions — Undecided / Open**:
+   - Persistent investigation memory storage schema (SQLite tables and retention policy) for `retrievePreviousInvestigation`.
+   - Cross-platform local speech-to-text / voice synthesis runtime compatible with VS Code extension packaging.

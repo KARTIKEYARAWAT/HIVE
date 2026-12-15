@@ -12,6 +12,7 @@ export default defineConfig({
     include: ["tests/**/*.test.ts", "tests/**/*.test.tsx"],
     exclude: ["node_modules", "dist", "tests/fixtures/**"],
     testTimeout: 15_000,
+    maxWorkers: 4,
     clearMocks: true,
     restoreMocks: true,
   },

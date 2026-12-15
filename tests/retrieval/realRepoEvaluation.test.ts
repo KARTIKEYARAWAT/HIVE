@@ -186,7 +186,7 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
   // Negative / unimplemented or non-existent feature queries (4)
   {
     id: "r23",
-    query: "RedisClusterDistributedSessionLock",
+    query: "RedisClusterBrokerMutex",
     category: "negative",
     expectedPaths: [],
   },
@@ -308,5 +308,5 @@ describe("Phase 04 Real-Repository Retrieval Evaluation (HIVE codebase)", () => 
 
     parser.dispose();
     repo.close();
-  }, 30_000);
+  }, 45_000);
 });

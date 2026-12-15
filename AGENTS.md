@@ -92,7 +92,8 @@ Every phase must include automated verification covering:
 
 ## 6. Security Principles
 
-- **Local-First by Default**: Never exfiltrate source code, workspace paths, or telemetry to external services without explicit user action and phase approval.
+- **Local-First by Default**: Never exfiltrate source code, workspace paths, or telemetry to external services without explicit user action and phase approval. Restrict `hive.llm.endpoint` to loopback hosts (`127.0.0.1`, `localhost`, `::1`) unless the user explicitly enables `application`-scoped `hive.llm.allowRemoteEndpoint`.
+- **Isolated Sidecar Boundary**: Spawn `dist/adk-sidecar.mjs` with `ELECTRON_RUN_AS_NODE=1` only inside Electron hosts, keep all filesystem/SQLite/navigation access inside the Extension Host, and enforce `O_NOFOLLOW` + canonical `realpath` + `maxFileSizeKb` checks on every tool read.
 - **Strict Webview CSP**: Enforce `default-src 'none'`, nonce-scoped scripts, and `localResourceRoots` restricted to `dist/`. Never allow `unsafe-inline` scripts or remote script sources.
 - **Untrusted Message Boundary**: Treat all `webview.onDidReceiveMessage` payloads as untrusted input. Validate protocol version, message type, payload fields, and command allowlists (`ALLOWED_BRIDGE_COMMANDS`) before execution.
 - **Command Allowlisting**: Only explicitly allowlisted bridge commands may be invoked from the Webview.

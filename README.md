@@ -4,41 +4,40 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–04 completed and Phase 05 (VS Code Source Navigation) implemented with automated unit, integration, contract, UI, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 06** (Local LLM Inference & Grounded Explanation via Ollama) and **Phase 07+** (Agent Orchestration and Local Voice) are planned and not yet implemented.
+> **Current Stage:** Phases 00–05 and **Phase 06 (Google ADK & Agent Orchestration)** are implemented and verified with automated unit, contract, security, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing across Windows, Linux, and macOS CI; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 07+** (Persistent Investigation Memory & Local Voice) is planned and not yet implemented.
 
 ---
 
 ## Architecture Overview
 
-HIVE enforces strict boundaries between pure domain/infrastructure modules and VS Code host/Webview adapters (see [AGENTS.md](./AGENTS.md)):
+HIVE enforces strict boundaries between pure domain/infrastructure modules, VS Code host/Webview adapters, and the isolated Google ADK sidecar (see [AGENTS.md](./AGENTS.md)):
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ VS Code Extension Host (src/extension.ts, src/extension/)                  │
-│  • Activation, 8 commands (incl. hive.searchCode, hive.navigateToSymbol)   │
+│  • Activation, 9 commands (searchCode, navigateToSymbol, investigate, ...) │
 │  • OutputChannel logging, FileSystemWatcher, settings adapter              │
 │  • HiveViewProvider (CSP-hardened WebviewViewProvider)                     │
 │  • NavigationService (src/extension/navigationService.ts) ──► VS Code Editor
-│     └─ workspace-contained navigation, stable rootId matching,             │
-│        sensitive-file & symlink checks, live symbol revalidation,          │
-│        stale line/column clamping, reveal & range selection                │
+│  • Spawns dist/adk-sidecar.mjs on demand (ELECTRON_RUN_AS_NODE in VS Code) │
 └───────────────┬───────────────────────────────────┬────────────────────────┘
-                │ Typed Bridge                      │ Reads / Queries:
-                │ (src/contracts/messages.ts:       │
-                │  retrieval:*, navigation:*)       │
-                ▼                                   ▼
-┌───────────────────────────────────┐ ┌──────────────────────────────────────┐
-│ React Webview UI (src/webview/)   │ │ Core & Local Engine                  │
-│  • WorkspaceCard & ScanSummaryCard│ │  • Core, Config & Logging            │
-│  • SearchCard (clickable evidence │ │    (src/core/, config/, logging/)    │
-│    & ambiguity candidate chooser) │ │  • Workspace Scanner (src/workspace/)│
-│  • Diagnostics & Capabilities     │ │    (multi-root rootId & filters)     │
-└───────────────────────────────────┘ │  • Tree-sitter WASM (src/parser/)    │
-                                      │  • SQLite + FTS5 (src/storage/)      │
-                                      │    (live symbols & xref resolution)  │
-                                      │  • Hybrid Retrieval (src/retrieval/) │
-                                      │    (evidence w/ rootId & columns)    │
-                                      └──────────────────────────────────────┘
+                │ Typed Bridge                      │ Host-Owned Engine:
+                │ (src/contracts/messages.ts:       │  • Core, Config, Logging
+                │  retrieval:*, navigation:*,       │  • Workspace Scanner (src/workspace/)
+                │  agent:*)                         │  • Tree-sitter WASM (src/parser/)
+                ▼                                   │  • SQLite + FTS5 (src/storage/)
+┌───────────────────────────────────┐               │  • Hybrid Retrieval (src/retrieval/)
+│ React Webview UI (src/webview/)   │               │  • InvestigationCoordinator &
+│  • WorkspaceCard & ScanSummaryCard│               │    9 Narrow HIVE Tools (src/agent/)
+│  • SearchCard (clickable evidence)│               └───────────────┬────────┘
+│  • AgentCard (modes, trace, abort)│                               │ NDJSON Stdio RPC
+│  • Diagnostics & Capabilities     │                               ▼
+└───────────────────────────────────┘               ┌────────────────────────┐
+                                                    │ Isolated ADK Sidecar   │
+                                                    │ dist/adk-sidecar.mjs   │
+                                                    │ (@google/adk Workflow, │
+                                                    │  LlmAgent & Ollama)    │
+                                                    └────────────────────────┘
 ```
 
 ### Implemented Modules
@@ -74,6 +73,12 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
    - Live SQLite symbol revalidation for edited/moved functions, classes, and nested symbols, document line/column clamping (`stale_adjusted`), centered reveal (`TextEditorRevealType.InCenter`), and exact range selection highlighting.
    - Interactive click-to-navigate Webview result cards displaying title/symbol, file path, line/column range, code preview, relevance explanation, and ambiguity candidates, plus Command Palette navigation (`hive.navigateToSymbol` and `hive.searchCode` QuickPick).
 
+7. **Google ADK & Agent Orchestration (`src/agent/`, `dist/adk-sidecar.mjs`, `src/webview/components/AgentCard.tsx`)**
+   - **Controlled ADK ESM Sidecar**: `@google/adk@2.6.0` + `zod@4.6.7` bundled into `dist/adk-sidecar.mjs`, running `Workflow` + `FunctionNode` + `LlmAgent` + `InMemoryRunner` inside an isolated child Node process (`ELECTRON_RUN_AS_NODE=1` under Electron) over bounded stdio NDJSON IPC with hard process cancellation and strict host-side permission isolation.
+   - **Local-First Ollama & Mock Providers**: `OllamaModelProvider` (streaming NDJSON + non-streaming `/api/chat`, native `tool_calls` plus text-JSON/NDJSON fallback and argument unwrapping, malformed JSON checks, loopback-only default endpoints unless `hive.llm.allowRemoteEndpoint` is enabled) and `MockModelProvider` / `DirectModelRuntimeAdapter`.
+   - **9 Narrow Typed HIVE Tools**: Strict `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, permission-gated `openSourceLocation`, and `retrievePreviousInvestigation` (returns `{ available: false }` until Phase 07+), enforcing `maxToolCalls` budgets, `maxFileSizeKb`, sensitive/excluded path guards, canonical `realpath` symlink checks, and `O_NOFOLLOW` descriptor bounds.
+   - **Routing Split & Webview AgentCard**: Deterministic `search` (0 LLM calls), 1-call grounded `explain`, and multi-step `investigate` workflows with live trace updates, stale-run protection, `error:protocol` recovery, and clickable citations.
+
 ---
 
 ## Available VS Code Commands & Settings
@@ -84,6 +89,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
 - `HIVE: Cancel Workspace Scan` (`hive.cancelScan`) — Cancels an active scan.
 - `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, prints cited evidence to the HIVE Output Channel, and opens a QuickPick to navigate directly to a match.
 - `HIVE: Go to Indexed Symbol` (`hive.navigateToSymbol`) — Resolves an indexed workspace symbol (with ambiguity chooser when multiple matches exist) and jumps to its exact range in the editor.
+- `HIVE: Investigate Across Layers` (`hive.investigate`) — Prompts for a question/layer trace, runs `InvestigationCoordinator` with progress and cancellation support, and logs results to the HIVE Output Channel.
 - `HIVE: Refresh Workspace Status` (`hive.refreshStatus`) — Refreshes workspace and scan summary state in the Webview.
 - `HIVE: Show Output Logs` (`hive.showLogs`) — Reveals the `HIVE` Output Channel.
 - `HIVE: Open Settings` (`hive.openSettings`) — Opens VS Code settings filtered to `hive.`.
@@ -96,6 +102,14 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
 - `hive.scanner.maxFileSizeKb` (`number`, default `1024`)
 - `hive.scanner.concurrency` (`number`, default `8`)
 - `hive.scanner.debounceMs` (`number`, default `300`)
+- `hive.llm.provider` (`"ollama" | "mock"`, default `"ollama"`)
+- `hive.llm.endpoint` (`string`, default `"http://127.0.0.1:11434"`, `application`-scoped, restricted to loopback unless `hive.llm.allowRemoteEndpoint` is enabled)
+- `hive.llm.allowRemoteEndpoint` (`boolean`, default `false`, `application`-scoped opt-in for non-loopback self-hosted Ollama servers)
+- `hive.llm.model` (`string`, default `"qwen2.5-coder:3b"`)
+- `hive.agent.runtime` (`"adk" | "direct"`, default `"adk"`)
+- `hive.agent.maxSteps` (`number`, default `6`, `1–12`)
+- `hive.agent.maxToolCalls` (`number`, default `8`, `1–20`)
+- `hive.llm.requestTimeoutMs` (`number`, default `45000`, `2000–180000`)
 
 ---
 
@@ -104,11 +118,12 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules and V
 - **Node.js**: `>= 20.0.0` (verified on `v24.20.0`)
 - **npm**: `>= 10`
 - **Visual Studio Code**: `>= 1.90.0` (to run the extension locally)
+- **Ollama (Optional for live local AI investigations)**: Local Ollama at `http://127.0.0.1:11434` with `qwen2.5-coder:3b` (`ollama pull qwen2.5-coder:3b`). Scanning, parsing, indexing, retrieval, and navigation require no LLM runtime.
 
 ### Install, Build, and Verify
 
 ```bash
-npm install
+npm ci
 npm run lint
 npm run typecheck
 npm test
@@ -145,7 +160,8 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 17. Update `hive.*` settings (e.g., `hive.logLevel` or `hive.scanner.excludePatterns`) and verify live settings propagation triggers a compliant rescan.
 18. Verify sensitive files (`.env*`, `secrets/`, `*.key`) and excluded folders (`node_modules/`, `dist/`) increment **Excluded** / **Sensitive skipped** counters and never appear in UI search results.
 19. Test with a multi-root workspace (including duplicate folder display names) and confirm **WorkspaceCard** lists all root folders while search and click-to-navigate open the exact root via `rootId` (displaying readable `[rootName]` badges cleanly).
-20. Confirm no Electron UI freeze occurs during large scans or retrieval subprocess execution, and verify clean SQLite shutdown without stale lock files.
+20. Confirm no Electron UI freeze occurs during large scans or retrieval/sidecar execution, and verify clean SQLite shutdown without stale lock files.
+21. Verify **Investigation & Agent** card (`AgentCard`) and `HIVE: Investigate Across Layers`: test `Search (0 LLM)`, `Explain (1 call)`, and `Trace Flow (ADK)` against local Ollama (and verify clear error reporting when Ollama is stopped), confirm streaming trace steps + clickable citations work, and confirm mid-run **Cancel** terminates the ADK sidecar child cleanly.
 
 ---
 
@@ -156,21 +172,24 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 | `npm ci` | Clean install from `package-lock.json` (installs host OS `@vscode/ripgrep-*` optional binary). |
 | `npm run lint` | Run ESLint across `src/`, `tests/`, `esbuild.config.mjs`, and `scripts/`. |
 | `npm run typecheck` | Run strict TypeScript type-checking (`tsc --noEmit`). |
-| `npm test` | Run the Vitest unit, integration, storage, parser, retrieval, benchmark, and Webview suite. |
-| `npm run build` | Build `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, WASM assets, and host Ripgrep binaries. |
-| `npm run verify:bundle` | Smoke-test `dist/extension.js`, binary permissions, `.target`, Webview HTML/CSP, bridge round-trips, and SQLite restart. |
-| `npm run watch` | Rebuild extension and Webview bundles on file changes. |
+| `npm test` | Run the Vitest unit, integration, storage, parser, retrieval, agent, benchmark, and Webview suite. |
+| `npm run build` | Build `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/webview.js`, `dist/webview.css`, WASM assets, and host Ripgrep binaries. |
+| `npm run verify:bundle` | Smoke-test `dist/extension.js`, `dist/adk-sidecar.mjs`, binary permissions, `.target`, Webview HTML/CSP, bridge round-trips, and SQLite restart. |
+| `npm run watch` | Rebuild extension, sidecar, and Webview bundles on file changes. |
 
 ---
 
-## Retrieval Benchmark Suites & Metrics
+## Retrieval & Agent Benchmark Suites
 
-HIVE separates **four distinct retrieval evaluation suites** so synthetic or controlled scores are never conflated with external real-world repositories:
+HIVE separates **deterministic retrieval benchmarks**, **scripted mock agent tests**, **live local Ollama runs**, and **packaged-bundle verification** so synthetic or mock checks are never conflated with live LLM quality:
 
 1. **Synthetic Regression Benchmark** (`tests/retrieval/evaluation.test.ts` — 50 queries on an 11-file multi-language synthetic corpus).
 2. **Controlled Multi-Project Fixture Benchmark** (`tests/fixtures/independent-benchmark/benchmark-v1.json`, `tests/retrieval/independentBenchmark.test.ts` — 30 queries across hand-authored TypeScript/React and Java/Spring Boot fixtures; **not** independent external repositories).
 3. **Real External Repository Benchmark** (`tests/fixtures/external-repos/PROVENANCE.json`, `tests/retrieval/externalRepoBenchmark.test.ts` — 33 offline queries across pinned open-source slices from `pmndrs/zustand` @ `e76346b36c1e29e4de747996748fda3b22cda6d9` [MIT] and `spring-projects/spring-petclinic` @ `1a87d2987d2cb7bd4247859db286b068cad1c40c` [Apache-2.0]).
-4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's 57 `src/` files).
+4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's `src/` files).
+5. **Phase 06 Flagship Trace Evaluations** (`tests/agent/flagshipWorkflowAndBenchmark.test.ts`):
+   - **Scripted Mock Evaluation**: exercises `DirectModelRuntimeAdapter` vs `AdkSidecarRuntimeAdapter` (`dist/adk-sidecar.mjs`) across a 6-file React -> API -> Route -> Controller -> Service -> Repository fixture using deterministic mock turns (`Direct: 454ms / 5 tools`; `ADK Sidecar: 509ms / 5 tools`; `0` failed tools).
+   - **Live Local Ollama Evaluation**: runs against local `qwen2.5-coder:3b` when Ollama is reachable (`http://127.0.0.1:11434`), and **skips cleanly** on CI runners or machines without Ollama (`Direct Ollama: 5135ms / 4 tools / 7 evidence`; `ADK Sidecar + Ollama: 2217ms / 3 tools / 5 evidence`).
 
 Metric definitions:
 - **Strict Precision@5**: Unique relevant files in top 5 results divided strictly by `k = 5` (mathematically bounded by `min(5, |expected|) / 5` on single-file queries).
@@ -188,7 +207,7 @@ Metric definitions:
 - **SQLite Journal Mode (`DELETE`)**: `node-sqlite3-wasm` uses a Node file-descriptor VFS without `-shm` shared-memory `mmap` support, so `PRAGMA journal_mode = WAL` falls back to `delete` journal mode. Multi-connection safety relies on `busy_timeout`, draining prepared statement reads cleanly, and serialized write transactions.
 - **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` declares all 12 platform binaries as `optionalDependencies`; `npm ci` installs **only** the build host's matching OS/CPU binary. Consequently, `--target=<platform>-<arch>` fails fast unless the target `@vscode/ripgrep-<platform>-<arch>` package is already staged; cross-OS `.vsix` releases must be built on native runners per platform (`win32-x64`, `linux-x64`, `darwin-arm64`, etc.). Windows ARM64 and Linux ARM64 remain unverified.
 - **Cross-File Semantic Scope**: Cross-file resolution is syntax-driven (static imports, re-exports, inheritance, and direct/namespace/class-static calls). Dynamic runtime dispatch, CommonJS `require(...)`, instance property type inference, and full compiler type-checking are not inferred as confirmed edges (`unresolved` or `ambiguous` is recorded instead); deeper semantic resolution belongs to future VS Code LSP integration.
-- **Retrieval & Navigation Semantics**: Phases 04–05 use deterministic lexical/structural retrieval and AST/SQLite symbol navigation (no vector embeddings, semantic rerankers, or LLM calls). Local LLM inference belongs to **Phase 06**, and agent orchestration / local voice belong to **Phase 07+**.
+- **Phase 06 Agent & Local-First Scope**: `retrievePreviousInvestigation` returns `{ available: false }` until **Phase 07+** persistent memory is implemented. `hive.llm.endpoint` enforces loopback-only URLs (`127.0.0.1`, `localhost`, `::1`) unless `hive.llm.allowRemoteEndpoint` is explicitly enabled. Small local Ollama models (`qwen2.5-coder:3b`) vary across hardware and occasionally emit text-JSON/NDJSON or schema-wrapped tool calls (mitigated by `tryExtractTextToolCalls` and budget termination).
 - **Automated Mocks vs Live VS Code Desktop Verification**: Vitest tests (`tests/mocks/vscode.ts`) and `npm run verify:bundle` validate against a mocked VS Code API host; the interactive Electron Extension Development Host checklist above must still be verified manually inside Desktop VS Code (`F5`).
 
 ---
@@ -200,6 +219,6 @@ Metric definitions:
 - **Phase 02 — Tree-sitter Code Intelligence** (Completed)
 - **Phase 03 — SQLite Persistent Indexing & Cross-File Relationships** (Completed)
 - **Phase 04 — Hybrid Retrieval & Basic RAG** (Completed; automated evaluation & cross-platform CI verified)
-- **Phase 05 — VS Code Source Navigation** (Implemented; automated navigation, contract, bridge & Webview tests verified; live VS Code `F5` Electron walkthrough pending)
-- **Phase 06 — Local LLM Inference & Grounded Explanation** (Planned: Ollama local reasoning consuming verified retrieval evidence; not yet implemented)
-- **Phase 07+ — Agent Orchestration & Local Voice** (Planned: Google ADK, local speech)
+- **Phase 05 — VS Code Source Navigation** (Completed; automated navigation, contract, bridge & Webview tests verified)
+- **Phase 06 — Google ADK & Agent Orchestration** (Implemented; ADK sidecar, Ollama provider, 9 narrow tools, `AgentCard`, automated CI & bundle checks verified; live VS Code `F5` Electron walkthrough pending)
+- **Phase 07+ — Persistent Investigation Memory & Local Voice** (Planned: cross-session investigation memory and local speech-to-text / voice companion)

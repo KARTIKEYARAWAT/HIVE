@@ -494,4 +494,97 @@ describe("HIVE Webview App", () => {
       }),
     });
   });
+
+  it("ignores delayed messages from superseded runs and recovers AgentCard from running on error:protocol", () => {
+    render(<App />);
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: {
+              runId: "inv_run_1",
+              query: "first",
+              mode: "investigate",
+              runtime: "adk",
+              status: "running",
+              workflowName: "flagship_layer_trace",
+              modelText: "first text",
+              insufficientEvidence: false,
+              errorMessage: null,
+              steps: [],
+              evidence: [],
+              durationMs: 10,
+            },
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: {
+              runId: "inv_run_2",
+              query: "second",
+              mode: "investigate",
+              runtime: "adk",
+              status: "running",
+              workflowName: "flagship_layer_trace",
+              modelText: "second text",
+              insufficientEvidence: false,
+              errorMessage: null,
+              steps: [],
+              evidence: [],
+              durationMs: 5,
+            },
+          },
+        })
+      );
+      // Stale cancellation arriving late from inv_run_1 must be ignored
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "agent:state",
+            payload: {
+              runId: "inv_run_1",
+              query: "first",
+              mode: "investigate",
+              runtime: "adk",
+              status: "cancelled",
+              workflowName: "flagship_layer_trace",
+              modelText: "stale cancelled",
+              insufficientEvidence: false,
+              errorMessage: "cancelled",
+              steps: [],
+              evidence: [],
+              durationMs: 25,
+            },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByText("second text")).toBeTruthy();
+    expect(screen.queryByText("stale cancelled")).toBeNull();
+
+    // Protocol error recovers running AgentCard out of running state cleanly
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "error:protocol",
+            payload: { code: "HANDLER_ERROR", message: "Unexpected crash" },
+          },
+        })
+      );
+    });
+
+    expect(screen.getByRole("button", { name: "Run" })).toBeTruthy();
+    expect(screen.getAllByText("HANDLER_ERROR: Unexpected crash").length).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -51,6 +51,7 @@ describe("normalizeSettings", () => {
       llm: {
         ...DEFAULT_LLM_SETTINGS,
         endpoint: "http://127.0.0.1:11434",
+        allowRemoteEndpoint: false,
         model: "qwen2.5-coder:3b",
         runtime: "adk",
         maxSteps: 12,
@@ -58,5 +59,24 @@ describe("normalizeSettings", () => {
         requestTimeoutMs: 2000,
       },
     });
+  });
+
+  it("blocks remote endpoints unless allowRemoteEndpoint is explicitly enabled", () => {
+    const blocked = normalizeSettings({
+      llm: {
+        endpoint: "https://remote.example.com:11434",
+      },
+    });
+    expect(blocked.llm?.allowRemoteEndpoint).toBe(false);
+    expect(blocked.llm?.endpoint).toBe(DEFAULT_LLM_SETTINGS.endpoint);
+
+    const allowed = normalizeSettings({
+      llm: {
+        endpoint: "https://ollama.homelab.local:11434/",
+        allowRemoteEndpoint: true,
+      },
+    });
+    expect(allowed.llm?.allowRemoteEndpoint).toBe(true);
+    expect(allowed.llm?.endpoint).toBe("https://ollama.homelab.local:11434");
   });
 });

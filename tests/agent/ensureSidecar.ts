@@ -13,6 +13,8 @@ export async function ensureAdkSidecarBuilt(): Promise<void> {
     builtOnce = true;
     return;
   }
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const tmpPath = path.resolve("dist", `.adk-sidecar.${process.pid}.${Date.now()}.tmp.mjs`);
   await esbuild.build({
     entryPoints: [path.resolve("src/agent/adkSidecarEntry.ts")],
     bundle: true,
@@ -20,11 +22,21 @@ export async function ensureAdkSidecarBuilt(): Promise<void> {
     minify: false,
     platform: "node",
     target: "node20",
-    outfile: outPath,
+    outfile: tmpPath,
     banner: {
       js: "import { createRequire as __hiveSidecarCreateRequire } from 'node:module'; const require = __hiveSidecarCreateRequire(import.meta.url);",
     },
     logLevel: "silent",
   });
+  if (!fs.existsSync(outPath)) {
+    try {
+      fs.renameSync(tmpPath, outPath);
+    } catch {
+      // Another worker won the race; clean up our temp build artifact.
+    }
+  }
+  if (fs.existsSync(tmpPath)) {
+    fs.rmSync(tmpPath, { force: true });
+  }
   builtOnce = true;
 }
