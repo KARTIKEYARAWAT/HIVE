@@ -1,4 +1,11 @@
-import type { HiveSettings, LogLevel, ScannerSettings } from "../contracts/messages.js";
+import type {
+  AgentRuntimeKind,
+  HiveSettings,
+  LlmProviderKind,
+  LlmSettings,
+  LogLevel,
+  ScannerSettings,
+} from "../contracts/messages.js";
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   includePatterns: [],
@@ -8,10 +15,21 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   debounceMs: 300,
 };
 
+export const DEFAULT_LLM_SETTINGS: LlmSettings = {
+  provider: "ollama",
+  endpoint: "http://127.0.0.1:11434",
+  model: "qwen2.5-coder:3b",
+  runtime: "adk",
+  maxSteps: 6,
+  maxToolCalls: 8,
+  requestTimeoutMs: 45_000,
+};
+
 export const DEFAULT_SETTINGS: HiveSettings = {
   logLevel: "info",
   autoRefreshOnFocus: true,
   scanner: DEFAULT_SCANNER_SETTINGS,
+  llm: DEFAULT_LLM_SETTINGS,
 };
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>([
@@ -74,10 +92,55 @@ export function normalizeScannerSettings(
   };
 }
 
+export function normalizeLlmSettings(
+  input: Partial<Record<keyof LlmSettings, unknown>> | undefined
+): LlmSettings {
+  if (input === undefined) {
+    return DEFAULT_LLM_SETTINGS;
+  }
+
+  const provider: LlmProviderKind =
+    input.provider === "ollama" || input.provider === "mock"
+      ? input.provider
+      : DEFAULT_LLM_SETTINGS.provider;
+
+  const rawEndpoint = typeof input.endpoint === "string" ? input.endpoint.trim() : "";
+  const endpoint =
+    rawEndpoint.startsWith("http://") || rawEndpoint.startsWith("https://")
+      ? rawEndpoint.replace(/\/+$/, "")
+      : DEFAULT_LLM_SETTINGS.endpoint;
+
+  const model =
+    typeof input.model === "string" && input.model.trim().length > 0
+      ? input.model.trim()
+      : DEFAULT_LLM_SETTINGS.model;
+
+  const runtime: AgentRuntimeKind =
+    input.runtime === "adk" || input.runtime === "direct"
+      ? input.runtime
+      : DEFAULT_LLM_SETTINGS.runtime;
+
+  return {
+    provider,
+    endpoint,
+    model,
+    runtime,
+    maxSteps: clampInteger(input.maxSteps, DEFAULT_LLM_SETTINGS.maxSteps, 1, 12),
+    maxToolCalls: clampInteger(input.maxToolCalls, DEFAULT_LLM_SETTINGS.maxToolCalls, 1, 20),
+    requestTimeoutMs: clampInteger(
+      input.requestTimeoutMs,
+      DEFAULT_LLM_SETTINGS.requestTimeoutMs,
+      2_000,
+      180_000
+    ),
+  };
+}
+
 export interface RawHiveSettingsInput {
   readonly logLevel?: unknown;
   readonly autoRefreshOnFocus?: unknown;
   readonly scanner?: Partial<Record<keyof ScannerSettings, unknown>> | undefined;
+  readonly llm?: Partial<Record<keyof LlmSettings, unknown>> | undefined;
 }
 
 /**
@@ -94,5 +157,6 @@ export function normalizeSettings(input: RawHiveSettingsInput): HiveSettings {
     logLevel,
     autoRefreshOnFocus,
     scanner: normalizeScannerSettings(input.scanner),
+    llm: normalizeLlmSettings(input.llm),
   };
 }

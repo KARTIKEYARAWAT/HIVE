@@ -214,4 +214,52 @@ describe("isExtensionMessage", () => {
     expect(isExtensionMessage({ protocolVersion: PROTOCOL_VERSION, type: "evil:type" })).toBe(false);
     expect(isExtensionMessage(undefined)).toBe(false);
   });
+
+  it("validates agent:investigate, agent:cancel, and agent:state envelopes", () => {
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:investigate",
+        payload: { query: "Trace CheckoutButton", mode: "investigate", runtime: "adk" },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:investigate",
+        payload: { query: "Trace CheckoutButton", mode: "investigate", runtime: "adk" },
+      },
+    });
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:investigate",
+        payload: { query: "   " },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:investigate",
+        payload: { query: "abc", mode: "invalid_mode" },
+      }).ok
+    ).toBe(false);
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:cancel",
+        payload: { runId: "inv_1" },
+      })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "agent:cancel", payload: { runId: "inv_1" } },
+    });
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "agent:state",
+        payload: { runId: "inv_1", status: "running" },
+      })
+    ).toBe(true);
+  });
 });

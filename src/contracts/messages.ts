@@ -12,6 +12,50 @@ export type SupportedLanguage =
 
 export type ScanState = "idle" | "scanning" | "ready" | "cancelled" | "error";
 
+export type LlmProviderKind = "ollama" | "mock";
+
+export type AgentRuntimeKind = "adk" | "direct";
+
+export type InvestigationMode = "search" | "explain" | "investigate";
+
+export type AgentExecutionStatus = "idle" | "running" | "completed" | "cancelled" | "failed";
+
+export type AgentStepStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface LlmSettings {
+  readonly provider: LlmProviderKind;
+  readonly endpoint: string;
+  readonly model: string;
+  readonly runtime: AgentRuntimeKind;
+  readonly maxSteps: number;
+  readonly maxToolCalls: number;
+  readonly requestTimeoutMs: number;
+}
+
+export interface AgentTraceStep {
+  readonly id: string;
+  readonly kind: "routing" | "workflow" | "tool" | "model";
+  readonly name: string;
+  readonly status: AgentStepStatus;
+  readonly summary: string;
+  readonly durationMs?: number;
+}
+
+export interface AgentInvestigationState {
+  readonly runId: string;
+  readonly query: string;
+  readonly mode: InvestigationMode;
+  readonly runtime: AgentRuntimeKind;
+  readonly status: AgentExecutionStatus;
+  readonly workflowName: string | null;
+  readonly modelText: string;
+  readonly insufficientEvidence: boolean;
+  readonly errorMessage: string | null;
+  readonly steps: readonly AgentTraceStep[];
+  readonly evidence: readonly RetrievalEvidenceItem[];
+  readonly durationMs: number;
+}
+
 export interface ScannerSettings {
   readonly includePatterns: readonly string[];
   readonly excludePatterns: readonly string[];
@@ -24,6 +68,7 @@ export interface HiveSettings {
   readonly logLevel: LogLevel;
   readonly autoRefreshOnFocus: boolean;
   readonly scanner: ScannerSettings;
+  readonly llm?: LlmSettings;
 }
 
 export interface WorkspaceFolderSummary {
@@ -174,6 +219,22 @@ export type WebviewToExtensionMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "agent:investigate";
+      readonly payload: {
+        readonly query: string;
+        readonly mode?: InvestigationMode;
+        readonly runtime?: AgentRuntimeKind;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "agent:cancel";
+      readonly payload?: {
+        readonly runId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:ping";
       readonly payload: {
         readonly nonce: string;
@@ -218,6 +279,11 @@ export type ExtensionToWebviewMessage =
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "navigation:result";
       readonly payload: NavigationOutcome;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "agent:state";
+      readonly payload: AgentInvestigationState;
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -441,6 +507,58 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       };
     }
 
+    case "agent:investigate": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["query"] !== "string" || payload["query"].trim() === "") {
+        return { ok: false, reason: "agent:investigate requires a non-empty string payload.query." };
+      }
+      const modeRaw = payload["mode"];
+      if (modeRaw !== undefined && modeRaw !== "search" && modeRaw !== "explain" && modeRaw !== "investigate") {
+        return { ok: false, reason: "agent:investigate payload.mode must be search, explain, or investigate." };
+      }
+      const runtimeRaw = payload["runtime"];
+      if (runtimeRaw !== undefined && runtimeRaw !== "adk" && runtimeRaw !== "direct") {
+        return { ok: false, reason: "agent:investigate payload.runtime must be adk or direct." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "agent:investigate",
+          payload: {
+            query: payload["query"].trim(),
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+            ...(runtimeRaw !== undefined ? { runtime: runtimeRaw } : {}),
+          },
+        },
+      };
+    }
+
+    case "agent:cancel": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "agent:cancel" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "agent:cancel payload must be an object when provided." };
+      }
+      const runIdRaw = payload["runId"];
+      if (runIdRaw !== undefined && (typeof runIdRaw !== "string" || runIdRaw.trim() === "")) {
+        return { ok: false, reason: "agent:cancel payload.runId must be a non-empty string." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "agent:cancel",
+          ...(typeof runIdRaw === "string" ? { payload: { runId: runIdRaw.trim() } } : {}),
+        },
+      };
+    }
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -480,6 +598,7 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "scan:progress" ||
     type === "retrieval:result" ||
     type === "navigation:result" ||
+    type === "agent:state" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

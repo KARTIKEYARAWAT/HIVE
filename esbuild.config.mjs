@@ -158,23 +158,43 @@ const webviewConfig = {
   logLevel: "info",
 };
 
+/** @type {esbuild.BuildOptions} */
+const sidecarConfig = {
+  entryPoints: ["src/agent/adkSidecarEntry.ts"],
+  bundle: true,
+  format: "esm",
+  minify: isProduction,
+  sourcemap: !isProduction,
+  sourcesContent: false,
+  platform: "node",
+  target: "node20",
+  outfile: "dist/adk-sidecar.mjs",
+  banner: {
+    // Allow CJS sub-dependencies inside the isolated ESM ADK sidecar without modifying dist/extension.js.
+    js: "import { createRequire as __hiveSidecarCreateRequire } from 'node:module'; const require = __hiveSidecarCreateRequire(import.meta.url);",
+  },
+  logLevel: "info",
+};
+
 async function run() {
   buildCss();
   copyWasmAssets();
 
   if (isWatch) {
-    const [extCtx, webCtx] = await Promise.all([
+    const [extCtx, webCtx, sidecarCtx] = await Promise.all([
       esbuild.context(extensionConfig),
       esbuild.context(webviewConfig),
+      esbuild.context(sidecarConfig),
     ]);
-    await Promise.all([extCtx.watch(), webCtx.watch()]);
-    console.log("[esbuild] Watching extension and webview...");
+    await Promise.all([extCtx.watch(), webCtx.watch(), sidecarCtx.watch()]);
+    console.log("[esbuild] Watching extension, webview, and ADK sidecar...");
     return;
   }
 
   await Promise.all([
     esbuild.build(extensionConfig),
     esbuild.build(webviewConfig),
+    esbuild.build(sidecarConfig),
   ]);
 }
 

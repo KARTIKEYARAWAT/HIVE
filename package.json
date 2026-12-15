@@ -32,7 +32,8 @@
         {
           "type": "webview",
           "id": "hive.sidebarView",
-          "name": "HIVE Companion"
+          "name": "HIVE Companion",
+          "icon": "resources/hive-icon.svg"
         }
       ]
     },
@@ -68,6 +69,10 @@
       {
         "command": "hive.navigateToSymbol",
         "title": "HIVE: Go to Indexed Symbol"
+      },
+      {
+        "command": "hive.investigate",
+        "title": "HIVE: Investigate Across Layers"
       }
     ],
     "configuration": {
@@ -125,6 +130,55 @@
           "minimum": 50,
           "maximum": 5000,
           "description": "Debounce delay in milliseconds for coalescing file watcher events."
+        },
+        "hive.llm.provider": {
+          "type": "string",
+          "enum": [
+            "ollama",
+            "mock"
+          ],
+          "default": "ollama",
+          "description": "Local model provider used for grounded explanations and agent investigations."
+        },
+        "hive.llm.endpoint": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Local Ollama HTTP endpoint URL."
+        },
+        "hive.llm.model": {
+          "type": "string",
+          "default": "qwen2.5-coder:3b",
+          "description": "Local Ollama model tag used for explanations and agent tool orchestration."
+        },
+        "hive.agent.runtime": {
+          "type": "string",
+          "enum": [
+            "adk",
+            "direct"
+          ],
+          "default": "adk",
+          "description": "Agent orchestration runtime used for complex multi-step code investigations."
+        },
+        "hive.agent.maxSteps": {
+          "type": "number",
+          "default": 6,
+          "minimum": 1,
+          "maximum": 12,
+          "description": "Maximum reasoning steps allowed during a multi-step code investigation."
+        },
+        "hive.agent.maxToolCalls": {
+          "type": "number",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Maximum tool calls permitted during a single agent investigation."
+        },
+        "hive.llm.requestTimeoutMs": {
+          "type": "number",
+          "default": 45000,
+          "minimum": 2000,
+          "maximum": 180000,
+          "description": "Timeout in milliseconds for local LLM generation requests."
         }
       }
     }
@@ -139,12 +193,14 @@
     "verify:bundle": "node scripts/verify-packaged-bundle.mjs"
   },
   "dependencies": {
+    "@google/adk": "2.6.0",
     "@vscode/ripgrep": "^1.18.0",
     "@vscode/tree-sitter-wasm": "^0.3.1",
     "node-sqlite3-wasm": "^0.8.61",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "web-tree-sitter": "^0.25.10"
+    "web-tree-sitter": "^0.25.10",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

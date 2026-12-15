@@ -14,6 +14,7 @@ const rgPlatformBin = `dist/bin/${platformKey}/${rgFile}`;
 
 const requiredDistFiles = [
   "dist/extension.js",
+  "dist/adk-sidecar.mjs",
   "dist/webview.js",
   "dist/webview.css",
   "dist/node-sqlite3-wasm.wasm",
@@ -223,6 +224,7 @@ async function main() {
       "hive.cancelScan",
       "hive.searchCode",
       "hive.navigateToSymbol",
+      "hive.investigate",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -319,6 +321,19 @@ async function main() {
     const afterRestartResult = await restartPromise;
     if (!afterRestartResult.payload.evidence.some((e) => e.relativePath === "src/a.ts")) {
       throw new Error("Packaged retrieval failed after simulated restart from persisted SQLite DB.");
+    }
+
+    const agentPromise = waitForPostedMessage(
+      (m) => m.type === "agent:state" && m.payload.status === "completed" && m.payload.query === "helloPkg"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "agent:investigate",
+      payload: { query: "helloPkg", mode: "search" },
+    });
+    const agentOut = await agentPromise;
+    if (!agentOut.payload.evidence.some((e) => e.relativePath === "src/a.ts")) {
+      throw new Error("Packaged agent:investigate deterministic search did not return src/a.ts.");
     }
     await ext.deactivate();
 
