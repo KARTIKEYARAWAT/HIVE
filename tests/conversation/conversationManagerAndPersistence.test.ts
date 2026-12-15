@@ -6,7 +6,10 @@ import { InvestigationCoordinator } from "../../src/agent/investigationCoordinat
 import type { ModelProviderAdapter, ModelStreamChunk } from "../../src/agent/types.js";
 import { DEFAULT_LLM_SETTINGS, DEFAULT_SCANNER_SETTINGS } from "../../src/config/settings.js";
 import { ConversationManager } from "../../src/conversation/conversationManager.js";
-import type { ActiveEditorContextSummary } from "../../src/contracts/messages.js";
+import type {
+  ActiveEditorContextSummary,
+  AgentInvestigationState,
+} from "../../src/contracts/messages.js";
 import { createLogger } from "../../src/logging/logger.js";
 import { HybridRetriever } from "../../src/retrieval/hybridRetriever.js";
 import { SqliteConversationStore } from "../../src/storage/conversationStore.js";
@@ -321,6 +324,300 @@ describe("ConversationManager & Unified SQLite Persistence (Phase 07)", () => {
     } finally {
       mgr2.dispose();
       conn2.close();
+    }
+  });
+});
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolveFn!: (value: T) => void;
+  let rejectFn!: (error: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolveFn = resolve;
+    rejectFn = reject;
+  });
+  return { promise, resolve: resolveFn, reject: rejectFn };
+}
+
+function makeCompletedState(query: string, modelText: string, relPath = "src/checkoutService.ts"): AgentInvestigationState {
+  return {
+    runId: `run_${query}`,
+    query,
+    mode: "explain",
+    runtime: "direct",
+    status: "completed",
+    workflowName: "single_call_explain",
+    modelText,
+    insufficientEvidence: false,
+    errorMessage: null,
+    steps: [],
+    evidence: [
+      {
+        rootId: "root-conv-1",
+        rootName: "commerce",
+        relativePath: relPath,
+        startLine: 1,
+        endLine: 4,
+        symbolName: "submitOrder",
+        symbolKind: "function",
+        method: "symbol_index",
+        score: 0.9,
+        rankingExplanation: "Exact symbol",
+        snippet: "export function submitOrder() {}",
+      },
+    ],
+    durationMs: 12,
+  };
+}
+
+async function setupDeferredRaceHarness() {
+  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-conv-race-"));
+  tempDirs.push(baseDir);
+
+  const dbPath = path.join(baseDir, "race.sqlite");
+  const logger = createLogger("conv-race-test", { write: () => undefined }, "warn");
+  const connection = openManagedSqliteDatabase({ dbPath, logger });
+  const store = new SqliteConversationStore(connection);
+
+  const pendingCalls: Array<{
+    readonly query: string;
+    readonly signal?: AbortSignal;
+    readonly started: Deferred<void>;
+    readonly deferred: Deferred<AgentInvestigationState>;
+    readonly onStateUpdate?: (state: AgentInvestigationState) => void;
+  }> = [];
+
+  const mockCoordinator = {
+    investigate: async (opts: {
+      readonly query: string;
+      readonly signal?: AbortSignal;
+      readonly onStateUpdate?: (state: AgentInvestigationState) => void;
+    }): Promise<AgentInvestigationState> => {
+      const entry = {
+        query: opts.query,
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+        started: createDeferred<void>(),
+        deferred: createDeferred<AgentInvestigationState>(),
+        ...(opts.onStateUpdate !== undefined ? { onStateUpdate: opts.onStateUpdate } : {}),
+      };
+      pendingCalls.push(entry);
+      entry.started.resolve();
+      return entry.deferred.promise;
+    },
+    cancelActiveRun: () => true,
+    dispose: () => undefined,
+  };
+
+  const manager = new ConversationManager({
+    coordinator: mockCoordinator as unknown as InvestigationCoordinator,
+    store,
+    getWorkspaceInfo: () => ({ workspaceId: "root-conv-1", workspaceName: "commerce" }),
+    getDefaultPersonality: () => ({ mode: "senior_developer", humourLevel: "low" }),
+    logger,
+  });
+
+  return { dbPath, connection, store, manager, pendingCalls, logger };
+}
+
+describe("ConversationManager concurrency and persistence race hardening", () => {
+  it("prevents an earlier slower message in the same session from overwriting a newer completed message or personality", async () => {
+    const h = await setupDeferredRaceHarness();
+    try {
+      const snap0 = await h.manager.createNewSession("Race Session");
+      const sessionId = snap0.session.sessionId;
+
+      const updates: Array<readonly string[]> = [];
+      const p1 = h.manager.sendMessage(
+        { query: "first slow question", mode: "explain", sessionId },
+        (s) => updates.push(s.session.messages.map((m) => `${m.role}:${m.status}:${m.content}`))
+      );
+      while (h.pendingCalls.length < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call1 = h.pendingCalls[0]!;
+
+      // Switch personality AND submit second message before call1 completes
+      await h.manager.setPersonality({ sessionId, mode: "best_friend", humourLevel: "high" });
+      const p2 = h.manager.sendMessage(
+        { query: "second fast question", mode: "explain", sessionId },
+        (s) => updates.push(s.session.messages.map((m) => `${m.role}:${m.status}:${m.content}`))
+      );
+      while (h.pendingCalls.length < 2) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call2 = h.pendingCalls[1]!;
+      expect(call1.signal?.aborted).toBe(true);
+
+      // Call 2 completes first
+      call2.deferred.resolve(makeCompletedState("second fast question", "Valid answer for second."));
+      const res2 = await p2;
+      expect(res2.session.messages.map((m) => `${m.role}:${m.status}`)).toEqual([
+        "user:completed",
+        "assistant:cancelled",
+        "user:completed",
+        "assistant:completed",
+      ]);
+
+      // Call 1 finishes LAST with stale completed output (ignoring abort signal)
+      call1.deferred.resolve(makeCompletedState("first slow question", "STALE FIRST ANSWER"));
+      await p1;
+
+      const persisted = h.store.getSession(sessionId);
+      expect(persisted).not.toBeNull();
+      expect(persisted?.personality).toEqual({ mode: "best_friend", humourLevel: "high" });
+      expect(persisted?.messages).toHaveLength(4);
+      expect(persisted?.messages[1]?.status).toBe("cancelled");
+      expect(persisted?.messages[1]?.content).toBe("");
+      expect(persisted?.messages[2]?.content).toBe("second fast question");
+      expect(persisted?.messages[3]?.status).toBe("completed");
+      expect(persisted?.messages[3]?.content).toBe("Valid answer for second.");
+      expect(persisted?.lastInvestigationSummary).toContain("Valid answer for second.");
+
+      // Active snapshot matches SQLite cleanly
+      const finalSnap = await h.manager.getSnapshot();
+      expect(finalSnap.session.messages).toHaveLength(4);
+      expect(finalSnap.session.isRunning).toBe(false);
+    } finally {
+      h.manager.dispose();
+      h.connection.close();
+    }
+  });
+
+  it("prevents session switching during an in-flight request from mutating or overwriting the newly active session", async () => {
+    const h = await setupDeferredRaceHarness();
+    try {
+      const s1Snap = await h.manager.createNewSession("Session One");
+      const s2Snap = await h.manager.createNewSession("Session Two");
+      const s1Id = s1Snap.session.sessionId;
+      const s2Id = s2Snap.session.sessionId;
+
+      await h.manager.switchSession(s1Id);
+      const p1 = h.manager.sendMessage({ query: "in-flight on S1", sessionId: s1Id });
+      while (h.pendingCalls.length < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call1 = h.pendingCalls[0]!;
+
+      // Switch to S2 and complete a legitimate message there
+      const switched = await h.manager.switchSession(s2Id);
+      expect(switched.session.sessionId).toBe(s2Id);
+      expect(switched.session.isRunning).toBe(false);
+
+      const s2Updates: string[] = [];
+      const p2 = h.manager.sendMessage(
+        { query: "question in S2", sessionId: s2Id },
+        (s) => s2Updates.push(s.session.sessionId)
+      );
+      while (h.pendingCalls.length < 2) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call2 = h.pendingCalls[1]!;
+      call2.deferred.resolve(makeCompletedState("question in S2", "Answer inside Session Two."));
+      await p2;
+
+      // Old S1 request rejects late
+      call1.deferred.reject(new Error("Late timeout from S1"));
+      await p1;
+
+      // Active session MUST remain S2, and S1's cancelled state must not overwrite S2
+      const activeSnap = await h.manager.getSnapshot();
+      expect(activeSnap.session.sessionId).toBe(s2Id);
+      expect(activeSnap.session.messages).toHaveLength(2);
+      expect(activeSnap.session.messages[1]?.content).toBe("Answer inside Session Two.");
+      expect(s2Updates.every((id) => id === s2Id)).toBe(true);
+
+      const s1Persisted = h.store.getSession(s1Id);
+      expect(s1Persisted?.messages).toHaveLength(2);
+      expect(s1Persisted?.messages[1]?.status).toBe("cancelled");
+      expect(s1Persisted?.lastInvestigationStatus).toBe("cancelled");
+    } finally {
+      h.manager.dispose();
+      h.connection.close();
+    }
+  });
+
+  it("records cancelled status cleanly when a cancelled turn receives a late successful coordinator response", async () => {
+    const h = await setupDeferredRaceHarness();
+    try {
+      const created = await h.manager.createNewSession("Cancel Late Success");
+      const sessionId = created.session.sessionId;
+
+      const p1 = h.manager.sendMessage({ query: "cancel me please", sessionId });
+      while (h.pendingCalls.length < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call1 = h.pendingCalls[0]!;
+
+      expect(h.manager.cancelActiveTurn(sessionId)).toBe(true);
+
+      // Coordinator ignores AbortSignal and still resolves "completed" later
+      call1.deferred.resolve(
+        makeCompletedState("cancel me please", "Ghost completion after cancellation")
+      );
+      const outcome = await p1;
+
+      const assistant = outcome.session.messages[1];
+      expect(assistant?.status).toBe("cancelled");
+      expect(assistant?.errorMessage).toBe("Conversation turn cancelled.");
+      expect(outcome.session.isRunning).toBe(false);
+      expect(outcome.session.lastInvestigationSummary).toBeNull();
+      expect(outcome.session.lastInvestigationStatus).toBe("cancelled");
+
+      const stored = h.store.getSession(sessionId);
+      expect(stored?.messages[1]?.status).toBe("cancelled");
+      expect(stored?.messages[1]?.content).toBe("");
+    } finally {
+      h.manager.dispose();
+      h.connection.close();
+    }
+  });
+
+  it("ignores late failures from an outdated request and preserves legitimate completed messages and personality", async () => {
+    const h = await setupDeferredRaceHarness();
+    try {
+      const created = await h.manager.createNewSession("Late Failure Session");
+      const sessionId = created.session.sessionId;
+
+      const p1 = h.manager.sendMessage({ query: "first request that fails late", sessionId });
+      while (h.pendingCalls.length < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call1 = h.pendingCalls[0]!;
+
+      // Legitimate second request runs and succeeds cleanly
+      const p2 = h.manager.sendMessage({ query: "second legitimate question", sessionId });
+      while (h.pendingCalls.length < 2) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const call2 = h.pendingCalls[1]!;
+
+      // Change personality while call2 is in-flight (not superseded) and confirm call2 preserves it
+      await h.manager.setPersonality({ sessionId, mode: "teaching", humourLevel: "medium" });
+      call2.deferred.resolve(
+        makeCompletedState("second legitimate question", "Verified legitimate teaching reply.")
+      );
+      await p2;
+
+      // Late failure arrives from call1 AFTER call2 succeeded
+      call1.deferred.reject(new Error("Stale connection failure from run 1"));
+      await p1;
+
+      const persisted = h.store.getSession(sessionId);
+      expect(persisted?.personality).toEqual({ mode: "teaching", humourLevel: "medium" });
+      expect(persisted?.messages).toHaveLength(4);
+      expect(persisted?.messages[1]?.status).toBe("cancelled");
+      expect(persisted?.messages[3]?.status).toBe("completed");
+      expect(persisted?.messages[3]?.content).toBe("Verified legitimate teaching reply.");
+      expect(persisted?.lastInvestigationStatus).toBe("completed");
+      expect(persisted?.lastInvestigationSummary).toBe("Verified legitimate teaching reply.");
+    } finally {
+      h.manager.dispose();
+      h.connection.close();
     }
   });
 });

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { InvestigationCoordinator } from "../agent/investigationCoordinator.js";
 import type {
   ActiveEditorContextSummary,
+  AgentExecutionStatus,
   AgentInvestigationState,
   ConversationMessageRecord,
   ConversationModality,
@@ -38,6 +39,26 @@ export interface ConversationManagerDeps {
   readonly logger: Logger;
 }
 
+interface ActiveRunState {
+  readonly runSeq: number;
+  readonly sessionId: string;
+  readonly assistantMsgId: string | null;
+  readonly controller: AbortController;
+  readonly humourSuppressedReason: string | null;
+}
+
+interface RunningUiStatus {
+  readonly isRunning: boolean;
+  readonly statusMessage: string | null;
+  readonly humourSuppressedReason: string | null;
+}
+
+const IDLE_RUNNING_STATE: RunningUiStatus = {
+  isRunning: false,
+  statusMessage: null,
+  humourSuppressedReason: null,
+};
+
 const DEICTIC_FOLLOWUP_PATTERN =
   /\b(this|that|it|them|those|there|same file|above|previous|earlier|more|why|what about|how does it)\b/i;
 
@@ -66,17 +87,9 @@ export class ConversationManager {
   private readonly store: ConversationStore;
   private readonly logger: Logger;
   private activeSession: PersistedConversationRecord | null = null;
-  private activeRun: { readonly sessionId: string; readonly controller: AbortController } | null = null;
+  private activeRun: ActiveRunState | null = null;
   private runSequence = 0;
-  private latestRunningState: {
-    readonly isRunning: boolean;
-    readonly statusMessage: string | null;
-    readonly humourSuppressedReason: string | null;
-  } = {
-    isRunning: false,
-    statusMessage: null,
-    humourSuppressedReason: null,
-  };
+  private latestRunningState: RunningUiStatus = IDLE_RUNNING_STATE;
 
   constructor(deps: ConversationManagerDeps) {
     this.deps = deps;
@@ -109,6 +122,11 @@ export class ConversationManager {
 
   private ensureActiveSession(): PersistedConversationRecord {
     if (this.activeSession !== null) {
+      const latest = this.store.getSession(this.activeSession.sessionId);
+      if (latest !== null) {
+        this.activeSession = latest;
+        return latest;
+      }
       return this.activeSession;
     }
     const ws = this.deps.getWorkspaceInfo();
@@ -122,41 +140,120 @@ export class ConversationManager {
     return created;
   }
 
+  private toSnapshotBundle(
+    record: PersistedConversationRecord,
+    runningState: RunningUiStatus
+  ): {
+    readonly session: ConversationSessionSnapshot;
+    readonly sessions: readonly ConversationSummaryItem[];
+  } {
+    return {
+      session: {
+        sessionId: record.sessionId,
+        title: record.title,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        workspaceName: record.workspaceName,
+        activeEditorContext: record.activeEditorContext,
+        pinnedFiles: record.pinnedFiles,
+        personality: record.personality,
+        lastInvestigationSummary: record.lastInvestigationSummary,
+        lastInvestigationStatus: record.lastInvestigationStatus,
+        isRunning: runningState.isRunning,
+        statusMessage: runningState.statusMessage,
+        humourSuppressedReason: runningState.humourSuppressedReason,
+        messages: record.messages,
+      },
+      sessions: this.store.listSessionSummaries(),
+    };
+  }
+
+  /**
+   * Synchronously reads the latest persisted record for `sessionId` before applying a run's
+   * assistant message update so stale closures cannot overwrite newer messages, personality
+   * settings, or session switches.
+   */
+  private persistMessageUpdateFromRun(options: {
+    readonly sessionId: string;
+    readonly fallbackSession: PersistedConversationRecord;
+    readonly assistantMsgId: string;
+    readonly messagePatch: Partial<ConversationMessageRecord>;
+    readonly newPinnedRefs?: readonly NavigationSourceReference[];
+    readonly lastInvestigationSummary?: string | null;
+    readonly lastInvestigationStatus?: AgentExecutionStatus | null;
+    readonly appendRollingHumourText?: string | null;
+    readonly onlyIfCurrentlyStreaming?: boolean;
+  }): PersistedConversationRecord {
+    const base = this.store.getSession(options.sessionId) ?? options.fallbackSession;
+    const now = new Date().toISOString();
+    let updatedMessage = false;
+    let skippedTerminal = false;
+
+    const messages = base.messages.map((m) => {
+      if (m.id !== options.assistantMsgId) {
+        return m;
+      }
+      if (options.onlyIfCurrentlyStreaming && m.status !== "streaming") {
+        skippedTerminal = true;
+        return m;
+      }
+      updatedMessage = true;
+      return { ...m, ...options.messagePatch };
+    });
+
+    if (skippedTerminal || !updatedMessage) {
+      return base;
+    }
+
+    const nextPinned =
+      options.newPinnedRefs && options.newPinnedRefs.length > 0
+        ? deduplicateRefs([...options.newPinnedRefs, ...base.pinnedFiles])
+        : base.pinnedFiles;
+
+    const nextRollingHumour =
+      options.appendRollingHumourText && options.appendRollingHumourText.trim().length > 0
+        ? appendRollingHumour(base.rollingHumourHistory, options.appendRollingHumourText)
+        : base.rollingHumourHistory;
+
+    const merged: PersistedConversationRecord = {
+      ...base,
+      pinnedFiles: nextPinned,
+      ...(options.lastInvestigationSummary !== undefined
+        ? { lastInvestigationSummary: options.lastInvestigationSummary }
+        : {}),
+      ...(options.lastInvestigationStatus !== undefined
+        ? { lastInvestigationStatus: options.lastInvestigationStatus }
+        : {}),
+      rollingHumourHistory: nextRollingHumour,
+      updatedAt: now,
+      messages,
+    };
+
+    this.store.saveSession(merged);
+    if (this.activeSession?.sessionId === merged.sessionId) {
+      this.activeSession = merged;
+    }
+    return merged;
+  }
+
   async getSnapshot(): Promise<{
     readonly session: ConversationSessionSnapshot;
     readonly sessions: readonly ConversationSummaryItem[];
   }> {
-    const base = this.ensureActiveSession();
+    const initial = this.ensureActiveSession();
     const editorContext = this.deps.getActiveEditorContext
-      ? await this.deps.getActiveEditorContext().catch(() => base.activeEditorContext)
-      : base.activeEditorContext;
+      ? await this.deps.getActiveEditorContext().catch(() => initial.activeEditorContext)
+      : initial.activeEditorContext;
+    const current = this.ensureActiveSession();
     const ws = this.deps.getWorkspaceInfo();
     const updated: PersistedConversationRecord = {
-      ...base,
+      ...current,
       workspaceId: ws.workspaceId,
       workspaceName: ws.workspaceName,
       activeEditorContext: editorContext,
     };
     this.activeSession = updated;
-    return {
-      session: {
-        sessionId: updated.sessionId,
-        title: updated.title,
-        createdAt: updated.createdAt,
-        updatedAt: updated.updatedAt,
-        workspaceName: updated.workspaceName,
-        activeEditorContext: updated.activeEditorContext,
-        pinnedFiles: updated.pinnedFiles,
-        personality: updated.personality,
-        lastInvestigationSummary: updated.lastInvestigationSummary,
-        lastInvestigationStatus: updated.lastInvestigationStatus,
-        isRunning: this.latestRunningState.isRunning,
-        statusMessage: this.latestRunningState.statusMessage,
-        humourSuppressedReason: this.latestRunningState.humourSuppressedReason,
-        messages: updated.messages,
-      },
-      sessions: this.store.listSessionSummaries(),
-    };
+    return this.toSnapshotBundle(updated, this.latestRunningState);
   }
 
   async createNewSession(title?: string): Promise<{
@@ -164,12 +261,10 @@ export class ConversationManager {
     readonly sessions: readonly ConversationSummaryItem[];
   }> {
     this.cancelActiveTurn();
+    this.runSequence += 1;
+    this.activeRun = null;
     this.activeSession = this.createFreshSession(title);
-    this.latestRunningState = {
-      isRunning: false,
-      statusMessage: null,
-      humourSuppressedReason: null,
-    };
+    this.latestRunningState = IDLE_RUNNING_STATE;
     return this.getSnapshot();
   }
 
@@ -177,16 +272,15 @@ export class ConversationManager {
     readonly session: ConversationSessionSnapshot;
     readonly sessions: readonly ConversationSummaryItem[];
   }> {
-    this.cancelActiveTurn();
     const found = this.store.getSession(sessionId);
-    if (found) {
-      this.activeSession = found;
-      this.latestRunningState = {
-        isRunning: false,
-        statusMessage: null,
-        humourSuppressedReason: null,
-      };
+    if (!found) {
+      return this.getSnapshot();
     }
+    this.cancelActiveTurn();
+    this.runSequence += 1;
+    this.activeRun = null;
+    this.activeSession = this.store.getSession(sessionId) ?? found;
+    this.latestRunningState = IDLE_RUNNING_STATE;
     return this.getSnapshot();
   }
 
@@ -224,13 +318,53 @@ export class ConversationManager {
     if (sessionId !== undefined && this.activeRun.sessionId !== sessionId) {
       return false;
     }
-    this.activeRun.controller.abort();
+    const cancelledRun = this.activeRun;
+    cancelledRun.controller.abort();
     this.deps.coordinator.cancelActiveRun();
+
+    if (cancelledRun.assistantMsgId !== null) {
+      const fallback = this.activeSession ?? {
+        sessionId: cancelledRun.sessionId,
+        workspaceId: null,
+        workspaceName: this.deps.getWorkspaceInfo().workspaceName,
+        title: "Cancelled Session",
+        personality: this.deps.getDefaultPersonality(),
+        activeEditorContext: null,
+        pinnedFiles: [],
+        lastInvestigationSummary: null,
+        lastInvestigationStatus: null,
+        rollingHumourHistory: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        messages: [],
+      };
+      this.persistMessageUpdateFromRun({
+        sessionId: cancelledRun.sessionId,
+        fallbackSession: fallback,
+        assistantMsgId: cancelledRun.assistantMsgId,
+        messagePatch: {
+          status: "cancelled",
+          errorMessage: "Conversation turn cancelled.",
+        },
+        lastInvestigationStatus: "cancelled",
+        onlyIfCurrentlyStreaming: true,
+      });
+    }
+
+    if (this.activeRun.runSeq === cancelledRun.runSeq) {
+      this.latestRunningState = {
+        isRunning: false,
+        statusMessage: null,
+        humourSuppressedReason: cancelledRun.humourSuppressedReason,
+      };
+    }
     return true;
   }
 
   dispose(): void {
     this.cancelActiveTurn();
+    this.runSequence += 1;
+    this.activeRun = null;
     this.store.close();
   }
 
@@ -332,6 +466,12 @@ export class ConversationManager {
     readonly sessions: readonly ConversationSummaryItem[];
   }> {
     const trimmed = options.query.trim();
+
+    this.cancelActiveTurn();
+    this.runSequence += 1;
+    const runSeq = this.runSequence;
+    const isSuperseded = (): boolean => this.runSequence !== runSeq;
+
     if (options.sessionId) {
       const loaded = this.store.getSession(options.sessionId);
       if (loaded) {
@@ -339,29 +479,44 @@ export class ConversationManager {
       }
     }
 
-    this.cancelActiveTurn();
-    this.runSequence += 1;
-    const runSeq = this.runSequence;
-    const isSuperseded = (): boolean => this.runSequence !== runSeq;
-
-    let session = this.ensureActiveSession();
-    const editorCtx = this.deps.getActiveEditorContext
-      ? await this.deps.getActiveEditorContext().catch(() => null)
-      : session.activeEditorContext;
-    const ws = this.deps.getWorkspaceInfo();
-
+    const initialTarget = this.ensureActiveSession();
+    const targetSessionId = initialTarget.sessionId;
     const controller = new AbortController();
-    this.activeRun = { sessionId: session.sessionId, controller };
-    const onExternalAbort = (): void => controller.abort();
+    this.activeRun = {
+      runSeq,
+      sessionId: targetSessionId,
+      assistantMsgId: null,
+      controller,
+      humourSuppressedReason: null,
+    };
+    const onExternalAbort = (): void => {
+      controller.abort();
+      if (this.activeRun?.runSeq === runSeq) {
+        this.cancelActiveTurn(targetSessionId);
+      }
+    };
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
+    const editorCtx = this.deps.getActiveEditorContext
+      ? await this.deps.getActiveEditorContext().catch(() => null)
+      : initialTarget.activeEditorContext;
+
+    if (isSuperseded()) {
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      const current = this.store.getSession(targetSessionId) ?? initialTarget;
+      return this.toSnapshotBundle(current, IDLE_RUNNING_STATE);
+    }
+
+    // Re-read latest persisted session after any async context resolution.
+    let session = this.store.getSession(targetSessionId) ?? initialTarget;
+    const ws = this.deps.getWorkspaceInfo();
     const resolvedMode: InvestigationMode = options.mode ?? "explain";
     const modality: ConversationModality = options.modality ?? "text";
     const now = new Date().toISOString();
 
     const userMsg: ConversationMessageRecord = {
       id: `msg_${randomUUID()}`,
-      sessionId: session.sessionId,
+      sessionId: targetSessionId,
       role: "user",
       modality,
       content: trimmed,
@@ -374,9 +529,10 @@ export class ConversationManager {
     };
 
     const assistantMsgId = `msg_${randomUUID()}`;
+    const wasAbortedBeforeStart = controller.signal.aborted;
     const assistantMsg: ConversationMessageRecord = {
       id: assistantMsgId,
-      sessionId: session.sessionId,
+      sessionId: targetSessionId,
       role: "assistant",
       modality,
       content: "",
@@ -384,8 +540,8 @@ export class ConversationManager {
       personalityMode: session.personality.mode,
       mode: resolvedMode,
       evidence: [],
-      status: "streaming",
-      errorMessage: null,
+      status: wasAbortedBeforeStart ? "cancelled" : "streaming",
+      errorMessage: wasAbortedBeforeStart ? "Conversation turn cancelled." : null,
     };
 
     const suppression = evaluateHumourSuppression({
@@ -411,6 +567,29 @@ export class ConversationManager {
     };
     this.activeSession = session;
     this.store.saveSession(session);
+
+    if (wasAbortedBeforeStart) {
+      this.latestRunningState = {
+        isRunning: false,
+        statusMessage: null,
+        humourSuppressedReason: suppression.reason,
+      };
+      const abortedSnap = this.toSnapshotBundle(session, this.latestRunningState);
+      onUpdate?.(abortedSnap);
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activeRun?.runSeq === runSeq) {
+        this.activeRun = null;
+      }
+      return abortedSnap;
+    }
+
+    this.activeRun = {
+      runSeq,
+      sessionId: targetSessionId,
+      assistantMsgId,
+      controller,
+      humourSuppressedReason: suppression.reason,
+    };
     this.latestRunningState = {
       isRunning: true,
       statusMessage: "Gathering grounded evidence...",
@@ -421,57 +600,31 @@ export class ConversationManager {
       readonly session: ConversationSessionSnapshot;
       readonly sessions: readonly ConversationSummaryItem[];
     }> => {
-      const snap = {
-        session: {
-          sessionId: session.sessionId,
-          title: session.title,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt,
-          workspaceName: session.workspaceName,
-          activeEditorContext: session.activeEditorContext,
-          pinnedFiles: session.pinnedFiles,
-          personality: session.personality,
-          lastInvestigationSummary: session.lastInvestigationSummary,
-          lastInvestigationStatus: session.lastInvestigationStatus,
-          isRunning: this.latestRunningState.isRunning,
-          statusMessage: this.latestRunningState.statusMessage,
-          humourSuppressedReason: this.latestRunningState.humourSuppressedReason,
-          messages: session.messages,
-        },
-        sessions: this.store.listSessionSummaries(),
-      };
+      const latestRecord = this.store.getSession(targetSessionId) ?? session;
+      session = latestRecord;
       if (!isSuperseded()) {
+        this.activeSession = latestRecord;
+        const snap = this.toSnapshotBundle(latestRecord, this.latestRunningState);
         onUpdate?.(snap);
+        return snap;
       }
-      return snap;
+      return this.toSnapshotBundle(latestRecord, IDLE_RUNNING_STATE);
     };
 
     await emitSnapshot();
 
-    const updateAssistantMessage = (
-      patch: Partial<ConversationMessageRecord>,
-      extraSessionPatch?: Partial<PersistedConversationRecord>
-    ): void => {
-      const messages = session.messages.map((m) =>
-        m.id === assistantMsgId ? { ...m, ...patch } : m
-      );
-      session = {
-        ...session,
-        ...(extraSessionPatch ?? {}),
-        updatedAt: new Date().toISOString(),
-        messages,
-      };
-      if (!isSuperseded()) {
-        this.activeSession = session;
-      }
-    };
-
     const runCoordinatorOnce = async (
+      personalityForCall: PersonalityConfig,
       avoidPhrases?: readonly string[]
     ): Promise<AgentInvestigationState> => {
+      const callSuppression = evaluateHumourSuppression({
+        personality: personalityForCall,
+        query: trimmed,
+        recentMessages: session.messages,
+      });
       const systemAppendix = buildPersonalitySystemAppendix({
-        personality: session.personality,
-        suppression,
+        personality: personalityForCall,
+        suppression: callSuppression,
         ...(avoidPhrases && avoidPhrases.length > 0 ? { avoidHumourPhrases: avoidPhrases } : {}),
         activeEditorContext: editorCtx,
       });
@@ -485,7 +638,7 @@ export class ConversationManager {
         allowNavigation: false,
         signal: controller.signal,
         onStateUpdate: (liveState) => {
-          if (isSuperseded()) {
+          if (isSuperseded() || controller.signal.aborted) {
             return;
           }
           const latestStep = liveState.steps[liveState.steps.length - 1];
@@ -494,11 +647,17 @@ export class ConversationManager {
             statusMessage: latestStep ? `${latestStep.name}: ${latestStep.summary}` : null,
             humourSuppressedReason: suppression.reason,
           };
-          updateAssistantMessage({
-            content: liveState.modelText,
-            evidence: liveState.evidence,
-            status: "streaming",
-            errorMessage: liveState.errorMessage,
+          session = this.persistMessageUpdateFromRun({
+            sessionId: targetSessionId,
+            fallbackSession: session,
+            assistantMsgId,
+            messagePatch: {
+              content: liveState.modelText,
+              evidence: liveState.evidence,
+              status: "streaming",
+              errorMessage: liveState.errorMessage,
+            },
+            onlyIfCurrentlyStreaming: true,
           });
           void emitSnapshot();
         },
@@ -506,13 +665,39 @@ export class ConversationManager {
     };
 
     try {
-      let result = await runCoordinatorOnce();
+      const initialPersonality = session.personality;
+      let result = await runCoordinatorOnce(initialPersonality);
 
-      // At most 1 regeneration attempt if active humour repeats phrasing from rolling history (10-20).
+      if (isSuperseded()) {
+        const current = this.store.getSession(targetSessionId) ?? session;
+        return this.toSnapshotBundle(current, IDLE_RUNNING_STATE);
+      }
+
+      if (controller.signal.aborted) {
+        this.latestRunningState = {
+          isRunning: false,
+          statusMessage: null,
+          humourSuppressedReason: suppression.reason,
+        };
+        session = this.persistMessageUpdateFromRun({
+          sessionId: targetSessionId,
+          fallbackSession: session,
+          assistantMsgId,
+          messagePatch: {
+            status: "cancelled",
+            errorMessage: "Conversation turn cancelled.",
+          },
+          lastInvestigationStatus: "cancelled",
+        });
+        return emitSnapshot();
+      }
+
+      // Check latest personality/humour state before deciding whether a bounded retry applies.
+      const freshBeforeRetry = this.store.getSession(targetSessionId) ?? session;
       const humourActive =
         !suppression.suppressed &&
-        session.personality.humourLevel !== "off" &&
-        session.personality.mode !== "professional";
+        initialPersonality.humourLevel !== "off" &&
+        initialPersonality.mode !== "professional";
 
       if (
         humourActive &&
@@ -520,10 +705,10 @@ export class ConversationManager {
         result.modelText.trim().length > 0 &&
         !controller.signal.aborted &&
         !isSuperseded() &&
-        isRepetitiveHumour(result.modelText, session.rollingHumourHistory)
+        isRepetitiveHumour(result.modelText, freshBeforeRetry.rollingHumourHistory)
       ) {
         this.logger.info("Detected repetitive humorous framing; executing 1 bounded regeneration", {
-          sessionId: session.sessionId,
+          sessionId: targetSessionId,
         });
         this.latestRunningState = {
           isRunning: true,
@@ -531,7 +716,34 @@ export class ConversationManager {
           humourSuppressedReason: suppression.reason,
         };
         await emitSnapshot();
-        result = await runCoordinatorOnce(session.rollingHumourHistory);
+        result = await runCoordinatorOnce(
+          initialPersonality,
+          freshBeforeRetry.rollingHumourHistory
+        );
+
+        if (isSuperseded()) {
+          const current = this.store.getSession(targetSessionId) ?? session;
+          return this.toSnapshotBundle(current, IDLE_RUNNING_STATE);
+        }
+
+        if (controller.signal.aborted) {
+          this.latestRunningState = {
+            isRunning: false,
+            statusMessage: null,
+            humourSuppressedReason: suppression.reason,
+          };
+          session = this.persistMessageUpdateFromRun({
+            sessionId: targetSessionId,
+            fallbackSession: session,
+            assistantMsgId,
+            messagePatch: {
+              status: "cancelled",
+              errorMessage: "Conversation turn cancelled.",
+            },
+            lastInvestigationStatus: "cancelled",
+          });
+          return emitSnapshot();
+        }
       }
 
       const newRefs: NavigationSourceReference[] = result.evidence.map((e: RetrievalEvidenceItem) => ({
@@ -543,57 +755,65 @@ export class ConversationManager {
         symbolName: e.symbolName,
       }));
 
-      const nextPinned = deduplicateRefs([...newRefs, ...session.pinnedFiles]);
-      const nextRollingHumour =
-        humourActive && result.status === "completed" && result.modelText.trim().length > 0
-          ? appendRollingHumour(session.rollingHumourHistory, result.modelText)
-          : session.rollingHumourHistory;
-
       this.latestRunningState = {
         isRunning: false,
         statusMessage: null,
         humourSuppressedReason: suppression.reason,
       };
 
-      updateAssistantMessage(
-        {
+      const finalStatus: ConversationMessageRecord["status"] =
+        result.status === "running" || result.status === "idle"
+          ? "completed"
+          : (result.status as ConversationMessageRecord["status"]);
+
+      session = this.persistMessageUpdateFromRun({
+        sessionId: targetSessionId,
+        fallbackSession: session,
+        assistantMsgId,
+        messagePatch: {
           content: result.modelText,
           evidence: result.evidence,
-          status:
-            result.status === "running"
-              ? "completed"
-              : (result.status as ConversationMessageRecord["status"]),
+          status: finalStatus,
           errorMessage: result.errorMessage,
         },
-        {
-          pinnedFiles: nextPinned,
-          lastInvestigationSummary:
-            result.status === "completed" && result.modelText.trim().length > 0
-              ? result.modelText.slice(0, 500)
-              : session.lastInvestigationSummary,
-          lastInvestigationStatus: result.status,
-          rollingHumourHistory: nextRollingHumour,
-        }
-      );
+        newPinnedRefs: newRefs,
+        ...(result.status === "completed" && result.modelText.trim().length > 0
+          ? { lastInvestigationSummary: result.modelText.slice(0, 500) }
+          : {}),
+        lastInvestigationStatus: result.status,
+        ...(humourActive && result.status === "completed"
+          ? { appendRollingHumourText: result.modelText }
+          : {}),
+      });
 
-      this.store.saveSession(session);
       return emitSnapshot();
     } catch (error) {
+      if (isSuperseded()) {
+        const current = this.store.getSession(targetSessionId) ?? session;
+        return this.toSnapshotBundle(current, IDLE_RUNNING_STATE);
+      }
+
       const msg = error instanceof Error ? error.message : String(error);
       this.latestRunningState = {
         isRunning: false,
         statusMessage: null,
         humourSuppressedReason: suppression.reason,
       };
-      updateAssistantMessage({
-        status: controller.signal.aborted ? "cancelled" : "failed",
-        errorMessage: controller.signal.aborted ? "Conversation turn cancelled." : msg,
+      const isCancelled = controller.signal.aborted;
+      session = this.persistMessageUpdateFromRun({
+        sessionId: targetSessionId,
+        fallbackSession: session,
+        assistantMsgId,
+        messagePatch: {
+          status: isCancelled ? "cancelled" : "failed",
+          errorMessage: isCancelled ? "Conversation turn cancelled." : msg,
+        },
+        lastInvestigationStatus: isCancelled ? "cancelled" : "failed",
       });
-      this.store.saveSession(session);
       return emitSnapshot();
     } finally {
       options.signal?.removeEventListener("abort", onExternalAbort);
-      if (this.activeRun?.sessionId === session.sessionId && isSuperseded() === false) {
+      if (this.activeRun?.runSeq === runSeq) {
         this.activeRun = null;
       }
     }
