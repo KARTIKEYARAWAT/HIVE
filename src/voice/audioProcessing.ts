@@ -423,10 +423,12 @@ export class BargeInDetector {
     const isSpeechFrame = rms >= adaptiveThreshold && activeRatio >= 0.6;
 
     if (!isSpeechFrame) {
-      // Adapt ambient noise floor cleanly toward non-speech / gradual background drift below 0.08.
-      if (rms < 0.08 && activeRatio < 0.6) {
+      // Only raise ambient noise floor during genuinely non-speech idle/pause periods
+      // (`safePlaybackHint <= 0.015`) with calm frame variance, never learning speaker bleed
+      // or transient clicks into the ambient noise floor.
+      if (rms < this.noiseFloor) {
         this.noiseFloor = Math.max(0.003, Math.min(0.075, this.noiseFloor * 0.85 + rms * 0.15));
-      } else if (rms < adaptiveThreshold && rms < 0.08) {
+      } else if (safePlaybackHint <= 0.015 && rms < adaptiveThreshold && rms < 0.08) {
         this.noiseFloor = Math.max(0.003, Math.min(0.075, this.noiseFloor * 0.85 + rms * 0.15));
       }
       this.sustainedSpeechMs = Math.max(0, this.sustainedSpeechMs - duration);
@@ -534,21 +536,28 @@ export function computeWavRmsAtElapsedMs(
   elapsedMs: number,
   windowMs = 120
 ): number {
-  const parsed = parseRiffWavPcm(wavBytes);
-  if (parsed === null || parsed.byteRate <= 0 || parsed.bitsPerSample !== 16) {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || !Number.isFinite(windowMs) || windowMs <= 0) {
     return 0;
   }
-  const safeElapsed = Math.max(0, elapsedMs);
-  const startRaw = Math.floor((parsed.byteRate * safeElapsed) / 1000);
+  const parsed = parseRiffWavPcm(wavBytes);
+  if (
+    parsed === null ||
+    parsed.byteRate <= 0 ||
+    parsed.bitsPerSample !== 16 ||
+    (parsed.channels !== 1 && parsed.channels !== 2)
+  ) {
+    return 0;
+  }
+  const startRaw = Math.floor((parsed.byteRate * elapsedMs) / 1000);
   const startAligned = startRaw - (startRaw % parsed.blockAlign);
-  if (startAligned >= parsed.dataSize) {
+  if (!Number.isFinite(startAligned) || startAligned < 0 || startAligned >= parsed.dataSize) {
     return 0;
   }
   const windowBytesRaw = Math.max(parsed.blockAlign, Math.floor((parsed.byteRate * windowMs) / 1000));
   const windowAligned = windowBytesRaw - (windowBytesRaw % parsed.blockAlign);
   const endOffset = Math.min(parsed.dataSize, startAligned + windowAligned);
   const sliceLen = endOffset - startAligned;
-  if (sliceLen < 2) {
+  if (sliceLen < parsed.blockAlign) {
     return 0;
   }
   const floats = int16PcmToFloat32(
@@ -573,18 +582,20 @@ export function estimateWavDurationMs(wavBytes: Uint8Array): number {
  * mid-speech host output device switching without re-synthesizing speech.
  */
 export function sliceWavFromElapsedMs(wavBytes: Uint8Array, elapsedMs: number): Uint8Array | null {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
+    return null;
+  }
   const parsed = parseRiffWavPcm(wavBytes);
   if (parsed === null) {
     return null;
   }
-  const safeElapsedMs = Math.max(0, elapsedMs);
-  const rawByteOffset = Math.floor((parsed.byteRate * safeElapsedMs) / 1000);
+  const rawByteOffset = Math.floor((parsed.byteRate * elapsedMs) / 1000);
   const alignedOffset = rawByteOffset - (rawByteOffset % parsed.blockAlign);
-  if (alignedOffset >= parsed.dataSize) {
+  if (!Number.isFinite(alignedOffset) || alignedOffset < 0 || alignedOffset >= parsed.dataSize) {
     return null;
   }
   const remainingSize = parsed.dataSize - alignedOffset;
-  if (remainingSize <= parsed.blockAlign) {
+  if (remainingSize < parsed.blockAlign) {
     return null;
   }
   const out = new Uint8Array(44 + remainingSize);
@@ -640,11 +651,17 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
   let dataOffset = -1;
   let dataSize = 0;
 
-  while (offset + 8 <= wavBytes.byteLength) {
+  while (offset < wavBytes.byteLength) {
+    if (offset + 8 > wavBytes.byteLength) {
+      return null;
+    }
     const chunkId = ascii(offset, 4);
     const chunkSize = view.getUint32(offset + 4, true);
     const payloadOffset = offset + 8;
-    if (chunkId === "fmt " && chunkSize >= 16 && payloadOffset + 16 <= wavBytes.byteLength) {
+    if (chunkId === "fmt ") {
+      if (chunkSize < 16 || payloadOffset + chunkSize > wavBytes.byteLength) {
+        return null;
+      }
       const audioFormat = view.getUint16(payloadOffset, true);
       if (audioFormat !== 1) {
         return null;
@@ -656,29 +673,34 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
       bitsPerSample = view.getUint16(payloadOffset + 14, true);
     } else if (chunkId === "data") {
       dataOffset = payloadOffset;
-      const rawDataSize = Math.min(chunkSize, Math.max(0, wavBytes.byteLength - payloadOffset));
+      const availBytes = Math.max(0, wavBytes.byteLength - payloadOffset);
+      const rawDataSize = Math.min(chunkSize, availBytes);
       dataSize = blockAlign > 0 ? rawDataSize - (rawDataSize % blockAlign) : rawDataSize;
       break;
+    } else if (payloadOffset + chunkSize > wavBytes.byteLength) {
+      return null;
     }
     offset = payloadOffset + chunkSize + (chunkSize % 2);
   }
 
+  const supportedBits =
+    bitsPerSample === 8 || bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32;
   if (
-    channels <= 0 ||
-    sampleRate <= 0 ||
-    byteRate <= 0 ||
-    blockAlign <= 0 ||
-    bitsPerSample <= 0 ||
+    channels < 1 ||
+    channels > 8 ||
+    sampleRate < 8000 ||
+    sampleRate > 192000 ||
+    !supportedBits ||
+    blockAlign !== channels * (bitsPerSample / 8) ||
+    byteRate !== sampleRate * blockAlign ||
     dataOffset < 0 ||
-    dataSize <= 0
+    dataSize < blockAlign
   ) {
     return null;
   }
-  if (blockAlign > 0) {
-    dataSize = dataSize - (dataSize % blockAlign);
-    if (dataSize <= 0) {
-      return null;
-    }
+  dataSize = dataSize - (dataSize % blockAlign);
+  if (dataSize < blockAlign) {
+    return null;
   }
   return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize };
 }

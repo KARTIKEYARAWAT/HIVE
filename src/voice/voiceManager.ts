@@ -193,6 +193,8 @@ export class VoiceManager {
       } else if (this.state.status === "listening") {
         this.captureSeq += 1;
         await this.teardownActiveCapture();
+      } else if (this.state.status === "speaking" && this.activeBargeInMonitor !== null) {
+        this.teardownBargeInMonitor();
       }
     }
 
@@ -221,6 +223,17 @@ export class VoiceManager {
         : {}),
       ...(disconnectNotices.length > 0 ? { captureNotice: disconnectNotices.join(" ") } : {}),
     });
+
+    if (
+      nextInput !== prevInput &&
+      this.state.status === "speaking" &&
+      this.activeBargeInRequested &&
+      this.deps.getVoiceSettings().bargeInDuringSpeech !== false &&
+      !this.webviewCapabilities?.getUserMediaSupported
+    ) {
+      void this.startHostBargeInMonitor(this.synthSeq);
+    }
+
     return this.state;
   }
 
@@ -250,6 +263,15 @@ export class VoiceManager {
         await this.startMicTest({ inputDeviceId: nextInput });
       } else if (this.state.status === "listening" && this.state.captureBackend === "host") {
         await this.startCapture({ backend: "host", inputDeviceId: nextInput });
+      } else if (
+        this.state.status === "speaking" &&
+        this.activeBargeInMonitor !== null &&
+        this.activeBargeInRequested &&
+        this.deps.getVoiceSettings().bargeInDuringSpeech !== false &&
+        !this.webviewCapabilities?.getUserMediaSupported
+      ) {
+        this.teardownBargeInMonitor();
+        void this.startHostBargeInMonitor(this.synthSeq);
       }
     }
 
@@ -1306,6 +1328,7 @@ export class VoiceManager {
   }
 
   private teardownBargeInMonitor(): void {
+    this.bargeInDetector.reset();
     if (this.activeBargeInMonitor !== null) {
       try {
         this.activeBargeInMonitor.kill();

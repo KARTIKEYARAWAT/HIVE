@@ -1360,4 +1360,204 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
 
     raceManager.dispose();
   });
+
+  it("enforces WAV header invariants, non-finite/negative offsets, bleed-safe noise floor, punctuation echo checks, and mid-speech mic switching", async () => {
+    const makeSine = (amp: number, freqHz = 240, samples = 1600): Float32Array => {
+      const out = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) {
+        out[i] = amp * Math.sin((2 * Math.PI * freqHz * i) / 16000);
+      }
+      return out;
+    };
+
+    // 1) BargeInDetector: speaker bleed during active playback must NOT raise noiseFloor,
+    // so quiet user speech right afterward can still trigger interruption cleanly.
+    const bleedSafeDetector = new BargeInDetector({ minSustainedMs: 240, sampleRate: 16000 });
+    for (let i = 0; i < 10; i++) {
+      // speakerPlaybackRmsHint = 0.055 -> threshold = ~0.0798; bleed 0.06 < 0.0798
+      expect(bleedSafeDetector.analyzeFrame(makeSine(0.085, 280), 100, 0.055).shouldInterrupt).toBe(
+        false
+      );
+    }
+    expect(bleedSafeDetector.getNoiseFloor()).toBeLessThan(0.015);
+    // Quiet genuine speech (~0.045 RMS) after playback drops now interrupts within 300ms
+    expect(bleedSafeDetector.analyzeFrame(makeSine(0.064, 220), 100, 0).shouldInterrupt).toBe(false);
+    expect(bleedSafeDetector.analyzeFrame(makeSine(0.064, 220), 100, 0).shouldInterrupt).toBe(false);
+    expect(bleedSafeDetector.analyzeFrame(makeSine(0.064, 220), 100, 0).shouldInterrupt).toBe(true);
+
+    // Gradually increasing ambient noise (calm level) adapts floor upward without false trigger
+    const rampDetector = new BargeInDetector({ minSustainedMs: 240, sampleRate: 16000 });
+    for (const amp of [0.012, 0.018, 0.025, 0.032, 0.04, 0.048, 0.055]) {
+      for (let rep = 0; rep < 3; rep++) {
+        expect(rampDetector.analyzeFrame(makeSine(amp, 120), 100, 0).shouldInterrupt).toBe(false);
+      }
+    }
+    // Silence and reset cleanly clear sustained state
+    expect(rampDetector.analyzeFrame(new Float32Array(1600), 100, 0).shouldInterrupt).toBe(false);
+    rampDetector.reset();
+    expect(rampDetector.getNoiseFloor()).toBeCloseTo(0.006, 4);
+
+    // 2) WAV parser invariants
+    const validWav = encodeWavMono16(makeSine(0.15, 300, 8000), 16000);
+    const corrupt = (mutate: (v: DataView) => void): Uint8Array => {
+      const copy = new Uint8Array(validWav);
+      mutate(new DataView(copy.buffer));
+      return copy;
+    };
+
+    // Inconsistent byteRate (expected 32000, set 1234)
+    const badByteRate = corrupt((v) => v.setUint32(28, 1234, true));
+    expect(estimateWavDurationMs(badByteRate)).toBe(0);
+    expect(sliceWavFromElapsedMs(badByteRate, 0)).toBeNull();
+    expect(computeWavRmsAtElapsedMs(badByteRate, 0)).toBe(0);
+
+    // Inconsistent blockAlign (expected 2 for mono 16-bit, set 3)
+    const badBlockAlign = corrupt((v) => v.setUint16(32, 3, true));
+    expect(sliceWavFromElapsedMs(badBlockAlign, 0)).toBeNull();
+    expect(computeWavRmsAtElapsedMs(badBlockAlign, 0)).toBe(0);
+
+    // Unsupported bit depth (12-bit) & invalid channels (0 / 9)
+    const badBits = corrupt((v) => {
+      v.setUint16(34, 12, true);
+    });
+    expect(sliceWavFromElapsedMs(badBits, 0)).toBeNull();
+    const badChannels = corrupt((v) => {
+      v.setUint16(22, 9, true);
+    });
+    expect(sliceWavFromElapsedMs(badChannels, 0)).toBeNull();
+
+    // Non-16-bit (valid 8-bit mono PCM: blockAlign=1, byteRate=16000): slices safely, RMS returns 0
+    const pcm8Header = encodeWavMono16(new Float32Array(800), 16000);
+    const pv8 = new DataView(pcm8Header.buffer);
+    pv8.setUint16(34, 8, true);
+    pv8.setUint16(32, 1, true);
+    pv8.setUint32(28, 16000, true);
+    expect(sliceWavFromElapsedMs(pcm8Header, 10)).not.toBeNull();
+    expect(computeWavRmsAtElapsedMs(pcm8Header, 10)).toBe(0);
+
+    // Truncated pre-data RIFF chunk size must return null cleanly without throwing
+    const junkHeaderWav = new Uint8Array(validWav.length + 12);
+    junkHeaderWav.set(validWav.subarray(0, 12), 0);
+    const jv = new DataView(junkHeaderWav.buffer);
+    // Insert "JUNK" chunk claiming 5000 bytes before actual "fmt "
+    junkHeaderWav.set([0x4a, 0x55, 0x4e, 0x4b], 12);
+    jv.setUint32(16, 5000, true);
+    junkHeaderWav.set(validWav.subarray(12), 20);
+    expect(sliceWavFromElapsedMs(junkHeaderWav, 0)).toBeNull();
+
+    // Odd-sized metadata chunk ("JUNK" size = 3 + 1 padding byte) parses accurately to "data"
+    const oddMetaWav = new Uint8Array(validWav.length + 12);
+    oddMetaWav.set(validWav.subarray(0, 36), 0); // RIFF + fmt
+    oddMetaWav.set([0x4a, 0x55, 0x4e, 0x4b], 36); // "JUNK"
+    new DataView(oddMetaWav.buffer).setUint32(40, 3, true); // 3 bytes payload -> padded to 4
+    oddMetaWav.set([1, 2, 3, 0], 44);
+    oddMetaWav.set(validWav.subarray(36), 48); // "data" starts on padded boundary 48
+    new DataView(oddMetaWav.buffer).setUint32(4, oddMetaWav.length - 8, true);
+    expect(estimateWavDurationMs(oddMetaWav)).toBe(500);
+    expect(sliceWavFromElapsedMs(oddMetaWav, 0)).not.toBeNull();
+
+    // Empty / <1 frame PCM data rejected cleanly
+    const oneBytePcm = validWav.subarray(0, 45); // 1 byte < blockAlign=2
+    expect(sliceWavFromElapsedMs(oneBytePcm, 0)).toBeNull();
+    expect(computeWavRmsAtElapsedMs(oneBytePcm, 0)).toBe(0);
+
+    // Non-finite, negative, zero, and huge elapsedMs offsets
+    expect(sliceWavFromElapsedMs(validWav, Number.NaN)).toBeNull();
+    expect(sliceWavFromElapsedMs(validWav, Number.POSITIVE_INFINITY)).toBeNull();
+    expect(sliceWavFromElapsedMs(validWav, -50)).toBeNull();
+    expect(sliceWavFromElapsedMs(validWav, 1e20)).toBeNull();
+    expect(sliceWavFromElapsedMs(validWav, 0)).not.toBeNull();
+    expect(computeWavRmsAtElapsedMs(validWav, Number.NaN)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(validWav, Number.POSITIVE_INFINITY)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(validWav, -50)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(validWav, 1e20)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(validWav, 0, Number.NaN)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(validWav, 0, 120)).toBeGreaterThan(0.05);
+
+    // 3) Punctuation-only self-echo transcript returns false
+    expect(
+      isLikelySelfEchoTranscript("?! ... ---", [
+        { text: "Explaining source files now.", recordedAtMs: Date.now() },
+      ])
+    ).toBe(false);
+
+    // 4) Switching or disconnecting active input device mid-speech cleanly switches/resets barge-in monitor
+    const monitorDevices: string[] = [];
+    const monitorKill = vi.fn();
+    let currentInputs = [
+      { id: "host:0", label: "Mic 0", kind: "audioinput" as const, backend: "host" as const, isDefault: true },
+      { id: "host:1", label: "Mic 1", kind: "audioinput" as const, backend: "host" as const },
+    ];
+    const micSwitchManager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => true,
+        ensureLoaded: async () => undefined,
+        createStreamingSession: () => ({
+          addAudio16k: () => undefined,
+          flushAndClose: () => "ok",
+          cancelAndClose: () => undefined,
+        }),
+        transcribeBatch16k: () => "ok",
+        dispose: () => undefined,
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({
+        logger: createTestLogger(),
+        synthesizeOsWav: async () => encodeWavMono16(makeSine(0.08, 220, 16000), 16000),
+      }),
+      hostCapture: {
+        listInputDevices: async () => currentInputs,
+        startCapture: async () => ({ stop: async () => undefined, kill: () => undefined }),
+        startMonitor: async (opts) => {
+          monitorDevices.push(opts.deviceId);
+          return { stop: async () => undefined, kill: monitorKill };
+        },
+      },
+      getVoiceSettings: () => ({
+        ...DEFAULT_VOICE_SETTINGS,
+        captureBackend: "host",
+        bargeInDuringSpeech: true,
+      }),
+      sendConversation: async () => {
+        throw new Error("unused");
+      },
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: () => undefined,
+        onStopAudio: () => undefined,
+      },
+    });
+
+    await micSwitchManager.refreshDevices([], {
+      mediaDevicesAvailable: true,
+      getUserMediaSupported: false,
+      webAudioSupported: true,
+      outputSelectionSupported: false,
+      deviceChangeEventsSupported: true,
+      micPermission: "denied",
+    });
+    await micSwitchManager.selectDevices({ inputDeviceId: "host:0" });
+    await micSwitchManager.speak("Speaking with mid-speech input switch", undefined, {
+      enableBargeIn: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(monitorDevices).toEqual(["host:0"]);
+
+    await micSwitchManager.selectDevices({ inputDeviceId: "host:1" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(monitorKill).toHaveBeenCalledTimes(1);
+    expect(monitorDevices).toEqual(["host:0", "host:1"]);
+
+    // Disconnect selected host:1 mid-speech -> tears down monitor & falls back to default cleanly
+    currentInputs = [currentInputs[0]!];
+    const afterDisconnect = await micSwitchManager.refreshDevices([]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(afterDisconnect.selectedInputDeviceId).toBe("default");
+    expect(monitorDevices.at(-1)).toBe("default");
+
+    micSwitchManager.dispose();
+  });
 });
