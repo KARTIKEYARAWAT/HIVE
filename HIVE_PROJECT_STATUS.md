@@ -45,7 +45,7 @@
       - Moonshine Kokoro (`kokoro_af_heart`, `~108.9 MB` w/ MIT G2P) CPU WASM load: `2227 ms`; synthesis: `4395 ms` (`1.3s` `"Got it."`), `13245 ms` cold (`3.73s` audio), `12678 ms` warm (`3.83s` audio) — exceeds `<2s` on CPU WASM.
       - Windows built-in SAPI (`System.Speech`) offline WAV TTS: `503 ms` cold in-process / `20 ms` warm in-process (`1627 ms` total incl. one-shot PowerShell spawn) — meets `<2s` first-response target locally with `0` extra downloads.
   - **Stage 2 & 3 Implementation**:
-    - Pure `src/voice/audioProcessing.ts` (`PcmRollingBuffer` 400 ms pre-roll, linear 16 kHz resampler, `VoiceActivityDetector` RMS + adaptive noise floor, `AudioInputConditioner` DC/hum high-pass + noise-floor suppression + RMS AGC, `BargeInDetector`, `isLikelySelfEchoTranscript`, RIFF WAVE PCM16 encoder, `sliceWavFromElapsedMs`, `generateTestToneWav`).
+    - Pure `src/voice/audioProcessing.ts` (`PcmRollingBuffer` 400 ms pre-roll, linear 16 kHz resampler, `VoiceActivityDetector` RMS + adaptive noise floor, `AudioInputConditioner` DC/hum high-pass + noise-floor suppression + RMS AGC, `BargeInDetector`, `isLikelySelfEchoTranscript`, RIFF WAVE PCM16 encoder, strict `parseRiffWavPcm` in parity with C# `HiveWinMmPlay.ParseWav`—only intentional difference is C#'s signed `int.MaxValue` 2 GB `data` bound for `Marshal.AllocHGlobal(int)`—`sliceWavFromElapsedMs`, `generateTestToneWav`).
     - `MoonshineEngine` (`src/voice/moonshineEngine.ts`) with persistent disk cache (`globalStorageUri/voice-models/`), file size validation, download progress, and `AbortSignal` cancellation.
     - `LocalTtsSynthesizer` (`src/voice/ttsSynthesizer.ts`) with Markdown/code-fence stripping (`sanitizeTextForSpeech`), `os` fast offline WAV synthesis (`win32` `System.Speech`, `darwin` `/usr/bin/say`, `linux` `pico2wave`/`espeak-ng`/`espeak`) plus optional `moonshine_kokoro` WASM neural synthesis.
     - `HostAudioCaptureService` (`src/voice/hostAudioCapture.ts`) + `WebviewAudioEngine` (`src/webview/voice/webAudioEngine.ts`) providing Web Audio `getUserMedia` (AEC/NS/AGC + `getSupportedConstraints` / `getSettings` capability detection, VAD, `setSinkId` output selection, `devicechange` hot-plug refresh, `MediaStreamTrack` disconnect detection, `visibilitychange` backgrounding) with independent simultaneous OS host input + output fallback (`winmm.dll` `waveInOpen` + `waveOutOpen` on Windows, `paplay` on Linux, `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux) and conservative directional label mapping (`src/voice/deviceMapping.ts`).
@@ -162,7 +162,7 @@ Measured after Phase 08 (`OracleMaxP@5 = 0.355`, `r24` negative query updated fr
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`33` test files, `138` tests).
+- `npm test`: Run Vitest suite (`34` test files, `140` tests).
 - `npm run build`: Build production extension bundle (`858.5 KB`), Webview bundle (`281.6 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, 13 commands, search, navigation, agent, conversation & voice round-trips, and SQLite persistence.
 

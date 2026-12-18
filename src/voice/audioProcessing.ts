@@ -622,7 +622,7 @@ export function sliceWavFromElapsedMs(wavBytes: Uint8Array, elapsedMs: number): 
   return out;
 }
 
-interface ParsedRiffWavPcm {
+export interface ParsedRiffWavPcm {
   readonly channels: number;
   readonly sampleRate: number;
   readonly byteRate: number;
@@ -632,7 +632,12 @@ interface ParsedRiffWavPcm {
   readonly dataSize: number;
 }
 
-function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
+/**
+ * Validates and parses an uncompressed RIFF/WAVE PCM buffer with strict
+ * declared-size, padding, chunk-boundary, and format alignment invariants.
+ * Trailing bytes beyond declared `riffEnd = 8 + riffPayloadSize` are ignored.
+ */
+export function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
   if (wavBytes.byteLength < 44) {
     return null;
   }
@@ -651,6 +656,7 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
   }
 
   let offset = 12;
+  let seenFmt = false;
   let channels = 0;
   let sampleRate = 0;
   let byteRate = 0;
@@ -675,9 +681,10 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
     }
 
     if (chunkId === "fmt ") {
-      if (chunkSize < 16 || channels !== 0) {
+      if (chunkSize < 16 || seenFmt) {
         return null;
       }
+      seenFmt = true;
       const audioFormat = view.getUint16(payloadOffset, true);
       if (audioFormat !== 1) {
         return null;
@@ -700,6 +707,7 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
   const supportedBits =
     bitsPerSample === 8 || bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32;
   if (
+    !seenFmt ||
     offset !== riffEnd ||
     channels < 1 ||
     channels > 8 ||
