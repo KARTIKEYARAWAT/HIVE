@@ -38,6 +38,29 @@ const STATUS_BADGE_LABELS: Readonly<Record<VoiceSessionState["status"], string>>
   error: "Voice error",
 };
 
+function describeAudioProtection(
+  voiceSettings: VoiceSettings | undefined,
+  voiceState: VoiceSessionState | null
+): string {
+  if (!(voiceSettings?.echoCancellation ?? true)) {
+    return "Audio conditioning & transcript echo guard off";
+  }
+  if (voiceState?.captureBackend === "webview" && voiceState.capabilities?.getUserMediaSupported) {
+    const ap = voiceState.capabilities.audioProcessing;
+    if (ap) {
+      const enabled: string[] = [];
+      if (ap.echoCancellation) enabled.push("AEC");
+      if (ap.noiseSuppression) enabled.push("NS");
+      if (ap.autoGainControl) enabled.push("AGC");
+      if (enabled.length > 0) {
+        return `WebAudio ${enabled.join("/")} + Transcript Echo Guard`;
+      }
+    }
+    return "WebAudio Capture + Transcript Echo Guard (no hardware AEC)";
+  }
+  return "Host DSP (High-Pass/NS Gate/AGC) + Transcript Echo Guard (no hardware AEC)";
+}
+
 export function VoiceControls({
   voiceState,
   voiceSettings,
@@ -337,11 +360,7 @@ export function VoiceControls({
               </button>
             )}
             <span aria-label="Echo protection status" className="text-[10px] text-hive-muted">
-              {(voiceSettings?.echoCancellation ?? true)
-                ? voiceState?.capabilities?.audioProcessing?.echoCancellation
-                  ? "AEC/NS/AGC active"
-                  : "Host DSP + Echo Guard active"
-                : "Echo Guard off"}
+              {describeAudioProtection(voiceSettings, voiceState)}
             </span>
             {voiceState?.capabilities !== undefined &&
               !voiceState.capabilities.outputSelectionSupported &&

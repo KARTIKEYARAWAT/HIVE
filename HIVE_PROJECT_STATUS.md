@@ -162,7 +162,7 @@ Measured after Phase 08 (`OracleMaxP@5 = 0.355`, `r24` negative query updated fr
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`33` test files, `136` tests).
+- `npm test`: Run Vitest suite (`33` test files, `137` tests).
 - `npm run build`: Build production extension bundle (`858.5 KB`), Webview bundle (`281.6 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, 13 commands, search, navigation, agent, conversation & voice round-trips, and SQLite persistence.
 

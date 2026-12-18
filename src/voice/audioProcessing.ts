@@ -353,39 +353,91 @@ export class AudioInputConditioner {
 }
 
 /**
- * Detects sustained presenter speech above loudspeaker bleed thresholds so
- * active TTS responses can be interrupted hands-free without false echo triggers.
+ * Detects sustained presenter speech above calibrated noise floor and loudspeaker
+ * bleed thresholds using 20ms sub-frame continuity so transient clicks, steady
+ * background noise, and loudspeaker bleed do not falsely interrupt HIVE.
  */
 export class BargeInDetector {
   private sustainedSpeechMs = 0;
+  private noiseFloor = 0.006;
   private readonly minSustainedMs: number;
   private readonly baseThreshold: number;
+  private readonly sampleRate: number;
 
-  constructor(options?: { readonly minSustainedMs?: number; readonly baseThreshold?: number }) {
+  constructor(options?: {
+    readonly minSustainedMs?: number;
+    readonly baseThreshold?: number;
+    readonly sampleRate?: number;
+  }) {
     this.minSustainedMs = Math.max(120, Math.round(options?.minSustainedMs ?? 240));
-    this.baseThreshold = Math.max(0.03, options?.baseThreshold ?? 0.065);
+    this.baseThreshold = Math.max(0.02, options?.baseThreshold ?? 0.032);
+    this.sampleRate = Math.max(8000, Math.round(options?.sampleRate ?? 16000));
   }
 
   reset(): void {
     this.sustainedSpeechMs = 0;
+    this.noiseFloor = 0.006;
+  }
+
+  getNoiseFloor(): number {
+    return this.noiseFloor;
   }
 
   analyzeFrame(
     samples: Float32Array,
     frameDurationMs: number,
-    speakerPlaybackRmsHint = 0.04
-  ): { readonly shouldInterrupt: boolean; readonly rms: number } {
+    speakerPlaybackRmsHint = 0.0
+  ): { readonly shouldInterrupt: boolean; readonly rms: number; readonly threshold: number } {
     const rms = computeRms(samples);
-    const adaptiveThreshold = Math.max(this.baseThreshold, speakerPlaybackRmsHint * 1.35);
     const duration = Math.max(1, frameDurationMs);
-    if (rms >= adaptiveThreshold) {
-      this.sustainedSpeechMs += duration;
+    const safePlaybackHint = Number.isFinite(speakerPlaybackRmsHint)
+      ? Math.max(0, speakerPlaybackRmsHint)
+      : 0;
+
+    const adaptiveThreshold = Math.max(
+      this.baseThreshold,
+      this.noiseFloor * 2.1,
+      safePlaybackHint * 1.45
+    );
+
+    // Check 20ms sub-frame continuity so transient keyboard clicks / pops cannot simulate speech.
+    const subFrameSamples = Math.max(80, Math.round(this.sampleRate * 0.02));
+    const subCount = Math.max(1, Math.floor(samples.length / subFrameSamples));
+    let activeSubFrames = 0;
+    if (samples.length < subFrameSamples) {
+      if (rms >= adaptiveThreshold) {
+        activeSubFrames = 1;
+      }
     } else {
-      this.sustainedSpeechMs = Math.max(0, this.sustainedSpeechMs - duration * 0.75);
+      for (let i = 0; i < subCount; i++) {
+        const start = i * subFrameSamples;
+        const end = i === subCount - 1 ? samples.length : start + subFrameSamples;
+        const subRms = computeRms(samples.subarray(start, end));
+        if (subRms >= adaptiveThreshold) {
+          activeSubFrames += 1;
+        }
+      }
     }
+
+    const activeRatio = activeSubFrames / subCount;
+    const isSpeechFrame = rms >= adaptiveThreshold && activeRatio >= 0.6;
+
+    if (!isSpeechFrame) {
+      // Adapt ambient noise floor cleanly toward non-speech / gradual background drift below 0.08.
+      if (rms < 0.08 && activeRatio < 0.6) {
+        this.noiseFloor = Math.max(0.003, Math.min(0.075, this.noiseFloor * 0.85 + rms * 0.15));
+      } else if (rms < adaptiveThreshold && rms < 0.08) {
+        this.noiseFloor = Math.max(0.003, Math.min(0.075, this.noiseFloor * 0.85 + rms * 0.15));
+      }
+      this.sustainedSpeechMs = Math.max(0, this.sustainedSpeechMs - duration);
+    } else {
+      this.sustainedSpeechMs += duration;
+    }
+
     return {
       shouldInterrupt: this.sustainedSpeechMs >= this.minSustainedMs,
       rms,
+      threshold: adaptiveThreshold,
     };
   }
 }
@@ -399,9 +451,32 @@ function tokenizeNormalizedWords(text: string): string[] {
     .filter((w) => w.length > 0);
 }
 
+function computeTokenLcsLength(a: readonly string[], b: readonly string[]): number {
+  if (a.length === 0 || b.length === 0) {
+    return 0;
+  }
+  const prev = new Array<number>(b.length + 1).fill(0);
+  const curr = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      if (a[i - 1] === b[j - 1]) {
+        curr[j] = (prev[j - 1] ?? 0) + 1;
+      } else {
+        curr[j] = Math.max(prev[j] ?? 0, curr[j - 1] ?? 0);
+      }
+    }
+    for (let j = 0; j <= b.length; j++) {
+      prev[j] = curr[j] ?? 0;
+      curr[j] = 0;
+    }
+  }
+  return prev[b.length] ?? 0;
+}
+
 /**
  * Returns true when an STT transcript strongly matches a spoken HIVE response emitted
- * within the active echo guard window, preventing self-echo loops into new commands.
+ * within the active echo guard window using ordered subsequence + multiset checks,
+ * avoiding false positives on short common phrases, reordered user queries, or repeated words.
  */
 export function isLikelySelfEchoTranscript(
   transcript: string,
@@ -416,7 +491,8 @@ export function isLikelySelfEchoTranscript(
   const transcriptJoined = transcriptTokens.join(" ");
 
   for (const utt of recentUtterances) {
-    if (nowMs - utt.recordedAtMs > maxAgeMs) {
+    const ageMs = nowMs - utt.recordedAtMs;
+    if (ageMs < 0 || ageMs > maxAgeMs) {
       continue;
     }
     const uttTokens = tokenizeNormalizedWords(utt.text);
@@ -427,24 +503,58 @@ export function isLikelySelfEchoTranscript(
     if (transcriptJoined === uttJoined) {
       return true;
     }
-    if (transcriptTokens.length >= 2 && uttJoined.includes(transcriptJoined)) {
+
+    // Require at least 4 words to classify a partial snippet of a longer HIVE answer as echo
+    // so short 2-3 word user commands ("the database", "explain this") are not dropped.
+    if (transcriptTokens.length < 4) {
+      continue;
+    }
+
+    if (uttJoined.includes(transcriptJoined)) {
       return true;
     }
-    if (transcriptTokens.length >= 2) {
-      const uttSet = new Set(uttTokens);
-      let hits = 0;
-      for (const tok of transcriptTokens) {
-        if (uttSet.has(tok)) {
-          hits += 1;
-        }
-      }
-      const containment = hits / transcriptTokens.length;
-      if (containment >= 0.75) {
-        return true;
-      }
+
+    // Ordered sequence overlap prevents shuffled user queries or repeated 1-word stutters
+    // from falsely exceeding bag-of-words containment.
+    const lcsLen = computeTokenLcsLength(transcriptTokens, uttTokens);
+    const orderedContainment = lcsLen / transcriptTokens.length;
+    if (orderedContainment >= 0.78) {
+      return true;
     }
   }
   return false;
+}
+
+/**
+ * Estimates WAV playback RMS at a given elapsed offset over a short window (default 120 ms)
+ * so barge-in detection can adapt to live TTS playback energy.
+ */
+export function computeWavRmsAtElapsedMs(
+  wavBytes: Uint8Array,
+  elapsedMs: number,
+  windowMs = 120
+): number {
+  const parsed = parseRiffWavPcm(wavBytes);
+  if (parsed === null || parsed.byteRate <= 0 || parsed.bitsPerSample !== 16) {
+    return 0;
+  }
+  const safeElapsed = Math.max(0, elapsedMs);
+  const startRaw = Math.floor((parsed.byteRate * safeElapsed) / 1000);
+  const startAligned = startRaw - (startRaw % parsed.blockAlign);
+  if (startAligned >= parsed.dataSize) {
+    return 0;
+  }
+  const windowBytesRaw = Math.max(parsed.blockAlign, Math.floor((parsed.byteRate * windowMs) / 1000));
+  const windowAligned = windowBytesRaw - (windowBytesRaw % parsed.blockAlign);
+  const endOffset = Math.min(parsed.dataSize, startAligned + windowAligned);
+  const sliceLen = endOffset - startAligned;
+  if (sliceLen < 2) {
+    return 0;
+  }
+  const floats = int16PcmToFloat32(
+    wavBytes.subarray(parsed.dataOffset + startAligned, parsed.dataOffset + endOffset)
+  );
+  return computeRms(floats);
 }
 
 /**
@@ -546,14 +656,29 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
       bitsPerSample = view.getUint16(payloadOffset + 14, true);
     } else if (chunkId === "data") {
       dataOffset = payloadOffset;
-      dataSize = Math.min(chunkSize, Math.max(0, wavBytes.byteLength - payloadOffset));
+      const rawDataSize = Math.min(chunkSize, Math.max(0, wavBytes.byteLength - payloadOffset));
+      dataSize = blockAlign > 0 ? rawDataSize - (rawDataSize % blockAlign) : rawDataSize;
       break;
     }
     offset = payloadOffset + chunkSize + (chunkSize % 2);
   }
 
-  if (channels <= 0 || sampleRate <= 0 || blockAlign <= 0 || dataOffset < 0) {
+  if (
+    channels <= 0 ||
+    sampleRate <= 0 ||
+    byteRate <= 0 ||
+    blockAlign <= 0 ||
+    bitsPerSample <= 0 ||
+    dataOffset < 0 ||
+    dataSize <= 0
+  ) {
     return null;
+  }
+  if (blockAlign > 0) {
+    dataSize = dataSize - (dataSize % blockAlign);
+    if (dataSize <= 0) {
+      return null;
+    }
   }
   return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize };
 }

@@ -54,6 +54,7 @@ export function App(): JSX.Element {
   const settingsRef = useRef<HiveSettings | null>(null);
   const voiceStateRef = useRef<VoiceSessionState | null>(null);
   const bargeInMonitorActiveRef = useRef(false);
+  const startVoiceCaptureRef = useRef<(() => void) | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
@@ -248,11 +249,7 @@ export function App(): JSX.Element {
                       audioEngine.stopCapture();
                       audioEngine.stopPlayback();
                       sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
-                      sendToExtension({
-                        protocolVersion: PROTOCOL_VERSION,
-                        type: "voice:startCapture",
-                        payload: { backend: "webview", inputDeviceId: selectedInput },
-                      });
+                      startVoiceCaptureRef.current?.();
                     },
                     onError: () => {
                       bargeInMonitorActiveRef.current = false;
@@ -685,6 +682,10 @@ export function App(): JSX.Element {
         }
       });
   }, []);
+
+  useEffect(() => {
+    startVoiceCaptureRef.current = handleStartVoice;
+  }, [handleStartVoice]);
 
   const handleStopVoiceCapture = useCallback(() => {
     audioEngineRef.current?.stopCapture();

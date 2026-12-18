@@ -15,6 +15,7 @@ import {
   BargeInDetector,
   VoiceActivityDetector,
   computeRms,
+  computeWavRmsAtElapsedMs,
   generateTestToneWav,
   int16PcmToFloat32,
   isLikelySelfEchoTranscript,
@@ -91,6 +92,7 @@ export class VoiceManager {
   private activeHostPlayback: HostPlaybackHandle | null = null;
   private activeBargeInMonitor: HostCaptureHandle | null = null;
   private activeCaptureAbort: AbortController | null = null;
+  private activePlaybackAbort: AbortController | null = null;
   private activeSynthAbort: AbortController | null = null;
   private maxRecordingTimer: ReturnType<typeof setTimeout> | null = null;
   private micTestTimer: ReturnType<typeof setTimeout> | null = null;
@@ -105,6 +107,7 @@ export class VoiceManager {
   private activePlaybackWavBytes: Uint8Array | null = null;
   private activePlaybackStartedAtMs = 0;
   private activePlaybackText = "";
+  private activeBargeInRequested = false;
   private lastPlaybackEndedAtMs = 0;
   private recentSpokenUtterances: Array<{ readonly text: string; readonly recordedAtMs: number }> = [];
   private captureStartedDuringOrNearPlayback = false;
@@ -261,10 +264,15 @@ export class VoiceManager {
       if (wasHostPlayback || shouldUseHostPlayback) {
         const elapsedMs = Math.max(0, Date.now() - this.activePlaybackStartedAtMs);
         const remainingWav = sliceWavFromElapsedMs(this.activePlaybackWavBytes, elapsedMs);
-        const seq = this.synthSeq;
+        // Bump synthSeq BEFORE stopping old playback so the old handle's `done` handler
+        // cannot overwrite `status` or clear `activePlaybackWavBytes` during the switch.
+        const nextSeq = ++this.synthSeq;
         const uttId = this.state.activeUtteranceId ?? `utt-${randomUUID()}`;
         const uttText = this.activePlaybackText;
         await this.stopActivePlaybackOnly();
+        if (nextSeq !== this.synthSeq || this.disposed) {
+          return this.state;
+        }
         if (remainingWav !== null && remainingWav.byteLength > 44) {
           this.dispatchWavPlayback({
             utteranceId: uttId,
@@ -273,8 +281,15 @@ export class VoiceManager {
             requestedOutputId: nextOutput,
             synthLatencyMs: this.state.lastTtsLatencyMs ?? 0,
             engine: this.deps.getVoiceSettings().ttsEngine,
-            seq,
+            seq: nextSeq,
           });
+          if (
+            this.activeBargeInRequested &&
+            this.deps.getVoiceSettings().bargeInDuringSpeech !== false &&
+            !this.webviewCapabilities?.getUserMediaSupported
+          ) {
+            void this.startHostBargeInMonitor(nextSeq);
+          }
         } else {
           this.finishPlaybackUi(uttId);
         }
@@ -446,7 +461,12 @@ export class VoiceManager {
       this.state.activeUtteranceId !== null && this.state.activeUtteranceId.startsWith("spk-test-");
 
     if (!report.ok) {
+      this.teardownBargeInMonitor();
+      this.activePlaybackAbort?.abort();
+      this.activePlaybackAbort = null;
+      this.killActiveHostPlayback();
       this.activePlaybackWavBytes = null;
+      this.activePlaybackText = "";
       this.lastPlaybackEndedAtMs = Date.now();
       this.setState({
         status: "error",
@@ -630,6 +650,7 @@ export class VoiceManager {
 
       this.setState({
         status: "listening",
+        micTestActive: false,
         captureBackend: backend,
         sttReady: true,
         downloading: false,
@@ -965,8 +986,9 @@ export class VoiceManager {
         seq,
       });
 
+      this.activeBargeInRequested = Boolean(options?.enableBargeIn);
       if (
-        options?.enableBargeIn &&
+        this.activeBargeInRequested &&
         settings.bargeInDuringSpeech !== false &&
         typeof this.deps.hostCapture.startMonitor === "function" &&
         !this.webviewCapabilities?.getUserMediaSupported
@@ -1002,10 +1024,13 @@ export class VoiceManager {
     this.synthSeq += 1;
     this.activeSynthAbort?.abort();
     this.activeSynthAbort = null;
+    this.activePlaybackAbort?.abort();
+    this.activePlaybackAbort = null;
     this.teardownBargeInMonitor();
     if (this.activePlaybackWavBytes !== null || this.state.status === "speaking") {
       this.lastPlaybackEndedAtMs = Date.now();
     }
+    this.activeBargeInRequested = false;
     this.activePlaybackWavBytes = null;
     this.activePlaybackText = "";
     this.killActiveHostPlayback();
@@ -1050,6 +1075,8 @@ export class VoiceManager {
     this.clearMicTestTimer();
     this.activeCaptureAbort?.abort();
     this.activeCaptureAbort = null;
+    this.activePlaybackAbort?.abort();
+    this.activePlaybackAbort = null;
     this.activeHostCapture?.kill();
     this.activeHostCapture = null;
     this.teardownBargeInMonitor();
@@ -1132,7 +1159,9 @@ export class VoiceManager {
     }
 
     if (target.transport === "host" && typeof this.deps.hostCapture.playWav === "function") {
+      this.activePlaybackAbort?.abort();
       const controller = new AbortController();
+      this.activePlaybackAbort = controller;
       void this.deps.hostCapture
         .playWav({
           deviceId: target.deviceId,
@@ -1140,7 +1169,7 @@ export class VoiceManager {
           signal: controller.signal,
         })
         .then((handle) => {
-          if (options.seq !== this.synthSeq || this.disposed) {
+          if (options.seq !== this.synthSeq || controller.signal.aborted || this.disposed) {
             handle.kill();
             return;
           }
@@ -1152,7 +1181,7 @@ export class VoiceManager {
               }
             })
             .catch((err) => {
-              if (options.seq === this.synthSeq && !this.disposed) {
+              if (options.seq === this.synthSeq && !controller.signal.aborted && !this.disposed) {
                 this.reportPlaybackStatus({
                   ok: false,
                   message: err instanceof Error ? err.message : String(err),
@@ -1161,7 +1190,7 @@ export class VoiceManager {
             });
         })
         .catch((err) => {
-          if (options.seq === this.synthSeq && !this.disposed) {
+          if (options.seq === this.synthSeq && !controller.signal.aborted && !this.disposed) {
             this.reportPlaybackStatus({
               ok: false,
               message: err instanceof Error ? err.message : String(err),
@@ -1184,6 +1213,7 @@ export class VoiceManager {
 
   private finishPlaybackUi(utteranceId: string): void {
     this.teardownBargeInMonitor();
+    this.activeBargeInRequested = false;
     this.activePlaybackWavBytes = null;
     this.activePlaybackText = "";
     this.lastPlaybackEndedAtMs = Date.now();
@@ -1198,6 +1228,8 @@ export class VoiceManager {
 
   private async stopActivePlaybackOnly(): Promise<void> {
     this.teardownBargeInMonitor();
+    this.activePlaybackAbort?.abort();
+    this.activePlaybackAbort = null;
     if (this.activeHostPlayback !== null) {
       const pb = this.activeHostPlayback;
       this.activeHostPlayback = null;
@@ -1227,6 +1259,7 @@ export class VoiceManager {
       return;
     }
     this.bargeInDetector.reset();
+    let triggered = false;
     const res = resolveHostInputDevice({
       requestedDeviceId: this.state.selectedInputDeviceId,
       knownDevices: [...this.webviewDevices, ...this.hostDevices],
@@ -1236,6 +1269,7 @@ export class VoiceManager {
         deviceId: res.hostDeviceId,
         onPcm16k: (samples) => {
           if (
+            triggered ||
             synthSeq !== this.synthSeq ||
             this.state.status !== "speaking" ||
             this.disposed
@@ -1243,8 +1277,14 @@ export class VoiceManager {
             return;
           }
           const frameMs = (samples.length / 16000) * 1000;
-          const barge = this.bargeInDetector.analyzeFrame(samples, frameMs);
+          const elapsedMs = Math.max(0, Date.now() - this.activePlaybackStartedAtMs);
+          const playbackRmsHint =
+            this.activePlaybackWavBytes !== null
+              ? computeWavRmsAtElapsedMs(this.activePlaybackWavBytes, elapsedMs, 120)
+              : 0;
+          const barge = this.bargeInDetector.analyzeFrame(samples, frameMs, playbackRmsHint);
           if (barge.shouldInterrupt) {
+            triggered = true;
             this.teardownBargeInMonitor();
             void this.startCapture({ mode: "vad" });
           }
@@ -1253,7 +1293,7 @@ export class VoiceManager {
           this.teardownBargeInMonitor();
         },
       });
-      if (synthSeq !== this.synthSeq || this.state.status !== "speaking" || this.disposed) {
+      if (triggered || synthSeq !== this.synthSeq || this.state.status !== "speaking" || this.disposed) {
         handle.kill();
         return;
       }

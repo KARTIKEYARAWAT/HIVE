@@ -705,7 +705,8 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
       payload: { outputDeviceId: "spk-usb" },
     });
 
-    // Speaker test remains enabled even while microphone test is active for simultaneous verification.
+    // Speaker test remains enabled even while microphone test is active, and UI distinguishes
+    // browser WebAudio AEC/NS/AGC from Host DSP conditioning honestly.
     act(() => {
       window.dispatchEvent(
         new MessageEvent("message", {
@@ -714,6 +715,7 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
             type: "voice:state",
             payload: makeVoiceState({
               status: "idle",
+              captureBackend: "webview",
               micTestActive: true,
               capabilities: {
                 mediaDevicesAvailable: true,
@@ -733,9 +735,43 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
         })
       );
     });
-    expect(screen.getByLabelText("Echo protection status").textContent).toContain("AEC/NS/AGC active");
+    expect(screen.getByLabelText("Echo protection status").textContent).toBe(
+      "WebAudio AEC/NS/AGC + Transcript Echo Guard"
+    );
     expect((screen.getByRole("button", { name: "Test speaker" }) as HTMLButtonElement).disabled).toBe(
       false
+    );
+
+    // Even when Chromium capabilities exist, falling back to host capture MUST NOT claim hardware AEC.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:state",
+            payload: makeVoiceState({
+              status: "idle",
+              captureBackend: "host",
+              capabilities: {
+                mediaDevicesAvailable: true,
+                getUserMediaSupported: false,
+                webAudioSupported: true,
+                outputSelectionSupported: false,
+                deviceChangeEventsSupported: true,
+                micPermission: "denied",
+                audioProcessing: {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                },
+              },
+            }),
+          },
+        })
+      );
+    });
+    expect(screen.getByLabelText("Echo protection status").textContent).toBe(
+      "Host DSP (High-Pass/NS Gate/AGC) + Transcript Echo Guard (no hardware AEC)"
     );
 
     engine.dispose();

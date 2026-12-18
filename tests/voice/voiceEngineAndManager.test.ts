@@ -12,6 +12,7 @@ import {
   PcmRollingBuffer,
   VoiceActivityDetector,
   computeRms,
+  computeWavRmsAtElapsedMs,
   encodeWavMono16,
   estimateWavDurationMs,
   float32ToInt16Pcm,
@@ -1140,5 +1141,223 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     expect(manager.getState().status).toBe("listening");
 
     manager.dispose();
+  });
+
+  it("covers barge-in robustness against clicks/bleed/noise, quiet speech, self-echo edge cases, malformed WAVs, and async cleanup races", async () => {
+    const makeSine = (amp: number, freqHz = 240, samples = 1600): Float32Array => {
+      const out = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) {
+        out[i] = amp * Math.sin((2 * Math.PI * freqHz * i) / 16000);
+      }
+      return out;
+    };
+
+    // 1) Loudspeaker bleed without user speech does not trip BargeInDetector
+    const bleedDetector = new BargeInDetector({ minSustainedMs: 240, sampleRate: 16000 });
+    const ttsWave = encodeWavMono16(makeSine(0.16, 300, 16000), 16000);
+    const liveHint = computeWavRmsAtElapsedMs(ttsWave, 100, 120);
+    expect(liveHint).toBeGreaterThan(0.1);
+    for (let i = 0; i < 6; i++) {
+      expect(bleedDetector.analyzeFrame(makeSine(0.11, 300), 100, liveHint).shouldInterrupt).toBe(
+        false
+      );
+    }
+
+    // 2) Steady background noise adapts noiseFloor without false interruption,
+    // while loud transient keyboard clicks (<60% sub-frame continuity) are rejected
+    const noiseDetector = new BargeInDetector({ minSustainedMs: 240, sampleRate: 16000 });
+    for (let i = 0; i < 8; i++) {
+      expect(noiseDetector.analyzeFrame(makeSine(0.025, 110), 100, 0).shouldInterrupt).toBe(false);
+    }
+    const clickFrame = new Float32Array(1600);
+    for (let i = 0; i < 120; i++) {
+      clickFrame[i] = 0.55; // brief 7.5 ms transient click inside 100 ms chunk
+    }
+    for (let i = 0; i < 5; i++) {
+      expect(noiseDetector.analyzeFrame(clickFrame, 100, 0).shouldInterrupt).toBe(false);
+    }
+
+    // 3) Quiet sustained presenter speech triggers interruption when noise/playback are quiet
+    const quietDetector = new BargeInDetector({ minSustainedMs: 240, sampleRate: 16000 });
+    expect(quietDetector.analyzeFrame(makeSine(0.055, 220), 100, 0.005).shouldInterrupt).toBe(
+      false
+    );
+    expect(quietDetector.analyzeFrame(makeSine(0.055, 220), 100, 0.005).shouldInterrupt).toBe(
+      false
+    );
+    expect(quietDetector.analyzeFrame(makeSine(0.055, 220), 100, 0.005).shouldInterrupt).toBe(true);
+
+    // 4) Self-echo false positive regression matrix
+    const now = 1_000_000;
+    const utts = [
+      {
+        text: "The CheckoutButton component dispatches the payment request to OrderController and saves the order.",
+        recordedAtMs: now - 1500,
+      },
+      {
+        text: "Future timestamp utterance should be ignored",
+        recordedAtMs: now + 5000,
+      },
+      {
+        text: "Expired utterance from long ago",
+        recordedAtMs: now - 30_000,
+      },
+    ];
+    expect(isLikelySelfEchoTranscript("", utts, now)).toBe(false);
+    expect(isLikelySelfEchoTranscript("the database", utts, now)).toBe(false);
+    expect(isLikelySelfEchoTranscript("explain this", utts, now)).toBe(false);
+    expect(isLikelySelfEchoTranscript("payment request", utts, now)).toBe(false);
+    expect(isLikelySelfEchoTranscript("checkout checkout checkout checkout", utts, now)).toBe(false);
+    expect(
+      isLikelySelfEchoTranscript("order the request payment dispatches component", utts, now)
+    ).toBe(false);
+    expect(
+      isLikelySelfEchoTranscript("Open OrderController to check order validation", utts, now)
+    ).toBe(false);
+    expect(
+      isLikelySelfEchoTranscript("Future timestamp utterance should be ignored", utts, now)
+    ).toBe(false);
+    expect(isLikelySelfEchoTranscript("Expired utterance from long ago", utts, now)).toBe(false);
+    expect(
+      isLikelySelfEchoTranscript(
+        "dispatches the payment request to OrderController",
+        utts,
+        now
+      )
+    ).toBe(true);
+
+    // 5) Invalid and truncated WAV boundary validation
+    expect(estimateWavDurationMs(new Uint8Array(10))).toBe(0);
+    expect(sliceWavFromElapsedMs(new Uint8Array(10), 100)).toBeNull();
+    expect(computeWavRmsAtElapsedMs(new Uint8Array(10), 100)).toBe(0);
+    const badHeader = new Uint8Array(64).fill(0x41);
+    expect(sliceWavFromElapsedMs(badHeader, 0)).toBeNull();
+    // Truncated 16-bit PCM WAV with odd orphan trailing byte aligns cleanly to blockAlign=2
+    const oddTruncated = encodeWavMono16(new Float32Array(200).fill(0.1), 16000).subarray(0, 44 + 399);
+    const slicedOdd = sliceWavFromElapsedMs(oddTruncated, 5);
+    expect(slicedOdd).not.toBeNull();
+    expect((slicedOdd!.byteLength - 44) % 2).toBe(0);
+
+    // 6) Repeated barge-in frames trigger AT MOST ONCE + stale `done` on switch + error cleanup
+    let oldDoneResolve!: () => void;
+    const oldDone = new Promise<void>((res) => {
+      oldDoneResolve = res;
+    });
+    const playAbortSignals: AbortSignal[] = [];
+    const monitorKillSpy = vi.fn();
+    let repeatedMonitorCb: ((s: Float32Array) => void) | undefined;
+    const startCaptureCalls: number[] = [];
+
+    const raceManager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => true,
+        ensureLoaded: async () => undefined,
+        createStreamingSession: () => ({
+          addAudio16k: () => undefined,
+          flushAndClose: () => "interrupt query",
+          cancelAndClose: () => undefined,
+        }),
+        transcribeBatch16k: () => "interrupt query",
+        dispose: () => undefined,
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({
+        logger: createTestLogger(),
+        synthesizeOsWav: async () => encodeWavMono16(makeSine(0.08, 220, 16000), 16000),
+      }),
+      hostCapture: {
+        listInputDevices: async () => [
+          { id: "host:0", label: "Mic", kind: "audioinput", backend: "host", isDefault: true },
+        ],
+        listOutputDevices: async () => [
+          { id: "host-out:0", label: "Out 0", kind: "audiooutput", backend: "host", isDefault: true },
+          { id: "host-out:1", label: "Out 1", kind: "audiooutput", backend: "host" },
+        ],
+        startCapture: async () => {
+          startCaptureCalls.push(1);
+          return { stop: async () => undefined, kill: () => undefined };
+        },
+        startMonitor: async (opts) => {
+          repeatedMonitorCb = opts.onPcm16k;
+          return { stop: async () => undefined, kill: monitorKillSpy };
+        },
+        supportsDirectOutput: () => true,
+        playWav: async (opts) => {
+          if (opts.signal) {
+            playAbortSignals.push(opts.signal);
+          }
+          if (opts.deviceId === "host-out:0") {
+            return {
+              done: oldDone,
+              stop: async () => {
+                oldDoneResolve();
+              },
+              kill: vi.fn(),
+            };
+          }
+          return {
+            done: new Promise<void>(() => undefined),
+            stop: async () => undefined,
+            kill: vi.fn(),
+          };
+        },
+      },
+      getVoiceSettings: () => ({
+        ...DEFAULT_VOICE_SETTINGS,
+        captureBackend: "host",
+        echoCancellation: true,
+        bargeInDuringSpeech: true,
+      }),
+      sendConversation: async () => {
+        throw new Error("unused");
+      },
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: () => undefined,
+        onStopAudio: () => undefined,
+      },
+    });
+
+    await raceManager.refreshDevices([], {
+      mediaDevicesAvailable: true,
+      getUserMediaSupported: false,
+      webAudioSupported: true,
+      outputSelectionSupported: false,
+      deviceChangeEventsSupported: true,
+      micPermission: "denied",
+    });
+
+    await raceManager.selectDevices({ outputDeviceId: "host-out:0" });
+    await raceManager.speak("Testing mid-speech switch race safety", undefined, { enableBargeIn: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Switching mid-speech resolves old `done`; stale-seq guard prevents clearing new speaking state.
+    await raceManager.selectDevices({ outputDeviceId: "host-out:1" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(playAbortSignals[0]?.aborted).toBe(true);
+    expect(raceManager.getState().status).toBe("speaking");
+    expect(raceManager.getState().selectedOutputDeviceId).toBe("host-out:1");
+
+    // Repeated barge-in frames fire startCapture only ONCE and clean up monitor.
+    monitorKillSpy.mockClear();
+    for (let i = 0; i < 10; i++) {
+      repeatedMonitorCb?.(makeSine(0.3, 250, 2400));
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(startCaptureCalls).toHaveLength(1);
+    expect(monitorKillSpy).toHaveBeenCalled();
+
+    // Playback error cleans up barge-in monitor & transitions cleanly to error state.
+    await raceManager.speak("Trigger playback error cleanup", undefined, { enableBargeIn: true });
+    await Promise.resolve();
+    const errOut = raceManager.reportPlaybackStatus({ ok: false, message: "Output device lost" });
+    expect(errOut.status).toBe("error");
+    expect(playAbortSignals.at(-1)?.aborted).toBe(true);
+
+    raceManager.dispose();
   });
 });
