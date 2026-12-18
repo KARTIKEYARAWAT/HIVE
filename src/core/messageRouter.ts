@@ -18,6 +18,7 @@ import {
   type ScanState,
   type VoiceAudioDevice,
   type VoiceCaptureBackend,
+  type VoiceRuntimeCapabilities,
   type VoiceSessionState,
   type WebviewToExtensionMessage,
 } from "../contracts/messages.js";
@@ -89,7 +90,10 @@ export interface ConversationBridgeActions {
 
 export interface VoiceBridgeActions {
   getState(): VoiceSessionState;
-  refreshDevices(webviewDevices?: readonly VoiceAudioDevice[]): Promise<VoiceSessionState>;
+  refreshDevices(
+    webviewDevices?: readonly VoiceAudioDevice[],
+    capabilities?: VoiceRuntimeCapabilities
+  ): Promise<VoiceSessionState>;
   selectDevices(options: {
     readonly inputDeviceId?: string;
     readonly outputDeviceId?: string;
@@ -99,6 +103,17 @@ export interface VoiceBridgeActions {
     readonly backend?: VoiceCaptureBackend;
     readonly inputDeviceId?: string;
   }): Promise<VoiceSessionState>;
+  startMicTest?(options?: {
+    readonly backend?: VoiceCaptureBackend;
+    readonly inputDeviceId?: string;
+  }): Promise<VoiceSessionState>;
+  stopMicTest?(): Promise<VoiceSessionState>;
+  testSpeaker?(outputDeviceId?: string): VoiceSessionState;
+  reportPlaybackStatus?(report: {
+    readonly ok: boolean;
+    readonly usedDefaultFallback?: boolean;
+    readonly message?: string;
+  }): VoiceSessionState;
   pushAudioChunk(pcm16Base64: string, sampleRate: number): void;
   stopCapture(reason?: "user" | "vad" | "background" | "timeout"): Promise<VoiceSessionState>;
   cancel(): Promise<VoiceSessionState>;
@@ -528,7 +543,10 @@ export class MessageRouter {
         if (this.voiceActions === undefined) {
           return;
         }
-        const state = await this.voiceActions.refreshDevices(message.payload?.webviewDevices);
+        const state = await this.voiceActions.refreshDevices(
+          message.payload?.webviewDevices,
+          message.payload?.capabilities
+        );
         await this.sendVoiceState(transport, state);
         return;
       }
@@ -538,6 +556,42 @@ export class MessageRouter {
           return;
         }
         const state = await this.voiceActions.selectDevices(message.payload);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:startMicTest": {
+        if (this.voiceActions?.startMicTest === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.startMicTest(message.payload);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:stopMicTest": {
+        if (this.voiceActions?.stopMicTest === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.stopMicTest();
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:testSpeaker": {
+        if (this.voiceActions?.testSpeaker === undefined) {
+          return;
+        }
+        const state = this.voiceActions.testSpeaker(message.payload?.outputDeviceId);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:reportPlaybackStatus": {
+        if (this.voiceActions?.reportPlaybackStatus === undefined) {
+          return;
+        }
+        const state = this.voiceActions.reportPlaybackStatus(message.payload);
         await this.sendVoiceState(transport, state);
         return;
       }

@@ -39,6 +39,9 @@ export interface ConversationCardProps {
     readonly inputDeviceId?: string;
     readonly outputDeviceId?: string;
   }) => void;
+  readonly onStartMicTest?: () => void;
+  readonly onStopMicTest?: () => void;
+  readonly onTestSpeaker?: () => void;
 }
 
 const PERSONALITY_LABELS: Readonly<Record<PersonalityMode, string>> = {
@@ -77,6 +80,9 @@ export function ConversationCard({
   onSpeakMessage,
   onRefreshVoiceDevices,
   onSelectVoiceDevices,
+  onStartMicTest,
+  onStopMicTest,
+  onTestSpeaker,
 }: ConversationCardProps): JSX.Element {
   const [query, setQuery] = useState("");
   const [execMode, setExecMode] = useState<InvestigationMode>("explain");
@@ -331,6 +337,9 @@ export function ConversationCard({
             }
             onRefreshDevices={onRefreshVoiceDevices}
             onSelectDevices={onSelectVoiceDevices}
+            {...(onStartMicTest !== undefined ? { onStartMicTest } : {})}
+            {...(onStopMicTest !== undefined ? { onStopMicTest } : {})}
+            {...(onTestSpeaker !== undefined ? { onTestSpeaker } : {})}
           />
         )}
 

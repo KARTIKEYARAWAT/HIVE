@@ -1,4 +1,8 @@
-import type { VoiceAudioDevice } from "../../contracts/messages.js";
+import type {
+  VoiceAudioDevice,
+  VoiceMicPermissionState,
+  VoiceRuntimeCapabilities,
+} from "../../contracts/messages.js";
 import {
   PcmRollingBuffer,
   VoiceActivityDetector,
@@ -16,6 +20,12 @@ export interface WebAudioCaptureCallbacks {
   readonly onLevel: (normalizedLevel: number) => void;
   readonly onVadSpeechEnd: () => void;
   readonly onError: (error: Error) => void;
+}
+
+export interface OutputSwitchResult {
+  readonly ok: boolean;
+  readonly usedDefaultFallback: boolean;
+  readonly reason?: string;
 }
 
 type SinkCapableAudioElement = HTMLAudioElement & {
@@ -60,7 +70,69 @@ export class WebviewAudioEngine {
   private activeProcessor: ScriptProcessorNode | null = null;
   private activeAnalyser: AnalyserNode | null = null;
   private activeRollingBuffer: PcmRollingBuffer | null = null;
+  private trackEndedCleanups: Array<() => void> = [];
   private capturing = false;
+
+  async detectCapabilities(): Promise<VoiceRuntimeCapabilities> {
+    const mediaDevicesAvailable =
+      typeof navigator !== "undefined" && navigator.mediaDevices !== undefined;
+    const getUserMediaSupported =
+      mediaDevicesAvailable && typeof navigator.mediaDevices.getUserMedia === "function";
+    const webAudioSupported =
+      typeof window !== "undefined" && typeof window.AudioContext === "function";
+    const outputSelectionSupported =
+      typeof HTMLMediaElement !== "undefined" &&
+      typeof (HTMLMediaElement.prototype as unknown as { setSinkId?: unknown }).setSinkId ===
+        "function";
+    const deviceChangeEventsSupported =
+      mediaDevicesAvailable && typeof navigator.mediaDevices.addEventListener === "function";
+
+    let micPermission: VoiceMicPermissionState = getUserMediaSupported ? "unknown" : "unsupported";
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.permissions !== undefined &&
+      typeof navigator.permissions.query === "function"
+    ) {
+      try {
+        const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+        if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
+          micPermission = status.state;
+        }
+      } catch {
+        // Firefox / Electron / sandboxed Webviews often reject permissions.query({ name: 'microphone' }).
+      }
+    }
+
+    return {
+      mediaDevicesAvailable,
+      getUserMediaSupported,
+      webAudioSupported,
+      outputSelectionSupported,
+      deviceChangeEventsSupported,
+      micPermission,
+    };
+  }
+
+  onDeviceChange(callback: () => void): () => void {
+    if (
+      typeof navigator === "undefined" ||
+      navigator.mediaDevices === undefined ||
+      typeof navigator.mediaDevices.addEventListener !== "function"
+    ) {
+      return () => undefined;
+    }
+    const listener = (): void => {
+      callback();
+    };
+    navigator.mediaDevices.addEventListener("devicechange", listener);
+    return () => {
+      try {
+        navigator.mediaDevices?.removeEventListener?.("devicechange", listener);
+      } catch {
+        // ignore cleanup failure
+      }
+    };
+  }
 
   async enumerateDevices(): Promise<readonly VoiceAudioDevice[]> {
     if (
@@ -175,7 +247,28 @@ export class WebviewAudioEngine {
       this.activeAnalyser = analyser;
       this.activeProcessor = processor;
       this.activeRollingBuffer = preRoll;
+      this.trackEndedCleanups = [];
       this.capturing = true;
+
+      for (const track of stream.getTracks()) {
+        if (typeof track.addEventListener === "function") {
+          const onEnded = (): void => {
+            if (!this.capturing) {
+              return;
+            }
+            this.stopCapture();
+            callbacks.onError(new Error("Selected microphone was disconnected during capture."));
+          };
+          track.addEventListener("ended", onEnded);
+          this.trackEndedCleanups.push(() => {
+            try {
+              track.removeEventListener?.("ended", onEnded);
+            } catch {
+              // ignore
+            }
+          });
+        }
+      }
 
       processor.onaudioprocess = (event) => {
         if (!this.capturing) {
@@ -253,6 +346,10 @@ export class WebviewAudioEngine {
       this.activeSource = null;
     }
     if (this.activeStream !== null) {
+      for (const cleanupTrackListener of this.trackEndedCleanups) {
+        cleanupTrackListener();
+      }
+      this.trackEndedCleanups = [];
       for (const track of this.activeStream.getTracks()) {
         try {
           track.stop();
@@ -270,11 +367,64 @@ export class WebviewAudioEngine {
     this.activeRollingBuffer = null;
   }
 
+  async switchOutputDevice(outputDeviceId: string): Promise<OutputSwitchResult> {
+    if (this.activeAudio === null) {
+      return { ok: true, usedDefaultFallback: false };
+    }
+    const target = outputDeviceId.trim() === "" || outputDeviceId === "default" ? "" : outputDeviceId;
+    if (target !== "" && target.startsWith("host-out:")) {
+      if (typeof this.activeAudio.setSinkId === "function") {
+        try {
+          await this.activeAudio.setSinkId("");
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ok: false,
+        usedDefaultFallback: true,
+        reason:
+          "Host-enumerated output requires OS default Webview routing; using System Default Output.",
+      };
+    }
+
+    if (typeof this.activeAudio.setSinkId !== "function") {
+      if (target !== "") {
+        return {
+          ok: false,
+          usedDefaultFallback: true,
+          reason:
+            "Per-device audio output routing (setSinkId) is unavailable in this VS Code runtime; using System Default Output.",
+        };
+      }
+      return { ok: true, usedDefaultFallback: false };
+    }
+
+    try {
+      await this.activeAudio.setSinkId(target);
+      return { ok: true, usedDefaultFallback: false };
+    } catch (error) {
+      if (target !== "") {
+        try {
+          await this.activeAudio.setSinkId("");
+        } catch {
+          // ignore fallback attempt failure
+        }
+      }
+      return {
+        ok: false,
+        usedDefaultFallback: true,
+        reason: `Output device unavailable (${error instanceof Error ? error.message : String(error)}); fell back to System Default Output.`,
+      };
+    }
+  }
+
   async playWavBase64(options: {
     readonly wavBase64: string;
     readonly outputDeviceId: string;
     readonly onEnded: () => void;
     readonly onError: (message: string) => void;
+    readonly onOutputFallback?: (reason: string) => void;
   }): Promise<void> {
     this.stopPlayback();
 
@@ -293,15 +443,10 @@ export class WebviewAudioEngine {
     this.activeObjectUrl = url;
     this.activeAudio = audio;
 
-    if (
-      options.outputDeviceId !== "" &&
-      options.outputDeviceId !== "default" &&
-      typeof audio.setSinkId === "function"
-    ) {
-      try {
-        await audio.setSinkId(options.outputDeviceId);
-      } catch {
-        // Fall back to default audio output device cleanly if sink id is unavailable.
+    if (options.outputDeviceId !== "" && options.outputDeviceId !== "default") {
+      const switchResult = await this.switchOutputDevice(options.outputDeviceId);
+      if (!switchResult.ok && switchResult.reason !== undefined) {
+        options.onOutputFallback?.(switchResult.reason);
       }
     }
 

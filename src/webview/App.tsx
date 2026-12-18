@@ -105,6 +105,15 @@ export function App(): JSX.Element {
             setLiveProgress(null);
           }
           setLastError(null);
+          void Promise.all([audioEngine.enumerateDevices(), audioEngine.detectCapabilities()]).then(
+            ([webviewDevices, voiceCapabilities]) => {
+              sendToExtension({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "voice:refreshDevices",
+                payload: { webviewDevices, capabilities: voiceCapabilities },
+              });
+            }
+          );
           return;
 
         case "scan:progress":
@@ -143,11 +152,18 @@ export function App(): JSX.Element {
           setConversationSessions(data.payload.sessions);
           return;
 
-        case "voice:state":
+        case "voice:state": {
+          const prevVoice = voiceStateRef.current;
           setVoiceState(data.payload);
           voiceStateRef.current = data.payload;
-          if (data.payload.status !== "listening") {
+          if (data.payload.status !== "listening" && !data.payload.micTestActive) {
             audioEngine.stopCapture();
+          }
+          if (
+            prevVoice?.selectedOutputDeviceId !== data.payload.selectedOutputDeviceId &&
+            data.payload.status === "speaking"
+          ) {
+            void audioEngine.switchOutputDevice(data.payload.selectedOutputDeviceId);
           }
           if (data.payload.status === "idle" || data.payload.status === "listening") {
             setVoiceLocalError(null);
@@ -156,6 +172,7 @@ export function App(): JSX.Element {
             setVoiceFallbackNotice(null);
           }
           return;
+        }
 
         case "voice:playAudio":
           setVoiceLocalError(null);
@@ -163,11 +180,29 @@ export function App(): JSX.Element {
             wavBase64: data.payload.audioBase64,
             outputDeviceId: data.payload.outputDeviceId,
             onEnded: () => {
+              sendToExtension({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "voice:reportPlaybackStatus",
+                payload: { ok: true },
+              });
               sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
             },
             onError: (errMsg) => {
               setVoiceLocalError(errMsg);
+              sendToExtension({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "voice:reportPlaybackStatus",
+                payload: { ok: false, message: errMsg },
+              });
               sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
+            },
+            onOutputFallback: (reason) => {
+              setVoiceFallbackNotice(reason);
+              sendToExtension({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "voice:reportPlaybackStatus",
+                payload: { ok: true, usedDefaultFallback: true, message: reason },
+              });
             },
           });
           return;
@@ -229,10 +264,23 @@ export function App(): JSX.Element {
       }
     };
 
+    const disposeDeviceChange = audioEngine.onDeviceChange(() => {
+      void Promise.all([audioEngine.enumerateDevices(), audioEngine.detectCapabilities()]).then(
+        ([webviewDevices, voiceCapabilities]) => {
+          sendToExtension({
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:refreshDevices",
+            payload: { webviewDevices, capabilities: voiceCapabilities },
+          });
+        }
+      );
+    });
+
     window.addEventListener("message", handleMessage);
     sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "webview:ready" });
 
     return () => {
+      disposeDeviceChange();
       window.removeEventListener("message", handleMessage);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       audioEngine.dispose();
@@ -362,26 +410,119 @@ export function App(): JSX.Element {
       sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:refreshDevices" });
       return;
     }
-    void engine.enumerateDevices().then((webviewDevices) => {
-      sendToExtension({
-        protocolVersion: PROTOCOL_VERSION,
-        type: "voice:refreshDevices",
-        payload: { webviewDevices },
-      });
-    });
+    void Promise.all([engine.enumerateDevices(), engine.detectCapabilities()]).then(
+      ([webviewDevices, voiceCapabilities]) => {
+        sendToExtension({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:refreshDevices",
+          payload: { webviewDevices, capabilities: voiceCapabilities },
+        });
+      }
+    );
   }, []);
 
   const handleSelectVoiceDevices = useCallback(
     (update: { readonly inputDeviceId?: string; readonly outputDeviceId?: string }) => {
+      const engine = audioEngineRef.current;
+      const currentState = voiceStateRef.current;
       if (update.inputDeviceId !== undefined) {
         setVoiceFallbackNotice(null);
         setVoiceLocalError(null);
+      }
+      if (
+        update.outputDeviceId !== undefined &&
+        currentState?.status === "speaking" &&
+        engine !== null
+      ) {
+        void engine.switchOutputDevice(update.outputDeviceId).then((res) => {
+          if (!res.ok && res.reason !== undefined) {
+            setVoiceFallbackNotice(res.reason);
+            sendToExtension({
+              protocolVersion: PROTOCOL_VERSION,
+              type: "voice:reportPlaybackStatus",
+              payload: { ok: true, usedDefaultFallback: true, message: res.reason },
+            });
+          }
+        });
       }
       sendToExtension({
         protocolVersion: PROTOCOL_VERSION,
         type: "voice:selectDevices",
         payload: update,
       });
+
+      // Switch Webview capture stream seamlessly when switching input devices mid-capture.
+      if (
+        update.inputDeviceId !== undefined &&
+        engine !== null &&
+        currentState?.captureBackend === "webview" &&
+        (currentState.status === "listening" || currentState.micTestActive)
+      ) {
+        const voiceCfg = settingsRef.current?.voice;
+        const newInput = update.inputDeviceId;
+        const knownInputs = currentState.inputDevices ?? [];
+        if (isExplicitHostDeviceId(newInput, knownInputs)) {
+          engine.stopCapture();
+          sendToExtension({
+            protocolVersion: PROTOCOL_VERSION,
+            type: currentState.micTestActive ? "voice:startMicTest" : "voice:startCapture",
+            payload: { backend: "host", inputDeviceId: newInput },
+          });
+          return;
+        }
+        void engine
+          .startWebAudioCapture(
+            {
+              inputDeviceId: newInput,
+              vadEnabled: !currentState.micTestActive && (voiceCfg?.vadEnabled ?? true),
+              vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
+              vadSilenceMs: voiceCfg?.vadSilenceMs ?? 1200,
+            },
+            {
+              onPcm16kBase64: (pcm16Base64, sampleRate) => {
+                sendToExtension({
+                  protocolVersion: PROTOCOL_VERSION,
+                  type: "voice:pushAudioChunk",
+                  payload: { pcm16Base64, sampleRate },
+                });
+              },
+              onLevel: () => undefined,
+              onVadSpeechEnd: () => {
+                engine.stopCapture();
+                sendToExtension({
+                  protocolVersion: PROTOCOL_VERSION,
+                  type: "voice:stopCapture",
+                  payload: { reason: "vad" },
+                });
+              },
+              onError: (err) => {
+                engine.stopCapture();
+                setVoiceLocalError(err.message);
+                sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:cancel" });
+              },
+            }
+          )
+          .catch((error) => {
+            engine.stopCapture();
+            const message = error instanceof Error ? error.message : String(error);
+            if ((voiceCfg?.captureBackend ?? "auto") === "auto") {
+              const resolved = resolveHostInputDevice({
+                requestedDeviceId: newInput,
+                knownDevices: knownInputs,
+              });
+              setVoiceFallbackNotice(
+                resolved.fallbackNotice ?? `${message} Using host microphone fallback instead.`
+              );
+              sendToExtension({
+                protocolVersion: PROTOCOL_VERSION,
+                type: currentState.micTestActive ? "voice:startMicTest" : "voice:startCapture",
+                payload: { backend: "host", inputDeviceId: resolved.hostDeviceId },
+              });
+            } else {
+              setVoiceLocalError(message);
+            }
+          });
+      }
     },
     []
   );
@@ -525,6 +666,103 @@ export function App(): JSX.Element {
     });
   }, []);
 
+  const handleStartMicTest = useCallback(() => {
+    setVoiceLocalError(null);
+    setVoiceFallbackNotice(null);
+    const engine = audioEngineRef.current;
+    engine?.stopPlayback();
+    const voiceCfg = settingsRef.current?.voice;
+    const capturePref = voiceCfg?.captureBackend ?? "auto";
+    const latestVoiceState = voiceStateRef.current;
+    const knownInputs = latestVoiceState?.inputDevices ?? [];
+    const selectedInput = latestVoiceState?.selectedInputDeviceId ?? voiceCfg?.inputDeviceId ?? "default";
+
+    if (capturePref === "host" || isExplicitHostDeviceId(selectedInput, knownInputs) || engine === null) {
+      const resolved = resolveHostInputDevice({
+        requestedDeviceId: selectedInput,
+        knownDevices: knownInputs,
+      });
+      if (resolved.fallbackNotice !== null) {
+        setVoiceFallbackNotice(resolved.fallbackNotice);
+      }
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startMicTest",
+        payload: { backend: "host", inputDeviceId: resolved.hostDeviceId },
+      });
+      return;
+    }
+
+    void engine
+      .startWebAudioCapture(
+        {
+          inputDeviceId: selectedInput,
+          vadEnabled: false,
+          vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
+          vadSilenceMs: 1200,
+        },
+        {
+          onPcm16kBase64: (pcm16Base64, sampleRate) => {
+            sendToExtension({
+              protocolVersion: PROTOCOL_VERSION,
+              type: "voice:pushAudioChunk",
+              payload: { pcm16Base64, sampleRate },
+            });
+          },
+          onLevel: () => undefined,
+          onVadSpeechEnd: () => undefined,
+          onError: (err) => {
+            engine.stopCapture();
+            setVoiceLocalError(err.message);
+            sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopMicTest" });
+          },
+        }
+      )
+      .then(() => {
+        sendToExtension({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:startMicTest",
+          payload: { backend: "webview", inputDeviceId: selectedInput },
+        });
+      })
+      .catch((error) => {
+        engine.stopCapture();
+        const message = error instanceof Error ? error.message : String(error);
+        if (capturePref === "auto") {
+          const resolved = resolveHostInputDevice({
+            requestedDeviceId: selectedInput,
+            knownDevices: voiceStateRef.current?.inputDevices ?? knownInputs,
+          });
+          setVoiceFallbackNotice(
+            resolved.fallbackNotice ?? `${message} Testing via host microphone fallback.`
+          );
+          sendToExtension({
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:startMicTest",
+            payload: { backend: "host", inputDeviceId: resolved.hostDeviceId },
+          });
+        } else {
+          setVoiceLocalError(message);
+        }
+      });
+  }, []);
+
+  const handleStopMicTest = useCallback(() => {
+    audioEngineRef.current?.stopCapture();
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopMicTest" });
+  }, []);
+
+  const handleTestSpeaker = useCallback(() => {
+    setVoiceLocalError(null);
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:testSpeaker",
+      ...(voiceStateRef.current?.selectedOutputDeviceId !== undefined
+        ? { payload: { outputDeviceId: voiceStateRef.current.selectedOutputDeviceId } }
+        : {}),
+    });
+  }, []);
+
   return (
     <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
       <Header connectionState={connectionState} version={status?.extensionVersion} />
@@ -575,6 +813,9 @@ export function App(): JSX.Element {
         onSpeakMessage={handleSpeakMessage}
         onRefreshVoiceDevices={handleRefreshVoiceDevices}
         onSelectVoiceDevices={handleSelectVoiceDevices}
+        onStartMicTest={handleStartMicTest}
+        onStopMicTest={handleStopMicTest}
+        onTestSpeaker={handleTestSpeaker}
       />
 
       <AgentCard

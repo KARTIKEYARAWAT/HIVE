@@ -22,6 +22,9 @@ export interface VoiceControlsProps {
     readonly inputDeviceId?: string;
     readonly outputDeviceId?: string;
   }) => void;
+  readonly onStartMicTest?: () => void;
+  readonly onStopMicTest?: () => void;
+  readonly onTestSpeaker?: () => void;
 }
 
 const STATUS_BADGE_LABELS: Readonly<Record<VoiceSessionState["status"], string>> = {
@@ -49,6 +52,9 @@ export function VoiceControls({
   onConfirmTranscript,
   onRefreshDevices,
   onSelectDevices,
+  onStartMicTest,
+  onStopMicTest,
+  onTestSpeaker,
 }: VoiceControlsProps): JSX.Element {
   const [draftTranscript, setDraftTranscript] = useState("");
   const [showDevices, setShowDevices] = useState(false);
@@ -56,8 +62,20 @@ export function VoiceControls({
   const status = voiceState?.status ?? "idle";
   const enabled = voiceSettings?.enabled ?? true;
   const awaitingConfirmation = voiceState?.awaitingConfirmation ?? false;
+  const micTestActive = voiceState?.micTestActive ?? false;
   const combinedError = localError ?? voiceState?.errorMessage ?? null;
   const combinedNotice = voiceState?.captureNotice ?? localNotice ?? null;
+  const selectedInputLabel =
+    voiceState?.selectedInputDeviceId && voiceState.selectedInputDeviceId !== "default"
+      ? (voiceState.inputDevices.find((d) => d.id === voiceState.selectedInputDeviceId)?.label ??
+        voiceState.selectedInputDeviceId)
+      : "System Default Microphone";
+  const selectedOutputLabel =
+    voiceState?.selectedOutputDeviceId && voiceState.selectedOutputDeviceId !== "default"
+      ? (voiceState.outputDevices.find((d) => d.id === voiceState.selectedOutputDeviceId)?.label ??
+        voiceState.selectedOutputDeviceId)
+      : "System Default Output";
+  const permissionLabel = voiceState?.capabilities?.micPermission ?? "unknown";
 
   useEffect(() => {
     if (voiceState?.awaitingConfirmation && voiceState.finalTranscript !== "") {
@@ -153,7 +171,7 @@ export function VoiceControls({
         </button>
       </div>
 
-      {isListening && (
+      {(isListening || micTestActive) && (
         <div className="flex items-center gap-2 text-[11px] text-hive-muted">
           <span
             aria-hidden="true"
@@ -168,7 +186,13 @@ export function VoiceControls({
               style={{ width: `${Math.round((voiceState?.inputLevel ?? 0) * 100)}%` }}
             />
           </div>
-          <span>{voiceState?.captureBackend === "webview" ? "WebAudio" : "Host Mic"}</span>
+          <span>
+            {micTestActive
+              ? "Mic Test"
+              : voiceState?.captureBackend === "webview"
+                ? "WebAudio"
+                : "Host Mic"}
+          </span>
         </div>
       )}
 
@@ -228,41 +252,108 @@ export function VoiceControls({
       {showDevices && (
         <div
           aria-label="Voice device settings"
-          className="grid grid-cols-1 gap-1.5 border-t border-hive-border pt-1.5 text-[11px] sm:grid-cols-2"
+          className="flex flex-col gap-1.5 border-t border-hive-border pt-1.5 text-[11px]"
         >
-          <label className="flex flex-col gap-0.5 text-hive-muted">
-            <span>Microphone Input:</span>
-            <select
-              aria-label="Microphone device"
-              value={voiceState?.selectedInputDeviceId ?? "default"}
-              onChange={(e) => onSelectDevices({ inputDeviceId: e.target.value })}
-              className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
-            >
-              <option value="default">System Default Microphone</option>
-              {(voiceState?.inputDevices ?? []).map((dev) => (
-                <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
-                  {dev.label} ({dev.backend})
-                </option>
-              ))}
-            </select>
-          </label>
+          <div
+            aria-label="Active audio device indicators"
+            className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-hive-muted"
+          >
+            <span>
+              Mic: <strong className="text-hive-fg">{selectedInputLabel}</strong> · Speaker:{" "}
+              <strong className="text-hive-fg">{selectedOutputLabel}</strong>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <span aria-label="Webview microphone permission">
+                Mic Perm: {permissionLabel}
+              </span>
+              <button
+                type="button"
+                onClick={onRefreshDevices}
+                aria-label="Refresh audio devices"
+                className="rounded border border-hive-border px-1.5 py-0 text-[10px] text-hive-fg hover:border-hive-accent"
+              >
+                Refresh
+              </button>
+            </div>
+          </div>
 
-          <label className="flex flex-col gap-0.5 text-hive-muted">
-            <span>Speaker Output:</span>
-            <select
-              aria-label="Output audio device"
-              value={voiceState?.selectedOutputDeviceId ?? "default"}
-              onChange={(e) => onSelectDevices({ outputDeviceId: e.target.value })}
-              className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
-            >
-              <option value="default">System Default Output</option>
-              {(voiceState?.outputDevices ?? []).map((dev) => (
-                <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
-                  {dev.label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            <label className="flex flex-col gap-0.5 text-hive-muted">
+              <span>Microphone Input:</span>
+              <select
+                aria-label="Microphone device"
+                value={voiceState?.selectedInputDeviceId ?? "default"}
+                onChange={(e) => onSelectDevices({ inputDeviceId: e.target.value })}
+                className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
+              >
+                <option value="default">System Default Microphone</option>
+                {(voiceState?.inputDevices ?? []).map((dev) => (
+                  <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
+                    {dev.label} ({dev.backend})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-0.5 text-hive-muted">
+              <span>Speaker Output:</span>
+              <select
+                aria-label="Output audio device"
+                value={voiceState?.selectedOutputDeviceId ?? "default"}
+                onChange={(e) => onSelectDevices({ outputDeviceId: e.target.value })}
+                className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
+              >
+                <option value="default">System Default Output</option>
+                {(voiceState?.outputDevices ?? []).map((dev) => (
+                  <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
+                    {dev.label} ({dev.backend})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onStartMicTest && onStopMicTest && (
+              <button
+                type="button"
+                disabled={isListening || isProcessing}
+                onClick={micTestActive ? onStopMicTest : onStartMicTest}
+                aria-label={micTestActive ? "Stop microphone test" : "Test microphone"}
+                className="rounded border border-hive-border bg-hive-surface px-2 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent disabled:opacity-50"
+              >
+                {micTestActive ? "Stop Mic Test" : "Test Mic"}
+              </button>
+            )}
+            {onTestSpeaker && (
+              <button
+                type="button"
+                disabled={isListening}
+                onClick={onTestSpeaker}
+                aria-label="Test speaker"
+                className="rounded border border-hive-border bg-hive-surface px-2 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent disabled:opacity-50"
+              >
+                Test Speaker
+              </button>
+            )}
+            {voiceState?.capabilities !== undefined &&
+              !voiceState.capabilities.outputSelectionSupported && (
+                <span className="text-[10px] text-hive-muted">
+                  Output sink switching unavailable in runtime; using OS default.
+                </span>
+              )}
+          </div>
+
+          {voiceState?.micTestResult && (
+            <p aria-label="Microphone test result" className="text-[10px] text-hive-fg">
+              {voiceState.micTestResult}
+            </p>
+          )}
+          {voiceState?.speakerTestResult && (
+            <p aria-label="Speaker test result" className="text-[10px] text-hive-fg">
+              {voiceState.speakerTestResult}
+            </p>
+          )}
         </div>
       )}
 

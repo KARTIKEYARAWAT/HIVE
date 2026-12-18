@@ -470,4 +470,241 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
       payload: { backend: "host", inputDeviceId: "default" },
     });
   });
+
+  it("detects runtime capabilities, reacts to devicechange connect/disconnect, switches sinks mid-speech, and runs mic & speaker tests", async () => {
+    const deviceChangeListeners: Array<() => void> = [];
+    const enumerateDevicesMock = vi.fn(async () => [
+      { deviceId: "mic-usb", label: "External USB Mic", kind: "audioinput" },
+      { deviceId: "spk-builtin", label: "Built-in Speakers", kind: "audiooutput" },
+      { deviceId: "spk-bt", label: "Bluetooth Headphones", kind: "audiooutput" },
+    ]);
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        enumerateDevices: enumerateDevicesMock,
+        getUserMedia: vi.fn(async () => {
+          const err = new Error("Permissions policy blocked");
+          err.name = "NotAllowedError";
+          throw err;
+        }),
+        addEventListener: vi.fn((evt: string, cb: () => void) => {
+          if (evt === "devicechange") {
+            deviceChangeListeners.push(cb);
+          }
+        }),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const setSinkSpy = vi.fn(async () => undefined);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:hive-live-audio"),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.stubGlobal(
+      "Audio",
+      class MockLiveAudio {
+        src = "";
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        pause = vi.fn();
+        play = vi.fn(async () => undefined);
+        setSinkId = setSinkSpy;
+        constructor(url: string) {
+          this.src = url;
+        }
+      }
+    );
+
+    const engine = new WebviewAudioEngine();
+    const caps = await engine.detectCapabilities();
+    expect(caps.mediaDevicesAvailable).toBe(true);
+    expect(caps.deviceChangeEventsSupported).toBe(true);
+
+    render(<App />);
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "state:snapshot",
+            payload: {
+              status: {
+                workspaceName: "HIVE",
+                folderCount: 1,
+                folders: [{ name: "HIVE", uri: "/HIVE" }],
+                extensionVersion: "0.1.0",
+                phase: "Phase 08 — Local Voice Interaction",
+                updatedAt: "2026-12-18T00:00:00.000Z",
+                scanSummary: null,
+              },
+              settings: {
+                logLevel: "info",
+                autoRefreshOnFocus: true,
+                scanner: DEFAULT_SCANNER_SETTINGS,
+                voice: DEFAULT_VOICE_SETTINGS,
+              },
+              capabilities: [],
+            },
+          },
+        })
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Initial handshake enumerates Webview devices + runtime capabilities automatically.
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:refreshDevices",
+        payload: expect.objectContaining({
+          webviewDevices: expect.arrayContaining([
+            expect.objectContaining({ id: "spk-bt", kind: "audiooutput" }),
+          ]),
+        }),
+      })
+    );
+
+    // Hot-plug / devicechange triggers fresh device discovery automatically.
+    enumerateDevicesMock.mockResolvedValueOnce([
+      { deviceId: "mic-usb", label: "External USB Mic", kind: "audioinput" },
+      { deviceId: "spk-builtin", label: "Built-in Speakers", kind: "audiooutput" },
+      { deviceId: "spk-bt", label: "Bluetooth Headphones", kind: "audiooutput" },
+      { deviceId: "spk-usb", label: "USB Studio Monitors", kind: "audiooutput" },
+    ]);
+    postMessageSpy.mockClear();
+    await act(async () => {
+      for (const cb of deviceChangeListeners) {
+        cb();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "voice:refreshDevices",
+        payload: expect.objectContaining({
+          webviewDevices: expect.arrayContaining([
+            expect.objectContaining({ id: "spk-usb", label: "USB Studio Monitors" }),
+          ]),
+        }),
+      })
+    );
+
+    // Push state with devices + open Audio Devices panel -> live indicators, Test Mic, Test Speaker!
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:state",
+            payload: makeVoiceState({
+              status: "speaking",
+              selectedInputDeviceId: "host:1",
+              selectedOutputDeviceId: "spk-bt",
+              inputDevices: [
+                { id: "host:1", label: "USB Mic", kind: "audioinput", backend: "host" },
+              ],
+              outputDevices: [
+                { id: "spk-builtin", label: "Built-in Speakers", kind: "audiooutput", backend: "webview" },
+                { id: "spk-bt", label: "Bluetooth Headphones", kind: "audiooutput", backend: "webview" },
+                { id: "spk-usb", label: "USB Studio Monitors", kind: "audiooutput", backend: "webview" },
+              ],
+              capabilities: caps,
+            }),
+          },
+        })
+      );
+    });
+
+    // Play audio on Bluetooth headphones, then switch output device LIVE mid-speech to USB Studio Monitors!
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:playAudio",
+            payload: {
+              utteranceId: "utt-live",
+              mimeType: "audio/wav",
+              audioBase64: btoa("RIFFlive"),
+              text: "Hello",
+              outputDeviceId: "spk-bt",
+              synthLatencyMs: 5,
+              engine: "os",
+            },
+          },
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(setSinkSpy).toHaveBeenCalledWith("spk-bt");
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle audio devices" }));
+    expect(screen.getByLabelText("Active audio device indicators").textContent).toContain("USB Mic");
+    expect(screen.getByLabelText("Active audio device indicators").textContent).toContain(
+      "Bluetooth Headphones"
+    );
+
+    const outputSelect = screen.getByLabelText("Output audio device");
+    await act(async () => {
+      fireEvent.change(outputSelect, { target: { value: "spk-usb" } });
+      await Promise.resolve();
+    });
+    expect(setSinkSpy).toHaveBeenCalledWith("spk-usb");
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:selectDevices",
+      payload: { outputDeviceId: "spk-usb" },
+    });
+
+    // Test Mic and Test Speaker controls dispatch expected bridge commands.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:state",
+            payload: makeVoiceState({
+              status: "idle",
+              selectedInputDeviceId: "host:1",
+              selectedOutputDeviceId: "spk-usb",
+              inputDevices: [
+                { id: "host:1", label: "USB Mic", kind: "audioinput", backend: "host" },
+              ],
+              outputDevices: [
+                { id: "spk-usb", label: "USB Studio Monitors", kind: "audiooutput", backend: "webview" },
+              ],
+            }),
+          },
+        })
+      );
+    });
+
+    postMessageSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Test microphone" }));
+      await Promise.resolve();
+    });
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:startMicTest",
+      payload: { backend: "host", inputDeviceId: "host:1" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Test speaker" }));
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:testSpeaker",
+      payload: { outputDeviceId: "spk-usb" },
+    });
+
+    engine.dispose();
+  });
 });

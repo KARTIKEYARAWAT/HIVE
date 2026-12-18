@@ -419,9 +419,14 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     voiceActions: {
       getState: () => voiceManager.getState(),
-      refreshDevices: (webviewDevices) => voiceManager.refreshDevices(webviewDevices),
+      refreshDevices: (webviewDevices, capabilities) =>
+        voiceManager.refreshDevices(webviewDevices, capabilities),
       selectDevices: (opts) => voiceManager.selectDevices(opts),
       startCapture: (opts) => voiceManager.startCapture(opts),
+      startMicTest: (opts) => voiceManager.startMicTest(opts),
+      stopMicTest: () => voiceManager.stopMicTest(),
+      testSpeaker: (outputDeviceId) => voiceManager.testSpeaker(outputDeviceId),
+      reportPlaybackStatus: (report) => voiceManager.reportPlaybackStatus(report),
       pushAudioChunk: (pcm16Base64, sampleRate) =>
         voiceManager.pushWebviewAudioChunk(pcm16Base64, sampleRate),
       stopCapture: (reason) => voiceManager.stopCapture(reason),

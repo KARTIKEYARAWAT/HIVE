@@ -181,6 +181,17 @@ export interface VoiceAudioDevice {
   readonly isDefault?: boolean;
 }
 
+export type VoiceMicPermissionState = "granted" | "denied" | "prompt" | "unsupported" | "unknown";
+
+export interface VoiceRuntimeCapabilities {
+  readonly mediaDevicesAvailable: boolean;
+  readonly getUserMediaSupported: boolean;
+  readonly webAudioSupported: boolean;
+  readonly outputSelectionSupported: boolean;
+  readonly deviceChangeEventsSupported: boolean;
+  readonly micPermission: VoiceMicPermissionState;
+}
+
 export interface VoiceSessionState {
   readonly status: VoicePipelineStatus;
   readonly captureBackend: "webview" | "host";
@@ -201,6 +212,10 @@ export interface VoiceSessionState {
   readonly selectedInputDeviceId: string;
   readonly selectedOutputDeviceId: string;
   readonly captureNotice?: string | null;
+  readonly capabilities?: VoiceRuntimeCapabilities;
+  readonly micTestActive?: boolean;
+  readonly micTestResult?: string | null;
+  readonly speakerTestResult?: string | null;
   readonly errorMessage: string | null;
 }
 
@@ -424,6 +439,7 @@ export type WebviewToExtensionMessage =
       readonly type: "voice:refreshDevices";
       readonly payload?: {
         readonly webviewDevices?: readonly VoiceAudioDevice[];
+        readonly capabilities?: VoiceRuntimeCapabilities;
       };
     }
   | {
@@ -432,6 +448,34 @@ export type WebviewToExtensionMessage =
       readonly payload: {
         readonly inputDeviceId?: string;
         readonly outputDeviceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:startMicTest";
+      readonly payload?: {
+        readonly backend?: VoiceCaptureBackend;
+        readonly inputDeviceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:stopMicTest";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:testSpeaker";
+      readonly payload?: {
+        readonly outputDeviceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:reportPlaybackStatus";
+      readonly payload: {
+        readonly ok: boolean;
+        readonly usedDefaultFallback?: boolean;
+        readonly message?: string;
       };
     }
   | {
@@ -614,6 +658,25 @@ function isSafeRelativeReferencePath(rawPath: string): boolean {
   }
   const segments = trimmed.replace(/\\/g, "/").split("/");
   return segments.every((seg) => seg !== ".." && seg !== ".");
+}
+
+function isValidVoiceCapabilities(raw: unknown): raw is VoiceRuntimeCapabilities {
+  if (!isRecord(raw)) {
+    return false;
+  }
+  const perm = raw["micPermission"];
+  return (
+    typeof raw["mediaDevicesAvailable"] === "boolean" &&
+    typeof raw["getUserMediaSupported"] === "boolean" &&
+    typeof raw["webAudioSupported"] === "boolean" &&
+    typeof raw["outputSelectionSupported"] === "boolean" &&
+    typeof raw["deviceChangeEventsSupported"] === "boolean" &&
+    (perm === "granted" ||
+      perm === "denied" ||
+      perm === "prompt" ||
+      perm === "unsupported" ||
+      perm === "unknown")
+  );
 }
 
 function parsePositiveInt(value: unknown): number | undefined {
@@ -1010,11 +1073,22 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       if (!isRecord(payload)) {
         return { ok: false, reason: "voice:refreshDevices payload must be an object when provided." };
       }
+      const rawCapabilities = payload["capabilities"];
+      if (rawCapabilities !== undefined && !isValidVoiceCapabilities(rawCapabilities)) {
+        return {
+          ok: false,
+          reason: "voice:refreshDevices payload.capabilities is invalid.",
+        };
+      }
       const rawDevices = payload["webviewDevices"];
       if (rawDevices === undefined) {
         return {
           ok: true,
-          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:refreshDevices" },
+          message: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:refreshDevices",
+            ...(rawCapabilities !== undefined ? { payload: { capabilities: rawCapabilities } } : {}),
+          },
         };
       }
       if (!Array.isArray(rawDevices) || rawDevices.length > 64) {
@@ -1050,7 +1124,114 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
         message: {
           protocolVersion: PROTOCOL_VERSION,
           type: "voice:refreshDevices",
-          payload: { webviewDevices },
+          payload: {
+            webviewDevices,
+            ...(rawCapabilities !== undefined ? { capabilities: rawCapabilities } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:startMicTest": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:startMicTest" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:startMicTest payload must be an object when provided." };
+      }
+      const backendRaw = payload["backend"];
+      if (
+        backendRaw !== undefined &&
+        backendRaw !== "auto" &&
+        backendRaw !== "webview" &&
+        backendRaw !== "host"
+      ) {
+        return { ok: false, reason: "voice:startMicTest payload.backend is invalid." };
+      }
+      const inputRaw = payload["inputDeviceId"];
+      if (inputRaw !== undefined && (typeof inputRaw !== "string" || inputRaw.length > 256)) {
+        return { ok: false, reason: "voice:startMicTest payload.inputDeviceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:startMicTest",
+          payload: {
+            ...(backendRaw !== undefined ? { backend: backendRaw } : {}),
+            ...(typeof inputRaw === "string" ? { inputDeviceId: inputRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:stopMicTest":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "voice:stopMicTest" },
+      };
+
+    case "voice:testSpeaker": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:testSpeaker" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:testSpeaker payload must be an object when provided." };
+      }
+      const outputRaw = payload["outputDeviceId"];
+      if (outputRaw !== undefined && (typeof outputRaw !== "string" || outputRaw.length > 256)) {
+        return { ok: false, reason: "voice:testSpeaker payload.outputDeviceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:testSpeaker",
+          ...(typeof outputRaw === "string" ? { payload: { outputDeviceId: outputRaw.trim() } } : {}),
+        },
+      };
+    }
+
+    case "voice:reportPlaybackStatus": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["ok"] !== "boolean") {
+        return {
+          ok: false,
+          reason: "voice:reportPlaybackStatus requires a boolean payload.ok.",
+        };
+      }
+      const fallbackRaw = payload["usedDefaultFallback"];
+      if (fallbackRaw !== undefined && typeof fallbackRaw !== "boolean") {
+        return {
+          ok: false,
+          reason: "voice:reportPlaybackStatus payload.usedDefaultFallback must be boolean.",
+        };
+      }
+      const msgRaw = payload["message"];
+      if (msgRaw !== undefined && (typeof msgRaw !== "string" || msgRaw.length > 512)) {
+        return {
+          ok: false,
+          reason: "voice:reportPlaybackStatus payload.message is invalid.",
+        };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:reportPlaybackStatus",
+          payload: {
+            ok: payload["ok"],
+            ...(fallbackRaw !== undefined ? { usedDefaultFallback: fallbackRaw } : {}),
+            ...(typeof msgRaw === "string" ? { message: msgRaw } : {}),
+          },
         },
       };
     }

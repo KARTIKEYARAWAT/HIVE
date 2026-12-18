@@ -742,4 +742,167 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
 
     manager.dispose();
   });
+
+  it("supports built-in/USB/Bluetooth device combinations, active session switching, disconnect recovery, and mic/speaker tests", async () => {
+    const builtinMic = {
+      id: "host:0",
+      label: "Built-in Laptop Mic",
+      kind: "audioinput" as const,
+      backend: "host" as const,
+      isDefault: true,
+    };
+    const usbMic = {
+      id: "host:1",
+      label: "External USB Condenser Mic",
+      kind: "audioinput" as const,
+      backend: "host" as const,
+    };
+    const btHeadsetMic = {
+      id: "host:2",
+      label: "Bluetooth Headset Mic",
+      kind: "audioinput" as const,
+      backend: "host" as const,
+    };
+    const builtinSpeaker = {
+      id: "wv-spk-builtin",
+      label: "Built-in Laptop Speakers",
+      kind: "audiooutput" as const,
+      backend: "webview" as const,
+      isDefault: true,
+    };
+    const btHeadphones = {
+      id: "wv-spk-bt",
+      label: "Bluetooth Headphones",
+      kind: "audiooutput" as const,
+      backend: "webview" as const,
+    };
+    const usbSpeakers = {
+      id: "wv-spk-usb",
+      label: "External USB Speakers",
+      kind: "audiooutput" as const,
+      backend: "webview" as const,
+    };
+
+    let currentHostInputs = [builtinMic, usbMic];
+    let currentHostOutputs = [
+      { id: "host-out:0", label: "Built-in Speakers (OS)", kind: "audiooutput" as const, backend: "host" as const },
+    ];
+    let currentWebviewDevices = [builtinSpeaker, btHeadphones, usbSpeakers];
+    const startedDeviceIds: string[] = [];
+    const playAudioPayloads: Array<{ outputDeviceId: string; utteranceId: string; audioBase64: string }> = [];
+    const prefUpdates: Array<{ inputDeviceId?: string; outputDeviceId?: string }> = [];
+    let micCb: ((samples: Float32Array) => void) | undefined;
+
+    const manager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => true,
+        ensureLoaded: async () => undefined,
+        createStreamingSession: () => ({
+          addAudio16k: () => undefined,
+          flushAndClose: () => "check output routing",
+          cancelAndClose: () => undefined,
+        }),
+        transcribeBatch16k: () => "check output routing",
+        dispose: () => undefined,
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({
+        logger: createTestLogger(),
+        synthesizeOsWav: async () => encodeWavMono16(new Float32Array(200), 16000),
+      }),
+      hostCapture: {
+        listInputDevices: async () => currentHostInputs,
+        listOutputDevices: async () => currentHostOutputs,
+        startCapture: async (opts) => {
+          startedDeviceIds.push(opts.deviceId);
+          micCb = opts.onPcm16k;
+          return { stop: async () => undefined, kill: () => undefined };
+        },
+      },
+      getVoiceSettings: () => DEFAULT_VOICE_SETTINGS,
+      updateDevicePreference: (upd) => {
+        prefUpdates.push(upd);
+      },
+      sendConversation: async () => {
+        throw new Error("unused");
+      },
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: (payload) => {
+          playAudioPayloads.push(payload);
+        },
+        onStopAudio: () => undefined,
+      },
+    });
+
+    await manager.refreshDevices(currentWebviewDevices);
+    expect(manager.getState().inputDevices).toHaveLength(2);
+    expect(manager.getState().outputDevices.map((d) => d.id)).toEqual([
+      "wv-spk-builtin",
+      "wv-spk-bt",
+      "wv-spk-usb",
+      "host-out:0",
+    ]);
+
+    // 1) Built-in mic + Built-in speakers
+    await manager.selectDevices({ inputDeviceId: "host:0", outputDeviceId: "wv-spk-builtin" });
+    await manager.startCapture({ backend: "host" });
+    expect(startedDeviceIds.at(-1)).toBe("host:0");
+
+    // 2) Active session switch: Built-in mic -> USB mic mid-capture without restarting HIVE
+    await manager.selectDevices({ inputDeviceId: "host:1" });
+    expect(startedDeviceIds.at(-1)).toBe("host:1");
+    expect(manager.getState().status).toBe("listening");
+    expect(prefUpdates.some((p) => p.inputDeviceId === "host:1")).toBe(true);
+
+    // 3) Speak onto Built-in mic + Bluetooth headphones, then switch to External USB speakers mid-speech
+    await manager.cancel();
+    await manager.selectDevices({ inputDeviceId: "host:0", outputDeviceId: "wv-spk-bt" });
+    await manager.speak("Testing Bluetooth headphone playback.");
+    expect(playAudioPayloads.at(-1)?.outputDeviceId).toBe("wv-spk-bt");
+    await manager.selectDevices({ outputDeviceId: "wv-spk-usb" });
+    expect(manager.getState().selectedOutputDeviceId).toBe("wv-spk-usb");
+
+    // 4) Connect Bluetooth headset mic dynamically & disconnect active USB headphones mid-session
+    currentHostInputs = [builtinMic, usbMic, btHeadsetMic];
+    currentWebviewDevices = [builtinSpeaker]; // btHeadphones and usbSpeakers unplugged
+    currentHostOutputs = [];
+    const refreshedAfterUnplug = await manager.refreshDevices(currentWebviewDevices);
+    expect(refreshedAfterUnplug.inputDevices.some((d) => d.id === "host:2")).toBe(true);
+    expect(refreshedAfterUnplug.selectedOutputDeviceId).toBe("default");
+    expect(refreshedAfterUnplug.captureNotice).toContain("output device disconnected");
+
+    // 5) Disconnect selected Bluetooth headset mic while actively listening -> stops cleanly & recovers to "default"
+    await manager.selectDevices({ inputDeviceId: "host:2" });
+    await manager.startCapture({ backend: "host" });
+    expect(manager.getState().status).toBe("listening");
+    currentHostInputs = [builtinMic];
+    const afterMicUnplug = await manager.refreshDevices(currentWebviewDevices);
+    expect(afterMicUnplug.status).toBe("idle");
+    expect(afterMicUnplug.selectedInputDeviceId).toBe("default");
+    expect(afterMicUnplug.captureNotice).toContain("microphone disconnected");
+
+    // 6) Dedicated Mic Test captures RMS level peak without touching STT
+    await manager.startMicTest({ backend: "host", inputDeviceId: "host:0" });
+    expect(manager.getState().micTestActive).toBe(true);
+    micCb?.(new Float32Array(1600).fill(0.15));
+    expect(manager.getState().inputLevel).toBeGreaterThan(0.5);
+    const micDone = await manager.stopMicTest();
+    expect(micDone.micTestActive).toBe(false);
+    expect(micDone.micTestResult).toContain("Microphone signal detected");
+
+    // 7) Dedicated Speaker Test emits test tone WAV & handles OS default fallback report
+    const spkState = manager.testSpeaker("wv-spk-builtin");
+    expect(spkState.speakerTestResult).toContain("Playing speaker test chime");
+    expect(playAudioPayloads.at(-1)?.utteranceId.startsWith("spk-test-")).toBe(true);
+    const fallbackReported = manager.reportPlaybackStatus({
+      ok: true,
+      usedDefaultFallback: true,
+      message: "Sink unavailable; using System Default Output.",
+    });
+    expect(fallbackReported.selectedOutputDeviceId).toBe("default");
+    expect(fallbackReported.speakerTestResult).toContain("System Default Output");
+
+    manager.dispose();
+  });
 });

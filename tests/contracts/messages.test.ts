@@ -436,5 +436,53 @@ describe("isExtensionMessage", () => {
         payload: { reason: "interrupt" },
       })
     ).toBe(true);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:refreshDevices",
+        payload: {
+          webviewDevices: [
+            { id: "spk-1", label: "Bluetooth Headphones", kind: "audiooutput", backend: "webview" },
+          ],
+          capabilities: {
+            mediaDevicesAvailable: true,
+            getUserMediaSupported: true,
+            webAudioSupported: true,
+            outputSelectionSupported: true,
+            deviceChangeEventsSupported: true,
+            micPermission: "granted",
+          },
+        },
+      }).ok
+    ).toBe(true);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startMicTest",
+        payload: { backend: "host", inputDeviceId: "host:0" },
+      }).ok
+    ).toBe(true);
+
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopMicTest" }).ok
+    ).toBe(true);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:testSpeaker",
+        payload: { outputDeviceId: "spk-1" },
+      }).ok
+    ).toBe(true);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:reportPlaybackStatus",
+        payload: { ok: true, usedDefaultFallback: true, message: "Recovered to default." },
+      }).ok
+    ).toBe(true);
   });
 });

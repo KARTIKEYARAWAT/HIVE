@@ -119,6 +119,31 @@ export function encodeWavMono16(samples: Float32Array, sampleRate: number): Uint
 }
 
 /**
+ * Generates a short, gentle two-tone chime WAV locally for speaker tests.
+ */
+export function generateTestToneWav(durationMs = 360, sampleRate = 22050): Uint8Array {
+  const safeDuration = Math.max(100, Math.min(2000, Math.round(durationMs)));
+  const safeRate = Math.max(8000, Math.min(48000, Math.round(sampleRate)));
+  const totalSamples = Math.floor((safeRate * safeDuration) / 1000);
+  const samples = new Float32Array(totalSamples);
+  const half = Math.floor(totalSamples / 2);
+  const fadeSamples = Math.max(1, Math.floor(safeRate * 0.02));
+
+  for (let i = 0; i < totalSamples; i++) {
+    const freq = i < half ? 440 : 659.25;
+    let env = 0.25;
+    if (i < fadeSamples) {
+      env *= i / fadeSamples;
+    } else if (totalSamples - i < fadeSamples) {
+      env *= (totalSamples - i) / fadeSamples;
+    }
+    samples[i] = env * Math.sin((2 * Math.PI * freq * i) / safeRate);
+  }
+
+  return encodeWavMono16(samples, safeRate);
+}
+
+/**
  * Fixed-capacity circular ring buffer for preserving pre-speech PCM frames.
  */
 export class PcmRollingBuffer {

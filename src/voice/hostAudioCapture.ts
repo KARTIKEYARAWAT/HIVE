@@ -18,6 +18,7 @@ export interface HostCaptureStartOptions {
 
 export interface HostAudioCaptureAdapter {
   listInputDevices(): Promise<readonly VoiceAudioDevice[]>;
+  listOutputDevices?(): Promise<readonly VoiceAudioDevice[]>;
   startCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle>;
 }
 
@@ -47,6 +48,24 @@ export class HostAudioCaptureService implements HostAudioCaptureAdapter {
       }
     } catch (error) {
       this.logger.warn("Unable to enumerate OS audio input devices", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  }
+
+  async listOutputDevices(): Promise<readonly VoiceAudioDevice[]> {
+    try {
+      switch (this.platform) {
+        case "win32":
+          return await listWindowsOutputDevices();
+        case "darwin":
+          return await listMacOutputDevices();
+        default:
+          return await listLinuxOutputDevices();
+      }
+    } catch (error) {
+      this.logger.warn("Unable to enumerate OS audio output devices", {
         error: error instanceof Error ? error.message : String(error),
       });
       return [];
@@ -237,6 +256,60 @@ async function listWindowsInputDevices(): Promise<readonly VoiceAudioDevice[]> {
   });
 }
 
+async function listWindowsOutputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -TypeDefinition @\"",
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "public static class HiveWinMmOutEnum {",
+    "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+    "  public struct WAVEOUTCAPS {",
+    "    public ushort wMid; public ushort wPid; public uint vDriverVersion;",
+    "    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;",
+    "    public uint dwFormats; public ushort wChannels; public ushort wReserved1; public uint dwSupport;",
+    "  }",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutGetNumDevs();",
+    "  [DllImport(\"winmm.dll\", CharSet = CharSet.Unicode)] public static extern uint waveOutGetDevCaps(IntPtr uDeviceID, ref WAVEOUTCAPS pwoc, uint cbwoc);",
+    "  public static string[] ListOutputs() {",
+    "    uint count = waveOutGetNumDevs();",
+    "    var outArr = new string[count];",
+    "    for (uint i = 0; i < count; i++) {",
+    "      var caps = new WAVEOUTCAPS();",
+    "      if (waveOutGetDevCaps((IntPtr)i, ref caps, (uint)Marshal.SizeOf(typeof(WAVEOUTCAPS))) == 0) {",
+    "        outArr[i] = i + \"|\" + caps.szPname;",
+    "      }",
+    "    }",
+    "    return outArr;",
+    "  }",
+    "}",
+    "\"@",
+    "[HiveWinMmOutEnum]::ListOutputs() | ForEach-Object { if ($_) { Write-Output $_ } }",
+  ].join("\n");
+
+  const output = await runOneShotStdout(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")]
+  );
+  const lines = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && l.includes("|"));
+
+  return lines.map((line, index) => {
+    const sep = line.indexOf("|");
+    const rawId = line.slice(0, sep).trim();
+    const label = line.slice(sep + 1).trim();
+    return {
+      id: `host-out:${rawId}`,
+      label: label !== "" ? label : `Windows Output ${index + 1}`,
+      kind: "audiooutput" as const,
+      backend: "host" as const,
+      isDefault: index === 0,
+    };
+  });
+}
+
 async function listMacInputDevices(): Promise<readonly VoiceAudioDevice[]> {
   const jsonText = await runOneShotStdout("system_profiler", ["SPAudioDataType", "-json"]);
   const parsed = JSON.parse(jsonText) as {
@@ -259,6 +332,35 @@ async function listMacInputDevices(): Promise<readonly VoiceAudioDevice[]> {
         kind: "audioinput",
         backend: "host",
         isDefault: item.coreaudio_default_audio_input_device === "spaudio_yes" || idx === 0,
+      });
+      idx += 1;
+    }
+  }
+  return devices;
+}
+
+async function listMacOutputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  const jsonText = await runOneShotStdout("system_profiler", ["SPAudioDataType", "-json"]);
+  const parsed = JSON.parse(jsonText) as {
+    readonly SPAudioDataType?: readonly {
+      readonly _items?: readonly {
+        readonly _name?: string;
+        readonly coreaudio_device_output?: number;
+        readonly coreaudio_default_audio_output_device?: string;
+      }[];
+    }[];
+  };
+  const items = parsed.SPAudioDataType?.[0]?._items ?? [];
+  const devices: VoiceAudioDevice[] = [];
+  let idx = 0;
+  for (const item of items) {
+    if (typeof item.coreaudio_device_output === "number" && item.coreaudio_device_output > 0) {
+      devices.push({
+        id: `host-out:${idx}`,
+        label: item._name ?? `macOS Speaker ${idx + 1}`,
+        kind: "audiooutput",
+        backend: "host",
+        isDefault: item.coreaudio_default_audio_output_device === "spaudio_yes" || idx === 0,
       });
       idx += 1;
     }
@@ -307,6 +409,32 @@ async function listLinuxInputDevices(): Promise<readonly VoiceAudioDevice[]> {
     }
   }
   return devices;
+}
+
+async function listLinuxOutputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  try {
+    const out = await runOneShotStdout("pactl", ["list", "short", "sinks"]);
+    const lines = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length > 0) {
+      return lines.map((line, idx) => {
+        const parts = line.split(/\s+/);
+        const name = parts[1] ?? `sink-${idx}`;
+        return {
+          id: name,
+          label: name,
+          kind: "audiooutput" as const,
+          backend: "host" as const,
+          isDefault: idx === 0,
+        };
+      });
+    }
+  } catch {
+    // No PulseAudio/PipeWire sinks available.
+  }
+  return [];
 }
 
 function spawnWindowsWinMmCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle> {

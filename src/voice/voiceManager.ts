@@ -5,12 +5,15 @@ import type {
   InvestigationMode,
   VoiceAudioDevice,
   VoiceCaptureBackend,
+  VoiceRuntimeCapabilities,
   VoiceSessionState,
   VoiceSettings,
 } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import {
   VoiceActivityDetector,
+  computeRms,
+  generateTestToneWav,
   int16PcmToFloat32,
   resamplePcmMono,
 } from "./audioProcessing.js";
@@ -76,8 +79,11 @@ export class VoiceManager {
   private activeCaptureAbort: AbortController | null = null;
   private activeSynthAbort: AbortController | null = null;
   private maxRecordingTimer: ReturnType<typeof setTimeout> | null = null;
+  private micTestTimer: ReturnType<typeof setTimeout> | null = null;
+  private micTestPeak = 0;
   private webviewDevices: readonly VoiceAudioDevice[] = [];
   private hostDevices: readonly VoiceAudioDevice[] = [];
+  private hostOutputDevices: readonly VoiceAudioDevice[] = [];
   private vad: VoiceActivityDetector;
   private captureSeq = 0;
   private synthSeq = 0;
@@ -111,6 +117,9 @@ export class VoiceManager {
       selectedInputDeviceId: settings.inputDeviceId,
       selectedOutputDeviceId: settings.outputDeviceId,
       captureNotice: null,
+      micTestActive: false,
+      micTestResult: null,
+      speakerTestResult: null,
       errorMessage: null,
     };
   }
@@ -119,18 +128,69 @@ export class VoiceManager {
     return this.state;
   }
 
-  async refreshDevices(webviewDevices?: readonly VoiceAudioDevice[]): Promise<VoiceSessionState> {
+  async refreshDevices(
+    webviewDevices?: readonly VoiceAudioDevice[],
+    capabilities?: VoiceRuntimeCapabilities
+  ): Promise<VoiceSessionState> {
     if (webviewDevices !== undefined) {
       this.webviewDevices = webviewDevices;
     }
     this.hostDevices = await this.deps.hostCapture.listInputDevices();
+    this.hostOutputDevices =
+      typeof this.deps.hostCapture.listOutputDevices === "function"
+        ? await this.deps.hostCapture.listOutputDevices()
+        : [];
 
     const inputDevices = mergeInputDevices(this.webviewDevices, this.hostDevices);
-    const outputDevices = this.webviewDevices.filter((d) => d.kind === "audiooutput");
+    const outputDevices = mergeOutputDevices(this.webviewDevices, this.hostOutputDevices);
+
+    const prevInput = this.state.selectedInputDeviceId;
+    const prevOutput = this.state.selectedOutputDeviceId;
+    let nextInput = prevInput;
+    let nextOutput = prevOutput;
+    const disconnectNotices: string[] = [];
+
+    if (
+      prevInput !== "default" &&
+      inputDevices.length > 0 &&
+      !inputDevices.some((d) => d.id === prevInput)
+    ) {
+      nextInput = "default";
+      disconnectNotices.push(
+        "Previously selected microphone disconnected; switched to System Default Microphone."
+      );
+      if (this.state.micTestActive) {
+        await this.stopMicTest();
+      } else if (this.state.status === "listening") {
+        this.captureSeq += 1;
+        await this.teardownActiveCapture();
+      }
+    }
+
+    if (
+      prevOutput !== "default" &&
+      outputDevices.length > 0 &&
+      !outputDevices.some((d) => d.id === prevOutput)
+    ) {
+      nextOutput = "default";
+      disconnectNotices.push(
+        "Previously selected output device disconnected; recovered to System Default Output."
+      );
+    }
+
+    const disconnectedCaptureReset =
+      nextInput !== prevInput && this.state.status === "listening" && !this.state.micTestActive;
 
     this.setState({
+      ...(capabilities !== undefined ? { capabilities } : {}),
       inputDevices,
       outputDevices,
+      selectedInputDeviceId: nextInput,
+      selectedOutputDeviceId: nextOutput,
+      ...(disconnectedCaptureReset
+        ? { status: "idle" as const, inputLevel: 0, partialTranscript: "" }
+        : {}),
+      ...(disconnectNotices.length > 0 ? { captureNotice: disconnectNotices.join(" ") } : {}),
     });
     return this.state;
   }
@@ -139,17 +199,219 @@ export class VoiceManager {
     readonly inputDeviceId?: string;
     readonly outputDeviceId?: string;
   }): Promise<VoiceSessionState> {
-    const nextInput = options.inputDeviceId ?? this.state.selectedInputDeviceId;
+    const prevInput = this.state.selectedInputDeviceId;
+    const nextInput = options.inputDeviceId ?? prevInput;
     const nextOutput = options.outputDeviceId ?? this.state.selectedOutputDeviceId;
     this.setState({
       selectedInputDeviceId: nextInput,
       selectedOutputDeviceId: nextOutput,
       captureNotice: null,
+      ...(options.inputDeviceId !== undefined ? { micTestResult: null } : {}),
+      ...(options.outputDeviceId !== undefined ? { speakerTestResult: null } : {}),
     });
     if (this.deps.updateDevicePreference !== undefined) {
       await this.deps.updateDevicePreference({
         ...(options.inputDeviceId !== undefined ? { inputDeviceId: nextInput } : {}),
         ...(options.outputDeviceId !== undefined ? { outputDeviceId: nextOutput } : {}),
+      });
+    }
+
+    if (options.inputDeviceId !== undefined && nextInput !== prevInput) {
+      if (this.state.micTestActive) {
+        await this.startMicTest({ inputDeviceId: nextInput });
+      } else if (this.state.status === "listening" && this.state.captureBackend === "host") {
+        await this.startCapture({ backend: "host", inputDeviceId: nextInput });
+      }
+    }
+
+    return this.state;
+  }
+
+  async startMicTest(options?: {
+    readonly backend?: VoiceCaptureBackend;
+    readonly inputDeviceId?: string;
+  }): Promise<VoiceSessionState> {
+    if (this.disposed) {
+      throw new Error("Voice manager is disposed.");
+    }
+    const settings = this.deps.getVoiceSettings();
+    this.interruptSpeaking("interrupt");
+    await this.teardownActiveCapture();
+
+    const seq = ++this.captureSeq;
+    const controller = new AbortController();
+    this.activeCaptureAbort = controller;
+    this.micTestPeak = 0;
+
+    const requestedInput = options?.inputDeviceId ?? this.state.selectedInputDeviceId;
+    const backend: "webview" | "host" =
+      options?.backend === "webview"
+        ? "webview"
+        : options?.backend === "host"
+          ? "host"
+          : settings.captureBackend === "webview"
+            ? "webview"
+            : "host";
+
+    let resolvedInput = requestedInput;
+    let captureNotice: string | null = null;
+
+    if (backend === "host") {
+      const known = [...this.webviewDevices, ...this.hostDevices];
+      if (
+        requestedInput !== "default" &&
+        !isExplicitHostDeviceId(requestedInput, known) &&
+        this.hostDevices.length === 0
+      ) {
+        this.hostDevices = await this.deps.hostCapture.listInputDevices();
+        this.setState({
+          inputDevices: mergeInputDevices(this.webviewDevices, this.hostDevices),
+        });
+      }
+      const res = resolveHostInputDevice({
+        requestedDeviceId: requestedInput,
+        knownDevices: [...this.webviewDevices, ...this.hostDevices],
+      });
+      resolvedInput = res.hostDeviceId;
+      captureNotice = res.fallbackNotice;
+    }
+
+    try {
+      if (backend === "host") {
+        this.activeHostCapture = await this.deps.hostCapture.startCapture({
+          deviceId: resolvedInput,
+          signal: controller.signal,
+          onPcm16k: (samples) => {
+            if (seq !== this.captureSeq || this.disposed) {
+              return;
+            }
+            this.ingestMicTestSamples(samples);
+          },
+          onError: (error) => {
+            if (seq !== this.captureSeq || this.disposed) {
+              return;
+            }
+            void this.failCapture(seq, error.message);
+          },
+        });
+      }
+
+      if (seq !== this.captureSeq || controller.signal.aborted || this.disposed) {
+        await this.teardownActiveCapture();
+        return this.state;
+      }
+
+      this.micTestTimer = setTimeout(() => {
+        if (seq === this.captureSeq && this.state.micTestActive) {
+          void this.stopMicTest();
+        }
+      }, 3500);
+
+      this.setState({
+        captureBackend: backend,
+        selectedInputDeviceId: resolvedInput,
+        captureNotice,
+        micTestActive: true,
+        micTestResult: "Listening for microphone signal...",
+        inputLevel: 0,
+        errorMessage: null,
+      });
+    } catch (error) {
+      const wasCancelled = controller.signal.aborted;
+      if (seq === this.captureSeq && !this.disposed) {
+        await this.teardownActiveCapture();
+        const rawErr = error instanceof Error ? error.message : String(error);
+        this.setState({
+          micTestActive: false,
+          inputLevel: 0,
+          micTestResult: wasCancelled ? null : `Microphone test failed: ${rawErr}`,
+          errorMessage: wasCancelled ? null : rawErr,
+        });
+      }
+    }
+
+    return this.state;
+  }
+
+  async stopMicTest(): Promise<VoiceSessionState> {
+    if (!this.state.micTestActive) {
+      return this.state;
+    }
+    this.clearMicTestTimer();
+    this.captureSeq += 1;
+    await this.teardownActiveCapture();
+    const peakPct = Math.round(Math.min(1, this.micTestPeak * 6) * 100);
+    const result =
+      peakPct >= 3
+        ? `Microphone signal detected (peak ${peakPct}%).`
+        : "Microphone connected, but only silence detected (check mute/gain).";
+    this.setState({
+      micTestActive: false,
+      inputLevel: 0,
+      micTestResult: result,
+    });
+    return this.state;
+  }
+
+  testSpeaker(outputDeviceId?: string): VoiceSessionState {
+    if (this.disposed) {
+      return this.state;
+    }
+    this.interruptSpeaking("interrupt");
+    const targetOutput = outputDeviceId ?? this.state.selectedOutputDeviceId;
+    const toneWav = generateTestToneWav(360, 22050);
+    const id = `spk-test-${randomUUID()}`;
+    this.setState({
+      status: "speaking",
+      activeUtteranceId: id,
+      speakerTestResult: "Playing speaker test chime...",
+      errorMessage: null,
+    });
+    this.deps.callbacks.onPlayAudio({
+      utteranceId: id,
+      mimeType: "audio/wav",
+      audioBase64: Buffer.from(toneWav).toString("base64"),
+      text: "HIVE speaker test chime",
+      outputDeviceId: targetOutput,
+      synthLatencyMs: 0,
+      engine: "os",
+    });
+    return this.state;
+  }
+
+  reportPlaybackStatus(report: {
+    readonly ok: boolean;
+    readonly usedDefaultFallback?: boolean;
+    readonly message?: string;
+  }): VoiceSessionState {
+    const wasSpeakerTest =
+      this.state.activeUtteranceId !== null && this.state.activeUtteranceId.startsWith("spk-test-");
+
+    if (!report.ok) {
+      this.setState({
+        status: "error",
+        activeUtteranceId: null,
+        errorMessage: report.message ?? "Audio playback failed.",
+        ...(wasSpeakerTest ? { speakerTestResult: report.message ?? "Speaker test failed." } : {}),
+      });
+      return this.state;
+    }
+
+    if (report.usedDefaultFallback) {
+      const notice =
+        report.message ??
+        "Selected speaker/output device is unavailable; using System Default Output.";
+      this.setState({
+        selectedOutputDeviceId: "default",
+        captureNotice: notice,
+        ...(wasSpeakerTest ? { speakerTestResult: notice } : {}),
+      });
+      return this.state;
+    }
+
+    if (wasSpeakerTest) {
+      this.setState({
+        speakerTestResult: "Speaker playback succeeded.",
       });
     }
     return this.state;
@@ -344,7 +606,16 @@ export class VoiceManager {
   }
 
   pushWebviewAudioChunk(pcm16Base64: string, sampleRate: number): void {
-    if (this.disposed || this.state.status !== "listening") {
+    if (this.disposed) {
+      return;
+    }
+    if (this.state.micTestActive) {
+      const raw = Buffer.from(pcm16Base64, "base64");
+      const samples = int16PcmToFloat32(raw);
+      this.ingestMicTestSamples(resamplePcmMono(samples, sampleRate, 16000));
+      return;
+    }
+    if (this.state.status !== "listening") {
       return;
     }
     const raw = Buffer.from(pcm16Base64, "base64");
@@ -645,6 +916,8 @@ export class VoiceManager {
     this.interruptSpeaking("user");
     this.setState({
       status: "idle",
+      micTestActive: false,
+      micTestResult: null,
       downloading: false,
       downloadProgress: null,
       downloadLabel: null,
@@ -712,6 +985,19 @@ export class VoiceManager {
     }
   }
 
+  private ingestMicTestSamples(samples16k: Float32Array): void {
+    if (samples16k.length === 0) {
+      return;
+    }
+    const rms = computeRms(samples16k);
+    if (rms > this.micTestPeak) {
+      this.micTestPeak = rms;
+    }
+    this.setState({
+      inputLevel: Math.min(1, rms * 6),
+    });
+  }
+
   private async failCapture(seq: number, message: string): Promise<void> {
     if (seq !== this.captureSeq || this.disposed) {
       return;
@@ -719,6 +1005,7 @@ export class VoiceManager {
     await this.teardownActiveCapture();
     this.setState({
       status: "error",
+      micTestActive: false,
       inputLevel: 0,
       errorMessage: message,
     });
@@ -726,6 +1013,7 @@ export class VoiceManager {
 
   private async teardownActiveCapture(): Promise<void> {
     this.clearMaxRecordingTimer();
+    this.clearMicTestTimer();
     this.activeCaptureAbort?.abort();
     this.activeCaptureAbort = null;
     if (this.activeHostCapture !== null) {
@@ -751,6 +1039,13 @@ export class VoiceManager {
     }
   }
 
+  private clearMicTestTimer(): void {
+    if (this.micTestTimer !== null) {
+      clearTimeout(this.micTestTimer);
+      this.micTestTimer = null;
+    }
+  }
+
   private setState(patch: Partial<VoiceSessionState>): void {
     this.state = {
       ...this.state,
@@ -768,6 +1063,22 @@ function mergeInputDevices(
   const merged: VoiceAudioDevice[] = [];
   for (const dev of [...hostDevices, ...webviewDevices]) {
     if (dev.kind !== "audioinput" || seen.has(dev.id)) {
+      continue;
+    }
+    seen.add(dev.id);
+    merged.push(dev);
+  }
+  return merged;
+}
+
+function mergeOutputDevices(
+  webviewDevices: readonly VoiceAudioDevice[],
+  hostOutputDevices: readonly VoiceAudioDevice[]
+): readonly VoiceAudioDevice[] {
+  const seen = new Set<string>();
+  const merged: VoiceAudioDevice[] = [];
+  for (const dev of [...webviewDevices, ...hostOutputDevices]) {
+    if (dev.kind !== "audiooutput" || seen.has(dev.id)) {
       continue;
     }
     seen.add(dev.id);
