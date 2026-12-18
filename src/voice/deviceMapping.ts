@@ -105,22 +105,27 @@ export function resolveHostInputDevice(options: {
         };
       }
 
-      // Windows WinMM WAVEINCAPS truncates device labels at 31 characters.
-      const prefixMatches = hostInputs.filter((hostDev) => {
-        const normHost = normalizeAudioDeviceLabel(hostDev.label);
-        return (
-          normHost.length >= 16 &&
-          (normalizedSource.startsWith(normHost) || normHost.startsWith(normalizedSource))
-        );
-      });
-      if (prefixMatches.length === 1 && prefixMatches[0] !== undefined) {
-        const matched = prefixMatches[0];
-        return {
-          hostDeviceId: matched.id,
-          resolvedLabel: matched.label,
-          resolution: "mapped_by_label",
-          fallbackNotice: `Webview microphone "${sourceLabel}" is unavailable; switched to matching host microphone "${matched.label}".`,
-        };
+      // Windows WinMM WAVEINCAPS truncates host device labels at 31 characters.
+      // Only try directional prefix matching when there are no exact matches (single or ambiguous),
+      // and never accept a shorter Webview label as sufficient evidence for a longer host device.
+      if (exactMatches.length === 0) {
+        const prefixMatches = hostInputs.filter((hostDev) => {
+          const normHost = normalizeAudioDeviceLabel(hostDev.label);
+          return (
+            normHost.length >= 20 &&
+            normalizedSource.length > normHost.length &&
+            normalizedSource.startsWith(normHost)
+          );
+        });
+        if (prefixMatches.length === 1 && prefixMatches[0] !== undefined) {
+          const matched = prefixMatches[0];
+          return {
+            hostDeviceId: matched.id,
+            resolvedLabel: matched.label,
+            resolution: "mapped_by_label",
+            fallbackNotice: `Webview microphone "${sourceLabel}" is unavailable; switched to matching host microphone "${matched.label}".`,
+          };
+        }
       }
     }
   }

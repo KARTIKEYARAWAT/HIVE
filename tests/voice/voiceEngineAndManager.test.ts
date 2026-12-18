@@ -598,6 +598,55 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
       resolution: "mapped_by_label",
     });
 
+    // Shorter Webview label that is merely a prefix of a longer host label must NOT match reverse-directionally.
+    const reversePrefix = resolveHostInputDevice({
+      requestedDeviceId: "wv-short-label",
+      knownDevices: [
+        {
+          id: "wv-short-label",
+          label: "Studio USB Microphone",
+          kind: "audioinput",
+          backend: "webview",
+        },
+        {
+          id: "host:0",
+          label: "Studio USB Microphone Pro (External)",
+          kind: "audioinput",
+          backend: "host",
+        },
+      ],
+    });
+    expect(reversePrefix.hostDeviceId).toBe("default");
+    expect(reversePrefix.resolution).toBe("fallback_default");
+    expect(reversePrefix.fallbackNotice).toContain("Studio USB Microphone");
+
+    // Multiple possible truncated prefix matches -> refuse guessing and choose "default".
+    const ambiguousPrefix = resolveHostInputDevice({
+      requestedDeviceId: "wv-long-multi",
+      knownDevices: [
+        {
+          id: "wv-long-multi",
+          label: "Microphone Array (Realtek High Definition Audio)",
+          kind: "audioinput",
+          backend: "webview",
+        },
+        {
+          id: "host:0",
+          label: "Microphone Array (Realtek ",
+          kind: "audioinput",
+          backend: "host",
+        },
+        {
+          id: "host:1",
+          label: "Microphone Array (Realtek High",
+          kind: "audioinput",
+          backend: "host",
+        },
+      ],
+    });
+    expect(ambiguousPrefix.hostDeviceId).toBe("default");
+    expect(ambiguousPrefix.resolution).toBe("fallback_default");
+
     // Unmatched opaque ID -> explicit "default" with fallback notice
     const unmatched = resolveHostInputDevice({
       requestedDeviceId: "wv-unmatched-hash",
