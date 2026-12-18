@@ -8,7 +8,7 @@ export interface MigrationDefinition {
   readonly statements: readonly string[];
 }
 
-export const LATEST_SCHEMA_VERSION = 5;
+export const LATEST_SCHEMA_VERSION = 6;
 
 export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
   {
@@ -347,6 +347,50 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
         origin TEXT NOT NULL DEFAULT 'external_research'
       );`,
       `CREATE INDEX IF NOT EXISTS idx_inv_research_workspace ON investigation_research(workspace_id, retrieved_at DESC);`,
+    ],
+  },
+  {
+    version: 6,
+    name: "architecture_graph_v6",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS architecture_nodes (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL,
+        symbol_id TEXT REFERENCES symbols(id) ON DELETE SET NULL,
+        layer TEXT NOT NULL,
+        framework TEXT NOT NULL,
+        name TEXT NOT NULL,
+        route_method TEXT,
+        route_path TEXT,
+        table_or_entity TEXT,
+        metadata_json TEXT NOT NULL,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        evidence_snippet TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_nodes_file ON architecture_nodes(file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_nodes_layer_name ON architecture_nodes(layer, name);`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_nodes_route ON architecture_nodes(route_path);`,
+      `CREATE TABLE IF NOT EXISTS architecture_edges (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        source_file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        source_node_id TEXT REFERENCES architecture_nodes(id) ON DELETE SET NULL,
+        source_symbol_id TEXT,
+        target_file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+        target_node_id TEXT REFERENCES architecture_nodes(id) ON DELETE SET NULL,
+        target_symbol_id TEXT,
+        edge_kind TEXT NOT NULL,
+        certainty TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        reason TEXT NOT NULL,
+        evidence_line INTEGER NOT NULL,
+        evidence_snippet TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_edges_source_file ON architecture_edges(source_file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_edges_target_file ON architecture_edges(target_file_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_arch_edges_kind ON architecture_edges(edge_kind);`,
     ],
   },
 ];

@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { z } from "zod";
+import { CodebaseAnalyzer } from "../analysis/codebaseAnalyzer.js";
 import type { RetrievalEvidenceItem } from "../contracts/messages.js";
 import { classifyQueryIntent } from "../retrieval/queryClassifier.js";
 import { normalizeQueryText } from "../retrieval/queryNormalizer.js";
@@ -374,7 +375,19 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
       if (!selection) {
         return { ok: true, data: { available: false, reason: "No editor selection is active." } };
       }
-      return { ok: true, data: { available: true, ...selection } };
+      const analyzer = new CodebaseAnalyzer({
+        getRepository: deps.getRepository,
+        getRoots: deps.getRoots,
+        logger: deps.logger,
+      });
+      return {
+        ok: true,
+        data: {
+          available: true,
+          ...selection,
+          structuralAnalysis: analyzer.analyzeSelectedCode(selection),
+        },
+      };
     }
   );
 
@@ -431,6 +444,14 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
           resolutionStatus: "text_match",
         }));
 
+      const analyzer = new CodebaseAnalyzer({
+        getRepository: deps.getRepository,
+        getRoots: deps.getRoots,
+        logger: deps.logger,
+      });
+      const impact = analyzer.analyzeChangeImpact(args.symbolName, args.relativePath);
+      const trace = analyzer.traceFeature(args.symbolName);
+
       return {
         ok: true,
         data: {
@@ -438,6 +459,8 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
           confirmedRelationships: confirmedRefs.slice(0, 10),
           inferredOrAmbiguousRelationships: unresolvedRefs.slice(0, 8),
           textMatches: rgHits,
+          changeImpact: impact,
+          crossLayerTrace: trace,
         },
       };
     }
@@ -472,6 +495,11 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
           data: { error: `No indexed metadata recorded for "${resolved.relativePath}".` },
         };
       }
+      const analyzer = new CodebaseAnalyzer({
+        getRepository: deps.getRepository,
+        getRoots: deps.getRoots,
+        logger: deps.logger,
+      });
       return {
         ok: true,
         data: {
@@ -494,6 +522,17 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
             confidence: rel.confidence,
             line: rel.startLine,
           })),
+          architectureNodes: repo.getArchitectureNodesForFile(file.id).map((node) => ({
+            layer: node.layer,
+            framework: node.framework,
+            name: node.name,
+            routeMethod: node.routeMethod,
+            routePath: node.routePath,
+            tableOrEntity: node.tableOrEntity,
+            startLine: node.startLine,
+            endLine: node.endLine,
+          })),
+          dependencyGraph: analyzer.getDependencyGraph(file.relativePath, 2),
         },
       };
     }

@@ -195,7 +195,13 @@ export const javaAdapter: LanguageAdapter = {
           const objNode = node.childForFieldName("object");
           const targetName = getNameText(nameNode);
           const qualifierName =
-            objNode !== null && objNode.type === "identifier" ? getNameText(objNode) : null;
+            objNode !== null && objNode.type === "identifier"
+              ? getNameText(objNode)
+              : objNode !== null &&
+                  objNode.type === "field_access" &&
+                  objNode.childForFieldName("object")?.type === "this"
+                ? getNameText(objNode.childForFieldName("field"))
+                : null;
           if (targetName !== null) {
             references.push({
               sourceSymbolId: parentSymbolId,

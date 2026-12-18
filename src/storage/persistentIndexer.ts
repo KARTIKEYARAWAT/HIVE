@@ -8,10 +8,15 @@ import type { CodeSymbol, ParseResult } from "../parser/types.js";
 import { createFileFilter, normalizeFsPath, toPosixPath } from "../workspace/fileFilter.js";
 import { detectLanguage } from "../workspace/languageDetector.js";
 import type { WorkspaceFileRecord, WorkspaceRoot, WorkspaceWatchEvent } from "../workspace/types.js";
+import {
+  extractFileArchitectureNodes,
+  resolveWorkspaceArchitectureEdges,
+} from "./architectureExtractor.js";
 import { CrossFileResolver } from "./crossFileResolver.js";
 import type { HiveIndexRepository, ReplaceFileArtifactsInput } from "./hiveIndexRepository.js";
 import type {
   IncrementalIndexStats,
+  StoredArchitectureNodeRecord,
   StoredExportRecord,
   StoredImportRecord,
   StoredRelationshipRecord,
@@ -41,6 +46,7 @@ function buildArtifactsFromParseResult(options: {
   readonly contentHash: string;
   readonly parseResult: ParseResult;
   readonly indexedAt: string;
+  readonly sourceText?: string;
 }): ReplaceFileArtifactsInput {
   const {
     fileId,
@@ -53,6 +59,7 @@ function buildArtifactsFromParseResult(options: {
     contentHash,
     parseResult,
     indexedAt,
+    sourceText,
   } = options;
 
   const symbols: StoredSymbolRecord[] = [];
@@ -190,24 +197,36 @@ function buildArtifactsFromParseResult(options: {
     }
   }
 
+  const fileRecord = {
+    id: fileId,
+    workspaceId,
+    path: filePath,
+    relativePath,
+    language,
+    sizeBytes,
+    mtimeMs,
+    contentHash,
+    parserStatus: parseResult.status,
+    indexedAt,
+  };
+
+  const architectureNodes: readonly StoredArchitectureNodeRecord[] =
+    sourceText !== undefined
+      ? extractFileArchitectureNodes({
+          file: fileRecord,
+          sourceText,
+          symbols,
+        })
+      : [];
+
   return {
-    file: {
-      id: fileId,
-      workspaceId,
-      path: filePath,
-      relativePath,
-      language,
-      sizeBytes,
-      mtimeMs,
-      contentHash,
-      parserStatus: parseResult.status,
-      indexedAt,
-    },
+    file: fileRecord,
     symbols,
     imports,
     exports,
     references,
     relationships,
+    architectureNodes,
   };
 }
 
@@ -413,6 +432,7 @@ export class PersistentIndexer {
         contentHash,
         parseResult,
         indexedAt: now,
+        sourceText,
       });
 
       pendingBatch.push(artifacts);
@@ -432,6 +452,13 @@ export class PersistentIndexer {
 
     if (!this.shutdownRequested && !this.repository.isClosed() && changedFileIds.length > 0) {
       relationshipsStored += this.resolver.resolveFilesIncrementally(changedFileIds);
+    }
+    if (
+      !this.shutdownRequested &&
+      !this.repository.isClosed() &&
+      (changedFileIds.length > 0 || filesDeleted > 0)
+    ) {
+      this.rebuildArchitectureEdges();
     }
 
     const durationMs = Math.max(0, Date.now() - startMs);
@@ -637,6 +664,7 @@ export class PersistentIndexer {
         contentHash,
         parseResult,
         indexedAt: now,
+        sourceText,
       });
 
       if (oldPath !== undefined) {
@@ -656,6 +684,13 @@ export class PersistentIndexer {
 
     if (!this.shutdownRequested && !this.repository.isClosed() && changedFileIds.length > 0) {
       relationshipsStored += this.resolver.resolveFilesIncrementally(changedFileIds);
+    }
+    if (
+      !this.shutdownRequested &&
+      !this.repository.isClosed() &&
+      (changedFileIds.length > 0 || filesDeleted > 0)
+    ) {
+      this.rebuildArchitectureEdges();
     }
 
     const durationMs = Math.max(0, Date.now() - startMs);
@@ -694,6 +729,26 @@ export class PersistentIndexer {
       durationMs,
       errors,
     };
+  }
+
+  private rebuildArchitectureEdges(): void {
+    const files = this.repository.getAllFiles();
+    const symbols = this.repository.getAllSymbols();
+    const imports = this.repository.getAllImports();
+    const exports = this.repository.getAllExports();
+    const references = this.repository.getAllReferences();
+    const relationships = this.repository.getAllRelationships();
+    const nodes = this.repository.getAllArchitectureNodes();
+    const edges = resolveWorkspaceArchitectureEdges({
+      files,
+      symbols,
+      imports,
+      exports,
+      references,
+      relationships,
+      nodes,
+    });
+    this.repository.replaceArchitectureEdges(edges);
   }
 }
 

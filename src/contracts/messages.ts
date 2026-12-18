@@ -374,6 +374,112 @@ export interface MemorySnapshotPayload {
   readonly lastResumeResult: InvestigationResumeResult | null;
 }
 
+export interface CallHierarchyEntry {
+  readonly symbolName: string;
+  readonly symbolKind: string;
+  readonly relativePath: string;
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly certainty: "confirmed" | "probable" | "ambiguous";
+  readonly relationshipType: string;
+  readonly evidenceSnippet: string;
+}
+
+export interface CallHierarchyResult {
+  readonly targetSymbol: string;
+  readonly definitions: readonly CallHierarchyEntry[];
+  readonly incomingCallers: readonly CallHierarchyEntry[];
+  readonly outgoingCallees: readonly CallHierarchyEntry[];
+  readonly incompleteNotes: readonly string[];
+}
+
+export interface DependencyGraphEdge {
+  readonly sourcePath: string;
+  readonly targetPath: string | null;
+  readonly targetRootId?: string;
+  readonly targetRootName?: string;
+  readonly specifier: string;
+  readonly resolutionStatus: string;
+  readonly certainty: "confirmed" | "probable";
+  readonly line: number;
+  readonly depth: number;
+}
+
+export interface DependencyGraphResult {
+  readonly rootFile: string;
+  readonly outboundImports: readonly DependencyGraphEdge[];
+  readonly inboundDependents: readonly DependencyGraphEdge[];
+  readonly unresolvedSpecifiers: readonly string[];
+}
+
+export interface LayerTraceNodeSummary {
+  readonly layer: string;
+  readonly framework: string;
+  readonly name: string;
+  readonly sourceRef: NavigationSourceReference;
+  readonly evidenceSnippet: string;
+}
+
+export interface LayerTraceHop {
+  readonly stepIndex: number;
+  readonly fromLayer: string;
+  readonly toLayer: string;
+  readonly edgeKind: string;
+  readonly certainty: "confirmed" | "probable";
+  readonly confidence: number;
+  readonly reason: string;
+  readonly sourceRef: NavigationSourceReference;
+  readonly targetRef: NavigationSourceReference | null;
+  readonly evidenceSnippet: string;
+}
+
+export interface FeatureTraceResult {
+  readonly query: string;
+  readonly entryNodes: readonly LayerTraceNodeSummary[];
+  readonly hops: readonly LayerTraceHop[];
+  readonly warnings: readonly string[];
+}
+
+export interface ChangeImpactResult {
+  readonly targetSymbol: string;
+  readonly targetFiles: readonly string[];
+  readonly directCallers: readonly CallHierarchyEntry[];
+  readonly dependentModules: readonly DependencyGraphEdge[];
+  readonly relevantTests: readonly {
+    readonly testFile: string;
+    readonly reason: string;
+    readonly certainty: "confirmed" | "probable";
+    readonly sourceRef: NavigationSourceReference;
+  }[];
+  readonly affectedFeatures: readonly {
+    readonly layer: string;
+    readonly name: string;
+    readonly reason: string;
+    readonly certainty: "confirmed" | "probable";
+    readonly sourceRef: NavigationSourceReference;
+  }[];
+  readonly completenessStatus: "complete" | "partial_due_to_unresolved_refs";
+  readonly completenessNotes: readonly string[];
+}
+
+export interface SelectedCodeAnalysisResult {
+  readonly relativePath: string | null;
+  readonly startLine: number | null;
+  readonly endLine: number | null;
+  readonly enclosingSymbols: readonly CallHierarchyEntry[];
+  readonly callers: readonly CallHierarchyEntry[];
+  readonly callees: readonly CallHierarchyEntry[];
+  readonly architecturalRoles: readonly LayerTraceNodeSummary[];
+  readonly relevantTests: readonly {
+    readonly testFile: string;
+    readonly reason: string;
+    readonly sourceRef: NavigationSourceReference;
+  }[];
+  readonly notes: readonly string[];
+}
+
 export interface HiveSettings {
   readonly logLevel: LogLevel;
   readonly autoRefreshOnFocus: boolean;
@@ -757,6 +863,41 @@ export type WebviewToExtensionMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:traceFeature";
+      readonly payload: {
+        readonly query: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:callHierarchy";
+      readonly payload: {
+        readonly symbolName: string;
+        readonly relativePath?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:dependencyGraph";
+      readonly payload: {
+        readonly relativePath: string;
+        readonly maxDepth?: number;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:changeImpact";
+      readonly payload: {
+        readonly symbolName: string;
+        readonly relativePath?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:analyzeSelection";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:ping";
       readonly payload: {
         readonly nonce: string;
@@ -849,6 +990,31 @@ export type ExtensionToWebviewMessage =
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "memory:resumed";
       readonly payload: InvestigationResumeResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:traceResult";
+      readonly payload: FeatureTraceResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:callHierarchyResult";
+      readonly payload: CallHierarchyResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:dependencyGraphResult";
+      readonly payload: DependencyGraphResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:changeImpactResult";
+      readonly payload: ChangeImpactResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:selectionResult";
+      readonly payload: SelectedCodeAnalysisResult;
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -1898,6 +2064,114 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
         message: { protocolVersion: PROTOCOL_VERSION, type: "memory:runRetention" },
       };
 
+    case "analysis:traceFeature": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["query"] !== "string" || payload["query"].trim() === "") {
+        return { ok: false, reason: "analysis:traceFeature requires a non-empty string payload.query." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:traceFeature",
+          payload: { query: payload["query"].trim().slice(0, 500) },
+        },
+      };
+    }
+
+    case "analysis:callHierarchy": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["symbolName"] !== "string" ||
+        payload["symbolName"].trim() === ""
+      ) {
+        return {
+          ok: false,
+          reason: "analysis:callHierarchy requires a non-empty string payload.symbolName.",
+        };
+      }
+      const rel = payload["relativePath"];
+      if (rel !== undefined && (typeof rel !== "string" || !isSafeRelativeReferencePath(rel))) {
+        return { ok: false, reason: "analysis:callHierarchy payload.relativePath is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:callHierarchy",
+          payload: {
+            symbolName: payload["symbolName"].trim().slice(0, 200),
+            ...(typeof rel === "string" ? { relativePath: rel.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "analysis:dependencyGraph": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["relativePath"] !== "string" ||
+        !isSafeRelativeReferencePath(payload["relativePath"])
+      ) {
+        return {
+          ok: false,
+          reason: "analysis:dependencyGraph requires a safe relative payload.relativePath.",
+        };
+      }
+      const depth = payload["maxDepth"];
+      if (depth !== undefined && (typeof depth !== "number" || !Number.isInteger(depth) || depth < 1 || depth > 4)) {
+        return { ok: false, reason: "analysis:dependencyGraph payload.maxDepth must be 1..4." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:dependencyGraph",
+          payload: {
+            relativePath: payload["relativePath"].trim(),
+            ...(typeof depth === "number" ? { maxDepth: depth } : {}),
+          },
+        },
+      };
+    }
+
+    case "analysis:changeImpact": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["symbolName"] !== "string" ||
+        payload["symbolName"].trim() === ""
+      ) {
+        return {
+          ok: false,
+          reason: "analysis:changeImpact requires a non-empty string payload.symbolName.",
+        };
+      }
+      const rel = payload["relativePath"];
+      if (rel !== undefined && (typeof rel !== "string" || !isSafeRelativeReferencePath(rel))) {
+        return { ok: false, reason: "analysis:changeImpact payload.relativePath is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:changeImpact",
+          payload: {
+            symbolName: payload["symbolName"].trim().slice(0, 200),
+            ...(typeof rel === "string" ? { relativePath: rel.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "analysis:analyzeSelection":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "analysis:analyzeSelection" },
+      };
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -1944,6 +2218,11 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "voice:stopAudio" ||
     type === "memory:state" ||
     type === "memory:resumed" ||
+    type === "analysis:traceResult" ||
+    type === "analysis:callHierarchyResult" ||
+    type === "analysis:dependencyGraphResult" ||
+    type === "analysis:changeImpactResult" ||
+    type === "analysis:selectionResult" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

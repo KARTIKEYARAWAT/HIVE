@@ -4,9 +4,13 @@ import {
   isExtensionMessage,
   type AgentInvestigationState,
   type BridgeCommandId,
+  type CallHierarchyResult,
+  type ChangeImpactResult,
   type ConversationSessionSnapshot,
   type ConversationSummaryItem,
+  type DependencyGraphResult,
   type DiagnosticEvent,
+  type FeatureTraceResult,
   type HiveSettings,
   type HumourLevel,
   type InvestigationMode,
@@ -17,6 +21,7 @@ import {
   type PersonalityMode,
   type PlannedCapability,
   type RetrievalSearchResponse,
+  type SelectedCodeAnalysisResult,
   type VoiceSessionState,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
@@ -25,6 +30,7 @@ import { CapabilitiesList } from "./components/CapabilitiesList.js";
 import { ConversationCard } from "./components/ConversationCard.js";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
 import { Header, type ConnectionState } from "./components/Header.js";
+import { IntelligenceCard } from "./components/IntelligenceCard.js";
 import { MemoryCard } from "./components/MemoryCard.js";
 import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummaryCard.js";
 import { SearchCard } from "./components/SearchCard.js";
@@ -55,6 +61,13 @@ export function App(): JSX.Element {
   const [voiceFallbackNotice, setVoiceFallbackNotice] = useState<string | null>(null);
   const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshotPayload | null>(null);
   const [lastResumeResult, setLastResumeResult] = useState<InvestigationResumeResult | null>(null);
+  const [traceResult, setTraceResult] = useState<FeatureTraceResult | null>(null);
+  const [callHierarchyResult, setCallHierarchyResult] = useState<CallHierarchyResult | null>(null);
+  const [dependencyGraphResult, setDependencyGraphResult] =
+    useState<DependencyGraphResult | null>(null);
+  const [changeImpactResult, setChangeImpactResult] = useState<ChangeImpactResult | null>(null);
+  const [selectionAnalysisResult, setSelectionAnalysisResult] =
+    useState<SelectedCodeAnalysisResult | null>(null);
   const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
   const settingsRef = useRef<HiveSettings | null>(null);
   const voiceStateRef = useRef<VoiceSessionState | null>(null);
@@ -285,6 +298,26 @@ export function App(): JSX.Element {
 
         case "memory:resumed":
           setLastResumeResult(data.payload);
+          return;
+
+        case "analysis:traceResult":
+          setTraceResult(data.payload);
+          return;
+
+        case "analysis:callHierarchyResult":
+          setCallHierarchyResult(data.payload);
+          return;
+
+        case "analysis:dependencyGraphResult":
+          setDependencyGraphResult(data.payload);
+          return;
+
+        case "analysis:changeImpactResult":
+          setChangeImpactResult(data.payload);
+          return;
+
+        case "analysis:selectionResult":
+          setSelectionAnalysisResult(data.payload);
           return;
 
         case "diagnostics:pong": {
@@ -938,6 +971,48 @@ export function App(): JSX.Element {
     sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "memory:clearAll" });
   }, []);
 
+  const handleTraceFeature = useCallback((query: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:traceFeature",
+      payload: { query },
+    });
+  }, []);
+
+  const handleCallHierarchy = useCallback((symbolName: string, relativePath?: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:callHierarchy",
+      payload: {
+        symbolName,
+        ...(relativePath !== undefined ? { relativePath } : {}),
+      },
+    });
+  }, []);
+
+  const handleDependencyGraph = useCallback((relativePath: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:dependencyGraph",
+      payload: { relativePath, maxDepth: 2 },
+    });
+  }, []);
+
+  const handleChangeImpact = useCallback((symbolName: string, relativePath?: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:changeImpact",
+      payload: {
+        symbolName,
+        ...(relativePath !== undefined ? { relativePath } : {}),
+      },
+    });
+  }, []);
+
+  const handleAnalyzeSelection = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "analysis:analyzeSelection" });
+  }, []);
+
   return (
     <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
       <Header connectionState={connectionState} version={status?.extensionVersion} />
@@ -964,6 +1039,20 @@ export function App(): JSX.Element {
         isSearching={isSearching}
         navigationOutcome={navigationOutcome}
         onSearch={handleSearch}
+        onNavigate={handleNavigate}
+      />
+
+      <IntelligenceCard
+        traceResult={traceResult}
+        callHierarchyResult={callHierarchyResult}
+        dependencyGraphResult={dependencyGraphResult}
+        changeImpactResult={changeImpactResult}
+        selectionResult={selectionAnalysisResult}
+        onTraceFeature={handleTraceFeature}
+        onCallHierarchy={handleCallHierarchy}
+        onDependencyGraph={handleDependencyGraph}
+        onChangeImpact={handleChangeImpact}
+        onAnalyzeSelection={handleAnalyzeSelection}
         onNavigate={handleNavigate}
       />
 

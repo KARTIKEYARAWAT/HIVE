@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–08 and **Phase 09 (Memory & Investigation Continuity)** are implemented and verified with automated unit, storage/migration, continuity/revalidation, audio/VAD, contract, security, conversation/personality, voice, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending.
+> **Current Stage:** Phases 00–09 and **Phase 10 (Advanced Codebase Intelligence)** are implemented and verified with automated unit, storage/migration, cross-layer architecture/impact, retrieval ablation, continuity/revalidation, audio/VAD, contract, security, conversation/personality, voice, sidecar lifecycle, UI, benchmark, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending.
 
 ---
 
@@ -15,9 +15,9 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ VS Code Extension Host (src/extension.ts, src/extension/)                  │
-│  • Activation, 15 commands (searchCode, navigateToSymbol, investigate,     │
-│    newConversation, switchPersonality, toggleVoiceCapture, stopVoice,      │
-│    resumeInvestigation, clearMemoryHistory, ...)                           │
+│  • Activation, 17 commands (searchCode, navigateToSymbol, investigate,     │
+│    traceFeature, analyzeImpact, newConversation, switchPersonality,        │
+│    toggleVoiceCapture, stopVoice, resumeInvestigation, clearMemoryHistory) │
 │  • OutputChannel logging, FileSystemWatcher, settings & editor adapters    │
 │  • HiveViewProvider (CSP-hardened WebviewViewProvider)                     │
 │  • NavigationService (src/extension/navigationService.ts) ──► VS Code Editor
@@ -26,19 +26,22 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
                 │ Typed Bridge                      │ Host-Owned Engine:
                 │ (src/contracts/messages.ts:       │  • Core, Config, Logging
                 │  retrieval:*, navigation:*,       │  • Workspace Scanner (src/workspace/)
-                │  agent:*, conversation:*,         │  • Tree-sitter WASM (src/parser/)
-                │  voice:*, memory:*)               │  • SQLite v5 + FTS5 (src/storage/)
-                ▼                                   │  • Hybrid Retrieval (src/retrieval/)
-┌───────────────────────────────────┐               │  • Unified ConversationManager &
-│ React Webview UI (src/webview/)   │               │    PersonalityEngine (src/conversation/)
-│  • WorkspaceCard & ScanSummaryCard│               │  • VoiceManager & Moonshine WASM STT/│
-│  • SearchCard (clickable evidence)│               │    Local TTS (src/voice/, dist/voice/)
-│  • ConversationCard & VoiceControls               │  • InvestigationMemoryManager &
-│    (mic, VAD, playback, devices)  │               │    Stale Revalidation (src/memory/)
-│  • AgentCard (modes, trace, abort)│               │  • InvestigationCoordinator &
-│  • MemoryCard (resume, notes, etc)│               │    9 Narrow HIVE Tools (src/agent/)
-│  • Diagnostics & Capabilities     │               └───────────────┬────────┘
-└───────────────────────────────────┘                               │ NDJSON Stdio RPC
+                │  analysis:*, agent:*,             │  • Tree-sitter WASM (src/parser/)
+                │  conversation:*, voice:*, memory:*) │  • SQLite v6 + FTS5 + Architecture Graph
+                ▼                                   │    (src/storage/, architectureExtractor.ts)
+┌───────────────────────────────────┐               │  • CodebaseAnalyzer (src/analysis/)
+│ React Webview UI (src/webview/)   │               │  • Hybrid Retrieval & Optional Semantic
+│  • WorkspaceCard & ScanSummaryCard│               │    Reranker (src/retrieval/)
+│  • SearchCard (clickable evidence)│               │  • Unified ConversationManager &
+│  • IntelligenceCard (layers,      │               │    PersonalityEngine (src/conversation/)
+│    calls, impact, imports, sel.)  │               │  • VoiceManager & Moonshine WASM STT/
+│  • ConversationCard & VoiceControls│              │    Local TTS (src/voice/, dist/voice/)
+│    (mic, VAD, playback, devices)  │               │  • InvestigationMemoryManager &
+│  • AgentCard (modes, trace, abort)│               │    Stale Revalidation (src/memory/)
+│  • MemoryCard (resume, notes, etc)│               │  • InvestigationCoordinator &
+│  • Diagnostics & Capabilities     │               │    9 Narrow HIVE Tools (src/agent/)
+└───────────────────────────────────┘               └───────────────┬────────┘
+                                                                    │ NDJSON Stdio RPC
                                                                     ▼
                                                     ┌────────────────────────┐
                                                     │ Isolated ADK Sidecar   │
@@ -67,7 +70,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 
 4. **SQLite Persistent Index & Cross-File Resolution (`src/storage/`)**
    - File-backed WASM SQLite (`node-sqlite3-wasm` with `ENABLE_FTS5`) stored in VS Code's per-workspace `context.storageUri` (`hive-index.sqlite`).
-   - Versioned schema (`v1 -> v5` via sequential transactional migrations: `v1–v3` code index, FTS5, and relationship target preservation; `v4` unified conversation and message tables; `v5` investigation memory, source hashes, tool run summaries, project summaries, approved user notes, and separated external research) with pre-migration backups, corruption quarantine/recovery, write serialization, `ON DELETE SET NULL` preservation on external relationship targets, and graceful shutdown interruption handling.
+   - Versioned schema (`v1 -> v6` via sequential transactional migrations: `v1–v3` code index, FTS5, and relationship target preservation; `v4` unified conversation and message tables; `v5` investigation memory, source hashes, tool run summaries, project summaries, approved user notes, and separated external research; `v6` cross-layer `architecture_nodes` and `architecture_edges`) with pre-migration backups, corruption quarantine/recovery, write serialization, `ON DELETE SET NULL` preservation on external relationship targets, and graceful shutdown interruption handling.
    - Incremental SHA-256 content-hash indexing to skip unchanged files across restarts, clean up deleted files, and reconcile renames.
    - Conservative `CrossFileResolver` resolving relative/index/`tsconfig.json` alias/ESM `.js`->`.ts`/Python/Java imports, barrel re-exports, inheritance, and qualified/direct calls into `confirmed`, `ambiguous`, and `unresolved` relationship edges.
 
@@ -103,6 +106,11 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
     - **Resumption & Live Source Revalidation (`InvestigationMemoryManager`)**: Loads stored goal, progress, completed steps, tool execution summaries, SHA-256 baseline file hashes, and workspace `index_version`; validates active workspace identity and re-checks disk file hashes + indexed symbols on every resume (`valid`, `moved`, `modified_hash`, `missing_file`, `workspace_mismatch`), surfacing explicit clarification prompts instead of reusing stale evidence.
     - **Agent Recall, Privacy Controls & Optional Research**: Connects `retrievePreviousInvestigation` to live revalidated lookup, provides inspection, individual deletion, full clear, and configurable retention pruning (`hive.memory.*`), and isolates an optional `ExternalResearchProvider` abstraction (`allowExternalResearch: false` by default) preserving source title, URL, retrieved date, and publication date.
 
+11. **Advanced Codebase Intelligence (`src/analysis/`, `src/storage/architectureExtractor.ts`, `src/retrieval/semanticReranker.ts`, `src/webview/components/IntelligenceCard.tsx`)**
+    - **SQLite Schema v6 Cross-Layer Architecture Graph (`architectureExtractor.ts`)**: Extracts UI events/HTTP calls (`fetch`/`axios`/client methods), Express routes and router mount prefixes, Prisma/TypeORM/raw SQL queries, Java Spring Boot endpoints/services/repositories/entities/`@Query`/JDBC SQL/DI annotations, and test-suite references into `architecture_nodes` and `architecture_edges` labeled explicitly as `"confirmed"` or `"probable"`. Python keeps initial structural parsing without overclaiming framework tracing.
+    - **Deterministic Intelligence (`CodebaseAnalyzer`)**: Computes call hierarchy (callers & callees), bounded import/dependency graphs, frontend-to-backend-to-database cross-layer feature traces, change impact analysis (direct references, dependent modules, affected features, discoverable tests, explicit `completenessNotes`), and selected-code understanding with clickable editor evidence and ADK tool enrichment (`getSelectedCode`, `findUsages`, `retrieveImports`).
+    - **Retrieval Ablation, Local Embeddings & Optional Reranking (`semanticReranker.ts`)**: Evaluates 7 retrieval strategies (`ripgrep`, `fts5`, `structural`, `hybrid`, `hybrid_embeddings`, `hybrid_rerank`, `hybrid_embeddings_rerank`) with in-memory 256-dim `LocalHashedSubwordEmbedder` and optional `OllamaEmbeddingAdapter` (zero vector DB); deterministic `hybrid` remains default based on measured External OSS ablations (`nDCG@5=0.988`).
+
 ---
 
 ## Available VS Code Commands & Settings
@@ -113,6 +121,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 - `HIVE: Cancel Workspace Scan` (`hive.cancelScan`) — Cancels an active scan.
 - `HIVE: Search Codebase` (`hive.searchCode`) — Prompts for a query, runs hybrid retrieval, prints cited evidence to the HIVE Output Channel, and opens a QuickPick to navigate directly to a match.
 - `HIVE: Go to Indexed Symbol` (`hive.navigateToSymbol`) — Resolves an indexed workspace symbol (with ambiguity chooser when multiple matches exist) and jumps to its exact range in the editor.
+- `HIVE: Trace Feature Across Layers` (`hive.traceFeature`) — Prompts for a route, symbol, or endpoint query and runs cross-layer architectural tracing across UI, API/controller, service, repository, and database layers.
+- `HIVE: Analyze Change Impact` (`hive.analyzeImpact`) — Prompts for a symbol or target file and reports direct callers, dependent modules, affected features, discoverable tests, and static completeness caveats.
 - `HIVE: Investigate Across Layers` (`hive.investigate`) — Prompts for a question/layer trace, runs `InvestigationCoordinator` with progress and cancellation support, and logs results to the HIVE Output Channel.
 - `HIVE: New Conversation` (`hive.newConversation`) — Starts a fresh persistent HIVE companion conversation session and opens the sidebar view.
 - `HIVE: Switch Personality Mode` (`hive.switchPersonality`) — Lets you pick a personality mode and humour intensity via QuickPick.
@@ -216,6 +226,7 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 22. Verify **Companion Chat** (`ConversationCard`), `HIVE: New Conversation`, and `HIVE: Switch Personality Mode`: verify active editor file/symbol/selection focus updates, ask deictic follow-ups across turns, switch between all 5 personality modes and humour levels, verify humour suppression on a security/outage prompt, click response citations, confirm mid-turn **Cancel** works, and reload the window to verify session history restores from SQLite.
 23. Verify **Local Voice Controls** (`VoiceControls`, `hive.toggleVoiceCapture`, `hive.stopVoice`): verify microphone device listing, fallback to host microphone when VS Code Webview blocks `getUserMedia`, live partial/editable transcription confirmation, unified `You (Voice)` turn entering `ConversationCard` with personality/editor context, spoken audio playback + output device selection, **Stop** / barge-in interruption, and panel backgrounding cancellation.
 24. Verify **Investigation Memory** (`MemoryCard`, `hive.resumeInvestigation`, `hive.clearMemoryHistory`): run an investigation, reload window, resume from **MemoryCard** (or Command Palette), modify one cited source file on disk and confirm `MODIFIED` + clarification warning triggers instead of blindly reusing stale lines, save an approved note + project summary, and confirm retention/deletion updates persist across reloads.
+25. Verify **Codebase Intelligence** (`IntelligenceCard`, `hive.traceFeature`, `hive.analyzeImpact`): trace a route/controller/service/repository chain, inspect call hierarchy and bounded import graph, run change impact on a symbol/file and inspect test candidates + static completeness caveats, and test **Analyze Selection** with code highlighted in an active editor.
 
 ---
 
@@ -241,7 +252,8 @@ HIVE separates **deterministic retrieval benchmarks**, **scripted mock agent tes
 2. **Controlled Multi-Project Fixture Benchmark** (`tests/fixtures/independent-benchmark/benchmark-v1.json`, `tests/retrieval/independentBenchmark.test.ts` — 30 queries across hand-authored TypeScript/React and Java/Spring Boot fixtures; **not** independent external repositories).
 3. **Real External Repository Benchmark** (`tests/fixtures/external-repos/PROVENANCE.json`, `tests/retrieval/externalRepoBenchmark.test.ts` — 33 offline queries across pinned open-source slices from `pmndrs/zustand` @ `e76346b36c1e29e4de747996748fda3b22cda6d9` [MIT] and `spring-projects/spring-petclinic` @ `1a87d2987d2cb7bd4247859db286b068cad1c40c` [Apache-2.0]).
 4. **HIVE Own-Source Benchmark** (`tests/retrieval/realRepoEvaluation.test.ts` — 26 multi-layer queries across HIVE's `src/` files).
-5. **Phase 06 Flagship Trace Evaluations** (`tests/agent/flagshipWorkflowAndBenchmark.test.ts`):
+5. **Phase 10 Retrieval Strategy Comparison** (`tests/retrieval/phase10RetrievalComparison.test.ts` — compares `ripgrep`, `fts5`, `structural`, `hybrid`, `hybrid_embeddings`, `hybrid_rerank`, and `hybrid_embeddings_rerank` across the Controlled TS/React + Java/Spring fixture and pinned External OSS slices with zero external vector DB).
+6. **Phase 06 Flagship Trace Evaluations** (`tests/agent/flagshipWorkflowAndBenchmark.test.ts`):
    - **Scripted Mock Evaluation**: exercises `DirectModelRuntimeAdapter` vs `AdkSidecarRuntimeAdapter` (`dist/adk-sidecar.mjs`) across a 6-file React -> API -> Route -> Controller -> Service -> Repository fixture using deterministic mock turns (`Direct: 454ms / 5 tools`; `ADK Sidecar: 509ms / 5 tools`; `0` failed tools).
    - **Live Local Ollama Evaluation**: runs against local `qwen2.5-coder:3b` when Ollama is reachable (`http://127.0.0.1:11434`), and **skips cleanly** on CI runners or machines without Ollama (`Direct Ollama: 5135ms / 4 tools / 7 evidence`; `ADK Sidecar + Ollama: 2217ms / 3 tools / 5 evidence`).
 
@@ -260,7 +272,8 @@ Metric definitions:
 
 - **SQLite Journal Mode (`DELETE`)**: `node-sqlite3-wasm` uses a Node file-descriptor VFS without `-shm` shared-memory `mmap` support, so `PRAGMA journal_mode = WAL` falls back to `delete` journal mode. Multi-connection safety relies on `busy_timeout`, draining prepared statement reads cleanly, and serialized write transactions.
 - **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` declares all 12 platform binaries as `optionalDependencies`; `npm ci` installs **only** the build host's matching OS/CPU binary. Consequently, `--target=<platform>-<arch>` fails fast unless the target `@vscode/ripgrep-<platform>-<arch>` package is already staged; cross-OS `.vsix` releases must be built on native runners per platform (`win32-x64`, `linux-x64`, `darwin-arm64`, etc.). Windows ARM64 and Linux ARM64 remain unverified.
-- **Cross-File Semantic Scope**: Cross-file resolution is syntax-driven (static imports, re-exports, inheritance, and direct/namespace/class-static calls). Dynamic runtime dispatch, CommonJS `require(...)`, instance property type inference, and full compiler type-checking are not inferred as confirmed edges (`unresolved` or `ambiguous` is recorded instead); deeper semantic resolution belongs to future VS Code LSP integration.
+- **Cross-File & Architectural Analysis Scope**: Cross-file and cross-layer extraction focuses on JavaScript/TypeScript (React UI events, `fetch`/`axios`, Express routes/mounts, Prisma/TypeORM/raw SQL, DI fields/constructors) and Java Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`..`@PatchMapping`, `@Service`, `@Component`, `@Repository`/`JpaRepository`, `@Entity`/`@Table`, `@Query`/JDBC SQL, DI bindings); Python keeps initial structural parsing without framework routing/ORM tracing. Dynamic runtime dispatch, reflection, external microservices, and non-indexed runtime templates are not inferred as confirmed edges (`probable` / `ambiguous` / `unresolved` + explicit `completenessNotes` are reported instead); deeper semantic resolution belongs to future VS Code LSP integration.
+- **SQLite Schema & Retrieval Options**: `SQLite` is now versioned `v1 -> v6` (adding `architecture_nodes` and `architecture_edges` in `v6`). Retrieval keeps deterministic `hybrid` as default because measured External OSS ablations showed opt-in `hybrid_embeddings` (`nDCG@5=0.973`) and `hybrid_rerank` (`nDCG@5=0.981`) did not exceed `hybrid` (`nDCG@5=0.988`); zero external vector database is included.
 - **Phase 06–09 Agent, Conversation & Memory Scope**: Phase 07 conversation/session persistence (`SqliteConversationStore`, schema v4) and Phase 09 investigation continuity (`SqliteMemoryStore`, schema v5, wiring `retrievePreviousInvestigation` to live workspace/SHA-256/index-version revalidation) are implemented; optional external web research (`hive.memory.allowExternalResearch`) defaults to `false` so local coding never requires internet access. `hive.llm.endpoint` enforces loopback-only URLs (`127.0.0.1`, `localhost`, `::1`) unless `hive.llm.allowRemoteEndpoint` is explicitly enabled. Small local Ollama models (`qwen2.5-coder:3b`) vary across hardware and occasionally emit text-JSON/NDJSON or schema-wrapped tool calls (mitigated by `tryExtractTextToolCalls` and budget termination).
 - **Phase 08 Local Voice Constraints**: VS Code Webviews enforce Chromium `Permissions-Policy: microphone=()` and lack `crossOriginIsolated` headers (`SharedArrayBuffer`), so `@moonshine-ai/moonshine-wasm` (`v0.1.6`) executes inside the Node Extension Host while `WebviewAudioEngine` falls back cleanly in `auto` mode to `HostAudioCaptureService` (zero-dependency `winmm.dll` WinMM capture on Windows; `rec`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux). Moonshine `0.1.6` bundled Piper WASM currently throws `voices_dir is not a directory: /en_us/piper-voices` when loaded from memory, and CPU WASM Kokoro neural TTS takes ~4.4–13.2s per utterance; consequently, fast offline OS speech synthesis (`os` — ~503ms cold / ~20ms warm WAV on Windows `System.Speech`, `/usr/bin/say` on macOS, or `pico2wave`/`espeak-ng`/`espeak` on Linux) is the default `<2s` engine, with `moonshine_kokoro` selectable in settings. On Linux hosts without an installed ALSA/PulseAudio recorder or speech CLI, microphone fallback / OS TTS reports an explicit missing-tool diagnostic.
 - **Automated Mocks vs Live VS Code Desktop Verification**: Vitest tests (`tests/mocks/vscode.ts`) and `npm run verify:bundle` validate against a mocked VS Code API host; the interactive Electron Extension Development Host checklist above must still be verified manually inside Desktop VS Code (`F5`).
@@ -279,3 +292,4 @@ Metric definitions:
 - **Phase 07 — Unified Conversation & Personality** (Implemented; unified `ConversationManager`, SQLite v4 session persistence, 5 personality modes, bounded contextual humour, `ConversationCard`, and automated tests; live VS Code `F5` Electron walkthrough pending)
 - **Phase 08 — Local Voice Interaction** (Implemented; `@moonshine-ai/moonshine-wasm@0.1.6` MIT STT + MIT G2P/Kokoro + fast offline OS WAV TTS, VAD + push-to-talk, editable transcript confirmation, host capture fallback, output device routing, barge-in interruption, and unified `ConversationManager` integration; live VS Code `F5` Electron audio walkthrough pending)
 - **Phase 09 — Memory & Investigation Continuity** (Implemented; SQLite v5 investigation memory, workspace/SHA-256/index-version stale validation, live `retrievePreviousInvestigation` recall, approved notes, project summaries, retention pruning, optional external research provider abstraction, and `MemoryCard`; live VS Code `F5` walkthrough pending)
+- **Phase 10 — Advanced Codebase Intelligence** (Implemented; SQLite v6 `architecture_nodes`/`architecture_edges`, JS/TS React/Express/SQL-ORM & Java Spring Boot cross-layer tracing, `CodebaseAnalyzer` call hierarchy/import graph/change impact/selection analysis, opt-in local embeddings & semantic reranking with 7-strategy comparison benchmarks, `IntelligenceCard`, `hive.traceFeature`, and `hive.analyzeImpact`; live VS Code `F5` walkthrough pending)

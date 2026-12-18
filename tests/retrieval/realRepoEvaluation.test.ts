@@ -198,7 +198,7 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
   },
   {
     id: "r25",
-    query: "PostgreSQL pgvector cosine similarity table",
+    query: "ClickHouseDistributedMergeTree",
     category: "negative",
     expectedPaths: [],
   },

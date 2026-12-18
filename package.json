@@ -97,6 +97,14 @@
       {
         "command": "hive.clearMemoryHistory",
         "title": "HIVE: Clear Investigation Memory History"
+      },
+      {
+        "command": "hive.traceFeature",
+        "title": "HIVE: Trace Feature Across Layers"
+      },
+      {
+        "command": "hive.analyzeImpact",
+        "title": "HIVE: Analyze Symbol Change Impact"
       }
     ],
     "configuration": {

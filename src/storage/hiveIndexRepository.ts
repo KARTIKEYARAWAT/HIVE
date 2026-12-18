@@ -9,8 +9,14 @@ import type {
 } from "../parser/types.js";
 import type { ManagedSqliteConnection } from "./sqliteDatabase.js";
 import type {
+  ArchitectureCertainty,
+  ArchitectureEdgeKind,
+  ArchitectureFramework,
+  ArchitectureLayer,
   RelationshipType,
   ResolutionStatus,
+  StoredArchitectureEdgeRecord,
+  StoredArchitectureNodeRecord,
   StoredExportRecord,
   StoredFileRecord,
   StoredImportRecord,
@@ -27,6 +33,7 @@ export interface ReplaceFileArtifactsInput {
   readonly exports: readonly StoredExportRecord[];
   readonly references: readonly StoredSymbolReferenceRecord[];
   readonly relationships: readonly StoredRelationshipRecord[];
+  readonly architectureNodes?: readonly StoredArchitectureNodeRecord[];
 }
 
 export interface RepositoryCounts {
@@ -61,12 +68,15 @@ export class HiveIndexRepository {
     readonly deleteReferencesForFile: Statement;
     readonly deleteRelationshipsForFile: Statement;
     readonly deleteCrossFileRelationshipsForFile: Statement;
+    readonly deleteArchitectureNodesForFile: Statement;
     readonly insertSymbol: Statement;
     readonly insertFts: Statement;
     readonly insertImport: Statement;
     readonly insertExport: Statement;
     readonly insertReference: Statement;
     readonly insertRelationship: Statement;
+    readonly insertArchitectureNode: Statement;
+    readonly insertArchitectureEdge: Statement;
     readonly upsertMetadata: Statement;
     readonly getMetadata: Statement;
   };
@@ -138,6 +148,7 @@ export class HiveIndexRepository {
       deleteCrossFileRelationshipsForFile: db.prepare(
         "DELETE FROM relationships WHERE file_id = ? AND relationship_type != 'contains'"
       ),
+      deleteArchitectureNodesForFile: db.prepare("DELETE FROM architecture_nodes WHERE file_id = ?"),
       insertSymbol: db.prepare(`
         INSERT INTO symbols (
           id, file_id, workspace_id, name, kind,
@@ -177,6 +188,22 @@ export class HiveIndexRepository {
           target_name, relationship_type, resolution_status, confidence, start_line, start_column
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertArchitectureNode: db.prepare(`
+        INSERT INTO architecture_nodes (
+          id, file_id, workspace_id, symbol_id, layer, framework, name,
+          route_method, route_path, table_or_entity, metadata_json,
+          start_line, end_line, evidence_snippet
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertArchitectureEdge: db.prepare(`
+        INSERT INTO architecture_edges (
+          id, workspace_id, source_file_id, source_node_id, source_symbol_id,
+          target_file_id, target_node_id, target_symbol_id, edge_kind,
+          certainty, confidence, reason, evidence_line, evidence_snippet
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       upsertMetadata: db.prepare(`
         INSERT INTO indexing_metadata (key, value, updated_at)
@@ -506,6 +533,166 @@ export class HiveIndexRepository {
       .map(mapRelationshipRow);
   }
 
+  getAllSymbols(): readonly StoredSymbolRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, name, kind, start_line, start_column,
+                end_line, end_column, parent_symbol_id, language, signature, parser_status
+         FROM symbols`
+      )
+      .map(mapSymbolRow);
+  }
+
+  getAllImports(): readonly StoredImportRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, specifier, imported_name, local_name, import_kind,
+                raw_statement, start_line, start_column, end_line, end_column
+         FROM imports`
+      )
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        specifier: String(row["specifier"]),
+        importedName: typeof row["imported_name"] === "string" ? row["imported_name"] : null,
+        localName: typeof row["local_name"] === "string" ? row["local_name"] : null,
+        importKind:
+          typeof row["import_kind"] === "string" ? (row["import_kind"] as ImportKind) : null,
+        rawStatement: String(row["raw_statement"]),
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+        endLine: Number(row["end_line"]),
+        endColumn: Number(row["end_column"]),
+      }));
+  }
+
+  getAllExports(): readonly StoredExportRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, name, local_name, export_kind, source_specifier,
+                raw_statement, start_line, start_column, end_line, end_column
+         FROM exports`
+      )
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        name: String(row["name"]),
+        localName: typeof row["local_name"] === "string" ? row["local_name"] : null,
+        exportKind:
+          typeof row["export_kind"] === "string" ? (row["export_kind"] as ExportKind) : null,
+        sourceSpecifier:
+          typeof row["source_specifier"] === "string" ? row["source_specifier"] : null,
+        rawStatement: String(row["raw_statement"]),
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+        endLine: Number(row["end_line"]),
+        endColumn: Number(row["end_column"]),
+      }));
+  }
+
+  getAllReferences(): readonly StoredSymbolReferenceRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, source_symbol_id, target_name, qualifier_name,
+                reference_kind, start_line, start_column
+         FROM symbol_references`
+      )
+      .map((row) => ({
+        id: String(row["id"]),
+        fileId: String(row["file_id"]),
+        workspaceId: String(row["workspace_id"]),
+        sourceSymbolId:
+          typeof row["source_symbol_id"] === "string" ? row["source_symbol_id"] : null,
+        targetName: String(row["target_name"]),
+        qualifierName: typeof row["qualifier_name"] === "string" ? row["qualifier_name"] : null,
+        referenceKind: String(row["reference_kind"]) as ReferenceKind,
+        startLine: Number(row["start_line"]),
+        startColumn: Number(row["start_column"]),
+      }));
+  }
+
+  getAllRelationships(): readonly StoredRelationshipRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, source_symbol_id, target_symbol_id, target_file_id,
+                target_name, relationship_type, resolution_status, confidence, start_line, start_column
+         FROM relationships`
+      )
+      .map(mapRelationshipRow);
+  }
+
+  getAllArchitectureNodes(): readonly StoredArchitectureNodeRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, symbol_id, layer, framework, name,
+                route_method, route_path, table_or_entity, metadata_json,
+                start_line, end_line, evidence_snippet
+         FROM architecture_nodes
+         ORDER BY file_id ASC, start_line ASC`
+      )
+      .map(mapArchitectureNodeRow);
+  }
+
+  getArchitectureNodesForFile(fileId: string): readonly StoredArchitectureNodeRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, file_id, workspace_id, symbol_id, layer, framework, name,
+                route_method, route_path, table_or_entity, metadata_json,
+                start_line, end_line, evidence_snippet
+         FROM architecture_nodes
+         WHERE file_id = ?
+         ORDER BY start_line ASC`,
+        [fileId]
+      )
+      .map(mapArchitectureNodeRow);
+  }
+
+  getAllArchitectureEdges(): readonly StoredArchitectureEdgeRecord[] {
+    const db = this.connection.getDatabase();
+    return db
+      .all(
+        `SELECT id, workspace_id, source_file_id, source_node_id, source_symbol_id,
+                target_file_id, target_node_id, target_symbol_id, edge_kind,
+                certainty, confidence, reason, evidence_line, evidence_snippet
+         FROM architecture_edges
+         ORDER BY confidence DESC, evidence_line ASC`
+      )
+      .map(mapArchitectureEdgeRow);
+  }
+
+  replaceArchitectureEdges(edges: readonly StoredArchitectureEdgeRecord[]): void {
+    this.connection.runInTransaction((db) => {
+      db.run("DELETE FROM architecture_edges");
+      for (const edge of edges) {
+        this.stmts.insertArchitectureEdge.run([
+          edge.id,
+          edge.workspaceId,
+          edge.sourceFileId,
+          edge.sourceNodeId,
+          edge.sourceSymbolId,
+          edge.targetFileId,
+          edge.targetNodeId,
+          edge.targetSymbolId,
+          edge.edgeKind,
+          edge.certainty,
+          edge.confidence,
+          edge.reason,
+          edge.evidenceLine,
+          edge.evidenceSnippet,
+        ]);
+      }
+    });
+  }
+
   getFilesTargetingFileOrUnresolved(targetFileIds: readonly string[]): readonly string[] {
     const db = this.connection.getDatabase();
     const affected = new Set<string>();
@@ -609,6 +796,7 @@ export class HiveIndexRepository {
     ]);
 
     this.stmts.deleteFtsForFile.run([effectiveFileId]);
+    this.stmts.deleteArchitectureNodesForFile.run([effectiveFileId]);
     this.stmts.deleteRelationshipsForFile.run([effectiveFileId]);
     this.stmts.deleteReferencesForFile.run([effectiveFileId]);
     this.stmts.deleteSymbolsForFile.run([effectiveFileId]);
@@ -704,6 +892,25 @@ export class HiveIndexRepository {
         rel.startColumn,
       ]);
     }
+
+    for (const archNode of input.architectureNodes ?? []) {
+      this.stmts.insertArchitectureNode.run([
+        archNode.id,
+        effectiveFileId,
+        archNode.workspaceId,
+        archNode.symbolId,
+        archNode.layer,
+        archNode.framework,
+        archNode.name,
+        archNode.routeMethod,
+        archNode.routePath,
+        archNode.tableOrEntity,
+        archNode.metadataJson,
+        archNode.startLine,
+        archNode.endLine,
+        archNode.evidenceSnippet,
+      ]);
+    }
   }
 }
 
@@ -764,5 +971,43 @@ function mapRelationshipRow(row: Record<string, unknown>): StoredRelationshipRec
     confidence: Number(row["confidence"] ?? 1.0),
     startLine: typeof row["start_line"] === "number" ? row["start_line"] : null,
     startColumn: typeof row["start_column"] === "number" ? row["start_column"] : null,
+  };
+}
+
+function mapArchitectureNodeRow(row: Record<string, unknown>): StoredArchitectureNodeRecord {
+  return {
+    id: String(row["id"] ?? ""),
+    fileId: String(row["file_id"] ?? ""),
+    workspaceId: String(row["workspace_id"] ?? ""),
+    symbolId: typeof row["symbol_id"] === "string" ? row["symbol_id"] : null,
+    layer: String(row["layer"] ?? "module") as ArchitectureLayer,
+    framework: String(row["framework"] ?? "generic") as ArchitectureFramework,
+    name: String(row["name"] ?? ""),
+    routeMethod: typeof row["route_method"] === "string" ? row["route_method"] : null,
+    routePath: typeof row["route_path"] === "string" ? row["route_path"] : null,
+    tableOrEntity: typeof row["table_or_entity"] === "string" ? row["table_or_entity"] : null,
+    metadataJson: String(row["metadata_json"] ?? "{}"),
+    startLine: Number(row["start_line"] ?? 1),
+    endLine: Number(row["end_line"] ?? 1),
+    evidenceSnippet: String(row["evidence_snippet"] ?? ""),
+  };
+}
+
+function mapArchitectureEdgeRow(row: Record<string, unknown>): StoredArchitectureEdgeRecord {
+  return {
+    id: String(row["id"] ?? ""),
+    workspaceId: String(row["workspace_id"] ?? ""),
+    sourceFileId: String(row["source_file_id"] ?? ""),
+    sourceNodeId: typeof row["source_node_id"] === "string" ? row["source_node_id"] : null,
+    sourceSymbolId: typeof row["source_symbol_id"] === "string" ? row["source_symbol_id"] : null,
+    targetFileId: typeof row["target_file_id"] === "string" ? row["target_file_id"] : null,
+    targetNodeId: typeof row["target_node_id"] === "string" ? row["target_node_id"] : null,
+    targetSymbolId: typeof row["target_symbol_id"] === "string" ? row["target_symbol_id"] : null,
+    edgeKind: String(row["edge_kind"] ?? "controller_to_service") as ArchitectureEdgeKind,
+    certainty: String(row["certainty"] ?? "probable") as ArchitectureCertainty,
+    confidence: Number(row["confidence"] ?? 0.5),
+    reason: String(row["reason"] ?? ""),
+    evidenceLine: Number(row["evidence_line"] ?? 1),
+    evidenceSnippet: String(row["evidence_snippet"] ?? ""),
   };
 }

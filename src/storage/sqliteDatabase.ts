@@ -50,6 +50,8 @@ const REQUIRED_TABLES = [
   "investigation_tool_runs",
   "memory_notes",
   "investigation_research",
+  "architecture_nodes",
+  "architecture_edges",
 ] as const;
 
 function configurePragmas(db: Database, busyTimeoutMs: number): DatabasePragmasReport {

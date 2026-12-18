@@ -4,11 +4,15 @@ import {
   type AgentInvestigationState,
   type AgentRuntimeKind,
   type BridgeCommandId,
+  type CallHierarchyResult,
+  type ChangeImpactResult,
   type ConversationModality,
   type ConversationSessionSnapshot,
   type ConversationSummaryItem,
+  type DependencyGraphResult,
   type DiagnosticEvent,
   type ExtensionToWebviewMessage,
+  type FeatureTraceResult,
   type HumourLevel,
   type InvestigationMode,
   type InvestigationResumeResult,
@@ -18,6 +22,7 @@ import {
   type PersonalityMode,
   type RetrievalSearchResponse,
   type ScanState,
+  type SelectedCodeAnalysisResult,
   type VoiceAudioDevice,
   type VoiceCaptureBackend,
   type VoiceRuntimeCapabilities,
@@ -150,6 +155,14 @@ export interface MemoryBridgeActions {
   runRetention(): MemorySnapshotPayload;
 }
 
+export interface AnalysisBridgeActions {
+  traceFeature(query: string): FeatureTraceResult;
+  callHierarchy(symbolName: string, relativePath?: string): CallHierarchyResult;
+  dependencyGraph(relativePath: string, maxDepth?: number): DependencyGraphResult;
+  changeImpact(symbolName: string, relativePath?: string): ChangeImpactResult;
+  analyzeSelection(): Promise<SelectedCodeAnalysisResult>;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -172,6 +185,7 @@ export class MessageRouter {
   private readonly conversationActions: ConversationBridgeActions | undefined;
   private readonly voiceActions: VoiceBridgeActions | undefined;
   private readonly memoryActions: MemoryBridgeActions | undefined;
+  private readonly analysisActions: AnalysisBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -185,6 +199,7 @@ export class MessageRouter {
     conversationActions?: ConversationBridgeActions;
     voiceActions?: VoiceBridgeActions;
     memoryActions?: MemoryBridgeActions;
+    analysisActions?: AnalysisBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
@@ -196,6 +211,7 @@ export class MessageRouter {
     this.conversationActions = options.conversationActions;
     this.voiceActions = options.voiceActions;
     this.memoryActions = options.memoryActions;
+    this.analysisActions = options.analysisActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -789,6 +805,80 @@ export class MessageRouter {
         }
         const snapshot = this.memoryActions.runRetention();
         await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "analysis:traceFeature": {
+        if (this.analysisActions === undefined) {
+          return;
+        }
+        const trace = this.analysisActions.traceFeature(message.payload.query);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:traceResult",
+          payload: trace,
+        });
+        return;
+      }
+
+      case "analysis:callHierarchy": {
+        if (this.analysisActions === undefined) {
+          return;
+        }
+        const hierarchy = this.analysisActions.callHierarchy(
+          message.payload.symbolName,
+          message.payload.relativePath
+        );
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:callHierarchyResult",
+          payload: hierarchy,
+        });
+        return;
+      }
+
+      case "analysis:dependencyGraph": {
+        if (this.analysisActions === undefined) {
+          return;
+        }
+        const graph = this.analysisActions.dependencyGraph(
+          message.payload.relativePath,
+          message.payload.maxDepth
+        );
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:dependencyGraphResult",
+          payload: graph,
+        });
+        return;
+      }
+
+      case "analysis:changeImpact": {
+        if (this.analysisActions === undefined) {
+          return;
+        }
+        const impact = this.analysisActions.changeImpact(
+          message.payload.symbolName,
+          message.payload.relativePath
+        );
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:changeImpactResult",
+          payload: impact,
+        });
+        return;
+      }
+
+      case "analysis:analyzeSelection": {
+        if (this.analysisActions === undefined) {
+          return;
+        }
+        const sel = await this.analysisActions.analyzeSelection();
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:selectionResult",
+          payload: sel,
+        });
         return;
       }
     }

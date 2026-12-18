@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import type { InvestigationCoordinator } from "../agent/investigationCoordinator.js";
+import type { CodebaseAnalyzer } from "../analysis/codebaseAnalyzer.js";
 import type {
   BridgeCommandId,
   HumourLevel,
@@ -29,6 +30,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly conversationManager?: ConversationManager;
   readonly voiceManager?: VoiceManager;
   readonly memoryManager?: InvestigationMemoryManager;
+  readonly codebaseAnalyzer?: CodebaseAnalyzer;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -388,5 +390,61 @@ export function registerHiveCommands(
     deps.memoryManager.clearMemory();
     await deps.viewProvider.refreshMemory();
     logger.info("Cleared stored investigation memory history");
+  });
+
+  register("hive.traceFeature", async () => {
+    if (deps.codebaseAnalyzer === undefined) {
+      logger.warn("Executed hive.traceFeature without configured CodebaseAnalyzer");
+      return;
+    }
+    const query =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Enter a UI component, route (/api/...), controller, service, or feature name to trace",
+            placeHolder: "e.g. CheckoutButton, /api/orders, OwnerController",
+          })
+        : undefined;
+    if (query === undefined || query.trim() === "") {
+      return;
+    }
+    const trace = deps.codebaseAnalyzer.traceFeature(query);
+    deps.outputChannel.appendLine(`[HIVE Layer Trace] Query: ${trace.query}`);
+    for (const hop of trace.hops) {
+      deps.outputChannel.appendLine(
+        `  ${hop.stepIndex}. [${hop.certainty}] ${hop.fromLayer} -> ${hop.toLayer} (${hop.sourceRef.relativePath}:L${hop.sourceRef.startLine}) : ${hop.reason}`
+      );
+    }
+    if (trace.warnings.length > 0) {
+      deps.outputChannel.appendLine(`  [Notes] ${trace.warnings.join(" | ")}`);
+    }
+    deps.outputChannel.show(true);
+  });
+
+  register("hive.analyzeImpact", async () => {
+    if (deps.codebaseAnalyzer === undefined) {
+      logger.warn("Executed hive.analyzeImpact without configured CodebaseAnalyzer");
+      return;
+    }
+    const symbolName =
+      typeof vscode.window.showInputBox === "function"
+        ? await vscode.window.showInputBox({
+            prompt: "Enter a changed symbol name to analyze downstream/upstream impact",
+            placeHolder: "e.g. calculateTax, OrderService, parseWebviewMessage",
+          })
+        : undefined;
+    if (symbolName === undefined || symbolName.trim() === "") {
+      return;
+    }
+    const impact = deps.codebaseAnalyzer.analyzeChangeImpact(symbolName);
+    deps.outputChannel.appendLine(
+      `[HIVE Change Impact] Symbol: ${impact.targetSymbol} (${impact.completenessStatus})`
+    );
+    deps.outputChannel.appendLine(
+      `  Files: ${impact.targetFiles.join(", ") || "none"} | Direct callers: ${impact.directCallers.length} | Dependent modules: ${impact.dependentModules.length} | Relevant tests: ${impact.relevantTests.length}`
+    );
+    for (const note of impact.completenessNotes) {
+      deps.outputChannel.appendLine(`  [Caveat] ${note}`);
+    }
+    deps.outputChannel.show(true);
   });
 }

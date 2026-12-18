@@ -17,6 +17,7 @@ export const PHASE_06_LABEL = "Phase 06 — Google ADK & Agent Orchestration";
 export const PHASE_07_LABEL = "Phase 07 — Unified Conversation & Personality";
 export const PHASE_08_LABEL = "Phase 08 — Local Voice Interaction";
 export const PHASE_09_LABEL = "Phase 09 — Memory & Investigation Continuity";
+export const PHASE_10_LABEL = "Phase 10 — Advanced Codebase Intelligence";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -98,6 +99,14 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
     description:
       "SQLite investigation memory, workspace & SHA-256 source revalidation, stale evidence detection, approved notes, and retention.",
   },
+  {
+    id: "intelligence",
+    name: "Advanced Codebase Intelligence",
+    phase: "Phase 10",
+    status: "active",
+    description:
+      "Call hierarchy, import graphs, React/Express & Spring Boot cross-layer traces, change impact, selection analysis, and retrieval ablations.",
+  },
 ];
 
 /**
@@ -152,7 +161,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_09_LABEL,
+      phase: PHASE_10_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };

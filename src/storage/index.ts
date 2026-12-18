@@ -1,5 +1,10 @@
 export { CrossFileResolver } from "./crossFileResolver.js";
 export {
+  extractFileArchitectureNodes,
+  normalizeRoutePath,
+  resolveWorkspaceArchitectureEdges,
+} from "./architectureExtractor.js";
+export {
   HiveIndexRepository,
   type ReplaceFileArtifactsInput,
   type RepositoryCounts,
@@ -29,10 +34,16 @@ export {
   type MemoryRetentionResult,
 } from "./memoryStore.js";
 export type {
+  ArchitectureCertainty,
+  ArchitectureEdgeKind,
+  ArchitectureFramework,
+  ArchitectureLayer,
   DatabasePragmasReport,
   IncrementalIndexStats,
   RelationshipType,
   ResolutionStatus,
+  StoredArchitectureEdgeRecord,
+  StoredArchitectureNodeRecord,
   StoredExportRecord,
   StoredFileRecord,
   StoredImportRecord,

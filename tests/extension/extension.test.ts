@@ -58,6 +58,8 @@ describe("HIVE VS Code extension integration", () => {
     expect(__mockState.registeredCommands.has("hive.stopVoice")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.resumeInvestigation")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.clearMemoryHistory")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.traceFeature")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.analyzeImpact")).toBe(true);
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith("**/*");
 
     // Resolve WebviewView

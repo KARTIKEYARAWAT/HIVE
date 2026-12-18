@@ -8,6 +8,7 @@ import { classifyQueryIntent } from "./queryClassifier.js";
 import { normalizeQueryText } from "./queryNormalizer.js";
 import { rankAndDeduplicateCandidates } from "./rankingAndDeduplication.js";
 import { searchWithRipgrepDetailed } from "./ripgrepSearcher.js";
+import { applyLocalEmbeddingsAndReranking } from "./semanticReranker.js";
 import { retrieveFromSqliteIndex } from "./sqliteCandidateRetriever.js";
 import type { RetrievalCandidate, RetrievalOptions, RetrievalResult } from "./types.js";
 
@@ -82,18 +83,41 @@ export class HybridRetriever {
     const scannerSettings = this.getScannerSettings();
     const repository = this.getRepository();
     const includeDependencies = options.includeDependencies ?? true;
+    const strategy = options.strategy ?? "hybrid";
+    const useSqliteChannel = strategy !== "ripgrep";
+    const useRipgrepChannel =
+      strategy === "hybrid" ||
+      strategy === "ripgrep" ||
+      strategy === "hybrid_embeddings" ||
+      strategy === "hybrid_rerank" ||
+      strategy === "hybrid_embeddings_rerank";
+    const useLocalEmbeddings =
+      options.useLocalEmbeddings ??
+      (strategy === "hybrid_embeddings" || strategy === "hybrid_embeddings_rerank");
+    const useReranking =
+      options.useReranking ??
+      (strategy === "hybrid_rerank" || strategy === "hybrid_embeddings_rerank");
     const warnings: string[] = [];
 
     let sqliteCandidates: readonly RetrievalCandidate[] = [];
-    if (repository !== undefined && !repository.isClosed()) {
+    if (useSqliteChannel && repository !== undefined && !repository.isClosed()) {
       try {
-        sqliteCandidates = retrieveFromSqliteIndex({
+        const rawSqlite = retrieveFromSqliteIndex({
           repository,
           query,
           scannerSettings,
           includeDependencies,
           roots,
         });
+        if (strategy === "fts5") {
+          sqliteCandidates = rawSqlite.filter((c) => c.method === "fts5");
+        } else if (strategy === "structural") {
+          sqliteCandidates = rawSqlite.filter(
+            (c) => c.method === "symbol_index" || c.method === "relationship" || c.method === "file_path"
+          );
+        } else {
+          sqliteCandidates = rawSqlite;
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         this.logger.warn("SQLite candidate retrieval failed; continuing with Ripgrep", { message: msg });
@@ -101,20 +125,24 @@ export class HybridRetriever {
       }
     }
 
-    const rgOutput = await searchWithRipgrepDetailed({
-      roots,
-      query,
-      scannerSettings,
-      logger: this.logger,
-      ...(this.rgBinaryPath !== undefined ? { rgBinaryPath: this.rgBinaryPath } : {}),
-      ...(this.baseDistDir !== undefined ? { baseDistDir: this.baseDistDir } : {}),
-      ...(options.ripgrepTimeoutMs !== undefined ? { timeoutMs: options.ripgrepTimeoutMs } : {}),
-      ...(options.ripgrepConcurrency !== undefined ? { maxConcurrency: options.ripgrepConcurrency } : {}),
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      ...(options.cancellationToken !== undefined
-        ? { cancellationToken: options.cancellationToken }
-        : {}),
-    });
+    const rgOutput = useRipgrepChannel
+      ? await searchWithRipgrepDetailed({
+          roots,
+          query,
+          scannerSettings,
+          logger: this.logger,
+          ...(this.rgBinaryPath !== undefined ? { rgBinaryPath: this.rgBinaryPath } : {}),
+          ...(this.baseDistDir !== undefined ? { baseDistDir: this.baseDistDir } : {}),
+          ...(options.ripgrepTimeoutMs !== undefined ? { timeoutMs: options.ripgrepTimeoutMs } : {}),
+          ...(options.ripgrepConcurrency !== undefined
+            ? { maxConcurrency: options.ripgrepConcurrency }
+            : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.cancellationToken !== undefined
+            ? { cancellationToken: options.cancellationToken }
+            : {}),
+        })
+      : { candidates: [], diagnostics: [], cancelled: false };
     warnings.push(...rgOutput.diagnostics);
 
     if (isCancelled() || rgOutput.cancelled) {
@@ -135,8 +163,15 @@ export class HybridRetriever {
 
     const combined = [...sqliteCandidates, ...rgOutput.candidates];
     const deduped = rankAndDeduplicateCandidates(combined, query);
+    const rankedCandidates = applyLocalEmbeddingsAndReranking({
+      candidates: deduped.ranked,
+      query,
+      repository,
+      useLocalEmbeddings,
+      useReranking,
+    });
 
-    const assembled = await assembleContext(deduped.ranked, query, {
+    const assembled = await assembleContext(rankedCandidates, query, {
       ...(options.maxResults !== undefined ? { maxResults: options.maxResults } : {}),
       ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
       ...(options.maxSnippetLines !== undefined ? { maxSnippetLines: options.maxSnippetLines } : {}),

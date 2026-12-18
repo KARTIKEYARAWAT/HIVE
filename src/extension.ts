@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
 import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
+import { CodebaseAnalyzer } from "./analysis/codebaseAnalyzer.js";
 import {
   DEFAULT_LLM_SETTINGS,
   DEFAULT_MEMORY_SETTINGS,
@@ -213,6 +214,36 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const conversationManagerRef: { current: ConversationManager | undefined } = { current: undefined };
 
+  const codebaseAnalyzer = new CodebaseAnalyzer({
+    getRepository: () => repository,
+    getRoots: getVscodeWorkspaceRoots,
+    logger,
+  });
+
+  const getSelectedCodeSnapshot = async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) {
+      return null;
+    }
+    const fsPath = editor.document.uri.fsPath;
+    const root = getVscodeWorkspaceRoots().find((candidate) => {
+      const rel = path.relative(candidate.rootPath, fsPath);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    });
+    if (!root) {
+      return null;
+    }
+    const relativePath = path.relative(root.rootPath, fsPath).replace(/\\/g, "/");
+    return {
+      rootId: root.id,
+      rootName: root.name,
+      relativePath,
+      startLine: editor.selection.start.line + 1,
+      endLine: editor.selection.end.line + 1,
+      selectedText: editor.document.getText(editor.selection).slice(0, 4000),
+    };
+  };
+
   const investigationCoordinator = new InvestigationCoordinator({
     retriever,
     getRoots: getVscodeWorkspaceRoots,
@@ -230,29 +261,7 @@ export function activate(context: vscode.ExtensionContext): void {
         toolRuns,
       });
     },
-    getSelectedCode: async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.selection.isEmpty) {
-        return null;
-      }
-      const fsPath = editor.document.uri.fsPath;
-      const root = getVscodeWorkspaceRoots().find((candidate) => {
-        const rel = path.relative(candidate.rootPath, fsPath);
-        return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-      });
-      if (!root) {
-        return null;
-      }
-      const relativePath = path.relative(root.rootPath, fsPath).replace(/\\/g, "/");
-      return {
-        rootId: root.id,
-        rootName: root.name,
-        relativePath,
-        startLine: editor.selection.start.line + 1,
-        endLine: editor.selection.end.line + 1,
-        selectedText: editor.document.getText(editor.selection).slice(0, 4000),
-      };
-    },
+    getSelectedCode: getSelectedCodeSnapshot,
     openSourceLocation: (reference) => navigationService.navigateToReference(reference),
     baseDistDir: distDir,
     logger,
@@ -518,6 +527,16 @@ export function activate(context: vscode.ExtensionContext): void {
         return memoryManager.getSnapshot();
       },
     },
+    analysisActions: {
+      traceFeature: (query) => codebaseAnalyzer.traceFeature(query),
+      callHierarchy: (symbolName, relativePath) =>
+        codebaseAnalyzer.getCallHierarchy(symbolName, relativePath),
+      dependencyGraph: (relativePath, maxDepth) =>
+        codebaseAnalyzer.getDependencyGraph(relativePath, maxDepth),
+      changeImpact: (symbolName, relativePath) =>
+        codebaseAnalyzer.analyzeChangeImpact(symbolName, relativePath),
+      analyzeSelection: async () => codebaseAnalyzer.analyzeSelectedCode(await getSelectedCodeSnapshot()),
+    },
     logger,
   });
 
@@ -542,6 +561,7 @@ export function activate(context: vscode.ExtensionContext): void {
     conversationManager,
     voiceManager,
     memoryManager,
+    codebaseAnalyzer,
     outputChannel,
     logger,
   });

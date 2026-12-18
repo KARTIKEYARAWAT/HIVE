@@ -1,6 +1,14 @@
 export { assembleContext, estimateTokens, type ContextAssemblyOptions } from "./contextAssembler.js";
 export { formatEvidenceContext } from "./evidenceFormatter.js";
 export { HybridRetriever, type HybridRetrieverDependencies } from "./hybridRetriever.js";
+export {
+  LocalHashedSubwordEmbedder,
+  OllamaEmbeddingAdapter,
+  applyLocalEmbeddingsAndReranking,
+  cosineSimilarity,
+  type LocalTextEmbedder,
+  type OptionalExternalEmbeddingAdapter,
+} from "./semanticReranker.js";
 export { classifyQueryIntent } from "./queryClassifier.js";
 export {
   extractQuotedPhrases,
@@ -30,6 +38,7 @@ export type {
   RetrievalMethod,
   RetrievalOptions,
   RetrievalResult,
+  RetrievalStrategy,
   RetrievedEvidence,
   TokenEstimator,
 } from "./types.js";

@@ -234,6 +234,8 @@ async function main() {
       "hive.stopVoice",
       "hive.resumeInvestigation",
       "hive.clearMemoryHistory",
+      "hive.traceFeature",
+      "hive.analyzeImpact",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -414,6 +416,19 @@ async function main() {
     const resumedMem = await resumePromise;
     if (resumedMem.payload.validSources.length === 0) {
       throw new Error("Packaged investigation resume did not validate stored local source.");
+    }
+
+    const impactPromise = waitForPostedMessage(
+      (m) => m.type === "analysis:changeImpactResult" && m.payload.targetSymbol === "helloPkg"
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "analysis:changeImpact",
+      payload: { symbolName: "helloPkg" },
+    });
+    const impactRes = await impactPromise;
+    if (!impactRes.payload.targetFiles.some((p) => p.includes("src/a.ts"))) {
+      throw new Error("Packaged analysis:changeImpact did not resolve src/a.ts for helloPkg.");
     }
     await ext.deactivate();
 

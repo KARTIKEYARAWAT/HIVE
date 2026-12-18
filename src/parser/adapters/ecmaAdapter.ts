@@ -535,7 +535,13 @@ export function createEcmaAdapter(language: EcmaLanguage): LanguageAdapter {
               const propNode = fnNode.childForFieldName("property");
               const targetName = getNameText(propNode);
               const qualifierName =
-                objNode !== null && objNode.type === "identifier" ? getNameText(objNode) : null;
+                objNode !== null && objNode.type === "identifier"
+                  ? getNameText(objNode)
+                  : objNode !== null &&
+                      objNode.type === "member_expression" &&
+                      objNode.childForFieldName("object")?.type === "this"
+                    ? getNameText(objNode.childForFieldName("property"))
+                    : null;
               if (targetName !== null) {
                 references.push({
                   sourceSymbolId: parentSymbolId,
@@ -569,7 +575,13 @@ export function createEcmaAdapter(language: EcmaLanguage): LanguageAdapter {
               const propNode = ctorNode.childForFieldName("property");
               const targetName = getNameText(propNode);
               const qualifierName =
-                objNode !== null && objNode.type === "identifier" ? getNameText(objNode) : null;
+                objNode !== null && objNode.type === "identifier"
+                  ? getNameText(objNode)
+                  : objNode !== null &&
+                      objNode.type === "member_expression" &&
+                      objNode.childForFieldName("object")?.type === "this"
+                    ? getNameText(objNode.childForFieldName("property"))
+                    : null;
               if (targetName !== null) {
                 references.push({
                   sourceSymbolId: parentSymbolId,

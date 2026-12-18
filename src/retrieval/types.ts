@@ -75,6 +75,15 @@ export interface CancellationTokenLike {
 
 export type TokenEstimator = (text: string) => number;
 
+export type RetrievalStrategy =
+  | "hybrid"
+  | "ripgrep"
+  | "fts5"
+  | "structural"
+  | "hybrid_embeddings"
+  | "hybrid_rerank"
+  | "hybrid_embeddings_rerank";
+
 export interface RetrievalOptions {
   readonly maxResults?: number;
   readonly maxTokens?: number;
@@ -83,6 +92,9 @@ export interface RetrievalOptions {
   readonly maxResultsPerFile?: number;
   readonly includeDependencies?: boolean;
   readonly minConfidenceScore?: number;
+  readonly strategy?: RetrievalStrategy;
+  readonly useLocalEmbeddings?: boolean;
+  readonly useReranking?: boolean;
   readonly ripgrepTimeoutMs?: number;
   readonly ripgrepConcurrency?: number;
   readonly signal?: AbortSignal;

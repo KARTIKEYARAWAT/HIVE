@@ -135,3 +135,70 @@ export interface IncrementalIndexStats {
   readonly durationMs: number;
   readonly errors: readonly { readonly path: string; readonly message: string }[];
 }
+
+export type ArchitectureLayer =
+  | "ui_event"
+  | "frontend_api"
+  | "express_route"
+  | "express_middleware"
+  | "controller"
+  | "service"
+  | "repository"
+  | "entity"
+  | "database_query"
+  | "test_suite"
+  | "module";
+
+export type ArchitectureFramework =
+  | "react"
+  | "express"
+  | "spring"
+  | "prisma_or_orm"
+  | "sql"
+  | "generic";
+
+export type ArchitectureEdgeKind =
+  | "event_handler"
+  | "frontend_api_call"
+  | "http_route_match"
+  | "controller_to_service"
+  | "service_to_repository"
+  | "repository_to_entity"
+  | "database_access"
+  | "tests_symbol";
+
+export type ArchitectureCertainty = "confirmed" | "probable";
+
+export interface StoredArchitectureNodeRecord {
+  readonly id: string;
+  readonly fileId: string;
+  readonly workspaceId: string;
+  readonly symbolId: string | null;
+  readonly layer: ArchitectureLayer;
+  readonly framework: ArchitectureFramework;
+  readonly name: string;
+  readonly routeMethod: string | null;
+  readonly routePath: string | null;
+  readonly tableOrEntity: string | null;
+  readonly metadataJson: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly evidenceSnippet: string;
+}
+
+export interface StoredArchitectureEdgeRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly sourceFileId: string;
+  readonly sourceNodeId: string | null;
+  readonly sourceSymbolId: string | null;
+  readonly targetFileId: string | null;
+  readonly targetNodeId: string | null;
+  readonly targetSymbolId: string | null;
+  readonly edgeKind: ArchitectureEdgeKind;
+  readonly certainty: ArchitectureCertainty;
+  readonly confidence: number;
+  readonly reason: string;
+  readonly evidenceLine: number;
+  readonly evidenceSnippet: string;
+}
