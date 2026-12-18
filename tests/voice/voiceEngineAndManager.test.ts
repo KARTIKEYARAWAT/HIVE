@@ -1232,11 +1232,11 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     expect(computeWavRmsAtElapsedMs(new Uint8Array(10), 100)).toBe(0);
     const badHeader = new Uint8Array(64).fill(0x41);
     expect(sliceWavFromElapsedMs(badHeader, 0)).toBeNull();
-    // Truncated 16-bit PCM WAV with odd orphan trailing byte aligns cleanly to blockAlign=2
+    // Truncated PCM WAV declaring more data bytes than exist in buffer must be rejected safely.
     const oddTruncated = encodeWavMono16(new Float32Array(200).fill(0.1), 16000).subarray(0, 44 + 399);
-    const slicedOdd = sliceWavFromElapsedMs(oddTruncated, 5);
-    expect(slicedOdd).not.toBeNull();
-    expect((slicedOdd!.byteLength - 44) % 2).toBe(0);
+    expect(sliceWavFromElapsedMs(oddTruncated, 5)).toBeNull();
+    expect(estimateWavDurationMs(oddTruncated)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(oddTruncated, 5)).toBe(0);
 
     // 6) Repeated barge-in frames trigger AT MOST ONCE + stale `done` on switch + error cleanup
     let oldDoneResolve!: () => void;
@@ -1456,10 +1456,76 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     expect(estimateWavDurationMs(oddMetaWav)).toBe(500);
     expect(sliceWavFromElapsedMs(oddMetaWav, 0)).not.toBeNull();
 
-    // Empty / <1 frame PCM data rejected cleanly
-    const oneBytePcm = validWav.subarray(0, 45); // 1 byte < blockAlign=2
+    // Missing required RIFF padding byte on odd-sized trailing chunk must be rejected.
+    const oddUnpadded = new Uint8Array(36 + 8 + 3);
+    oddUnpadded.set(validWav.subarray(0, 36), 0);
+    oddUnpadded.set([0x4a, 0x55, 0x4e, 0x4b], 36); // "JUNK"
+    new DataView(oddUnpadded.buffer).setUint32(40, 3, true);
+    new DataView(oddUnpadded.buffer).setUint32(4, oddUnpadded.length - 8, true);
+    expect(sliceWavFromElapsedMs(oddUnpadded, 0)).toBeNull();
+
+    // 1) Declared data size larger than available data (even when RIFF header matches buffer length)
+    const oversizedData = corrupt((v) => v.setUint32(40, 50_000, true));
+    expect(estimateWavDurationMs(oversizedData)).toBe(0);
+    expect(sliceWavFromElapsedMs(oversizedData, 0)).toBeNull();
+    expect(computeWavRmsAtElapsedMs(oversizedData, 0)).toBe(0);
+
+    // 2) RIFF size larger than actual file buffer
+    const riffTooLarge = corrupt((v) => v.setUint32(4, validWav.length + 50, true));
+    expect(estimateWavDurationMs(riffTooLarge)).toBe(0);
+    expect(sliceWavFromElapsedMs(riffTooLarge, 0)).toBeNull();
+
+    // 3) RIFF size smaller than required chunks (< 36 payload bytes or smaller than data end)
+    const riffTooTiny = corrupt((v) => v.setUint32(4, 30, true));
+    expect(sliceWavFromElapsedMs(riffTooTiny, 0)).toBeNull();
+    const riffSmallerThanData = corrupt((v) => v.setUint32(4, 100, true));
+    expect(sliceWavFromElapsedMs(riffSmallerThanData, 0)).toBeNull();
+
+    // 4) Truncated data chunk containing complete PCM frames (e.g. 200 bytes left, data declares 16000)
+    const truncatedWithFrames = validWav.subarray(0, 44 + 200);
+    expect(sliceWavFromElapsedMs(truncatedWithFrames, 0)).toBeNull();
+    expect(estimateWavDurationMs(truncatedWithFrames)).toBe(0);
+    expect(computeWavRmsAtElapsedMs(truncatedWithFrames, 0)).toBe(0);
+    // Even if RIFF size is altered to match truncated length while data declares 16000 -> reject
+    const truncatedRiffAdjusted = new Uint8Array(truncatedWithFrames);
+    new DataView(truncatedRiffAdjusted.buffer).setUint32(4, truncatedRiffAdjusted.length - 8, true);
+    expect(sliceWavFromElapsedMs(truncatedRiffAdjusted, 0)).toBeNull();
+
+    // 5) Empty / <1 frame PCM data rejected cleanly
+    const oneBytePcm = validWav.subarray(0, 45);
     expect(sliceWavFromElapsedMs(oneBytePcm, 0)).toBeNull();
     expect(computeWavRmsAtElapsedMs(oneBytePcm, 0)).toBe(0);
+
+    // 6) Valid normal mono (1ch, 16kHz) and valid stereo (2ch, 44.1kHz, 16-bit) PCM WAV files
+    expect(estimateWavDurationMs(validWav)).toBe(500);
+    const monoHalf = sliceWavFromElapsedMs(validWav, 250);
+    expect(monoHalf).not.toBeNull();
+    expect(estimateWavDurationMs(monoHalf!)).toBe(250);
+
+    const stereoFrames = 4410; // 100 ms @ 44100 Hz stereo 16-bit (blockAlign=4, byteRate=176400)
+    const stereoPcmLen = stereoFrames * 4;
+    const stereoWav = new Uint8Array(44 + stereoPcmLen);
+    stereoWav.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    const sv = new DataView(stereoWav.buffer);
+    sv.setUint32(4, 36 + stereoPcmLen, true);
+    stereoWav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8); // WAVEfmt
+    sv.setUint32(16, 16, true);
+    sv.setUint16(20, 1, true); // PCM
+    sv.setUint16(22, 2, true); // stereo
+    sv.setUint32(24, 44100, true);
+    sv.setUint32(28, 44100 * 4, true);
+    sv.setUint16(32, 4, true);
+    sv.setUint16(34, 16, true);
+    stereoWav.set([0x64, 0x61, 0x74, 0x61], 36); // data
+    sv.setUint32(40, stereoPcmLen, true);
+    for (let i = 0; i < stereoFrames * 2; i++) {
+      sv.setInt16(44 + i * 2, Math.round(0.2 * 32767 * Math.sin((2 * Math.PI * 300 * i) / 44100)), true);
+    }
+    expect(estimateWavDurationMs(stereoWav)).toBe(100);
+    expect(computeWavRmsAtElapsedMs(stereoWav, 0, 50)).toBeGreaterThan(0.05);
+    const stereoSliced = sliceWavFromElapsedMs(stereoWav, 50);
+    expect(stereoSliced).not.toBeNull();
+    expect(estimateWavDurationMs(stereoSliced!)).toBe(50);
 
     // Non-finite, negative, zero, and huge elapsedMs offsets
     expect(sliceWavFromElapsedMs(validWav, Number.NaN)).toBeNull();
@@ -1557,6 +1623,34 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     await Promise.resolve();
     expect(afterDisconnect.selectedInputDeviceId).toBe("default");
     expect(monitorDevices.at(-1)).toBe("default");
+
+    // 5) HostAudioCaptureService.playWav handles pre-abort cleanly and (on win32) rejects truncated WAVs without leaking temp dirs
+    const hostPlaybackSvc = new HostAudioCaptureService({ logger: createTestLogger() });
+    const abortPre = new AbortController();
+    abortPre.abort();
+    await expect(
+      hostPlaybackSvc.playWav({
+        deviceId: "host-out:0",
+        wavBytes: validWav,
+        signal: abortPre.signal,
+      })
+    ).rejects.toThrow(/cancelled/i);
+
+    if (process.platform === "win32") {
+      const beforeTmp = new Set(
+        (await fs.readdir(os.tmpdir())).filter((name) => name.startsWith("hive-wav-"))
+      );
+      const handle = await hostPlaybackSvc.playWav({
+        deviceId: "host-out:0",
+        wavBytes: truncatedWithFrames,
+      });
+      await expect(handle.done).rejects.toThrow(/Truncated RIFF chunk|RIFF/i);
+      const afterTmp = (await fs.readdir(os.tmpdir())).filter(
+        (name) => name.startsWith("hive-wav-") && !beforeTmp.has(name)
+      );
+      expect(afterTmp).toEqual([]);
+    }
+    hostPlaybackSvc.dispose();
 
     micSwitchManager.dispose();
   });

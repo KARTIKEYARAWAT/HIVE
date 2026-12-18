@@ -179,11 +179,14 @@ export class HostAudioCaptureService implements HostAudioCaptureAdapter {
   }
 
   private async spawnPlatformPlayback(options: HostPlaybackStartOptions): Promise<HostPlaybackHandle> {
+    const onDiagnostic = (message: string): void => {
+      this.logger.warn("Host audio playback diagnostic", { message });
+    };
     switch (this.platform) {
       case "win32":
-        return spawnWindowsWinMmPlayback(options);
+        return spawnWindowsWinMmPlayback(options, onDiagnostic);
       case "linux":
-        return spawnLinuxPaplayPlayback(options);
+        return spawnLinuxPaplayPlayback(options, onDiagnostic);
       default:
         throw new Error(
           `Direct OS output device routing is not supported on ${this.platform} when Webview setSinkId is unavailable.`
@@ -773,7 +776,8 @@ function runOneShotStdout(command: string, args: readonly string[]): Promise<str
 }
 
 async function spawnWindowsWinMmPlayback(
-  options: HostPlaybackStartOptions
+  options: HostPlaybackStartOptions,
+  onDiagnostic?: (message: string) => void
 ): Promise<HostPlaybackHandle> {
   const devIndex = parseNumericDeviceIndex(options.deviceId) ?? 0;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-wav-"));
@@ -818,14 +822,21 @@ async function spawnWindowsWinMmPlayback(
     "    byte[] raw = File.ReadAllBytes(filePath);",
     "    if (raw.Length < 44) throw new InvalidOperationException(\"WAV payload too short.\");",
     "    if (System.Text.Encoding.ASCII.GetString(raw, 0, 4) != \"RIFF\" || System.Text.Encoding.ASCII.GetString(raw, 8, 4) != \"WAVE\") throw new InvalidOperationException(\"Invalid RIFF WAVE header.\");",
+    "    uint riffPayload = BitConverter.ToUInt32(raw, 4);",
+    "    long riffEnd = 8L + (long)riffPayload;",
+    "    if (riffPayload < 36 || riffEnd > raw.Length) throw new InvalidOperationException(\"RIFF declared size invalid or truncated.\");",
     "    long offset = 12; ushort audioFmt = 0; ushort channels = 0; uint sampleRate = 0; uint byteRate = 0; ushort blockAlign = 0; ushort bits = 0; int dataOff = -1; int dataLen = 0;",
-    "    while (offset + 8 <= raw.Length) {",
+    "    while (offset < riffEnd) {",
+    "      if (offset + 8 > riffEnd) throw new InvalidOperationException(\"Incomplete RIFF chunk header.\");",
     "      int off = (int)offset;",
     "      string cid = System.Text.Encoding.ASCII.GetString(raw, off, 4);",
     "      uint csize = BitConverter.ToUInt32(raw, off + 4);",
     "      long p = offset + 8;",
+    "      long chunkEnd = p + (long)csize;",
+    "      long paddedEnd = chunkEnd + (csize & 1U);",
+    "      if (chunkEnd > riffEnd || paddedEnd > riffEnd) throw new InvalidOperationException(\"Truncated RIFF chunk or missing pad byte.\");",
     "      if (cid == \"fmt \") {",
-    "        if (csize < 16 || p + (long)csize > raw.Length) throw new InvalidOperationException(\"Truncated RIFF fmt chunk.\");",
+    "        if (csize < 16 || channels != 0) throw new InvalidOperationException(\"Invalid RIFF fmt chunk.\");",
     "        int pi = (int)p;",
     "        audioFmt = BitConverter.ToUInt16(raw, pi);",
     "        channels = BitConverter.ToUInt16(raw, pi + 2);",
@@ -834,16 +845,13 @@ async function spawnWindowsWinMmPlayback(
     "        blockAlign = BitConverter.ToUInt16(raw, pi + 12);",
     "        bits = BitConverter.ToUInt16(raw, pi + 14);",
     "      } else if (cid == \"data\") {",
-    "        dataOff = (int)p; long avail = Math.Max(0L, (long)raw.Length - p); dataLen = (int)Math.Min((long)csize, avail); break;",
-    "      } else if (p + (long)csize > raw.Length) {",
-    "        throw new InvalidOperationException(\"Truncated RIFF chunk size.\");",
+    "        if (dataOff >= 0 || csize > int.MaxValue) throw new InvalidOperationException(\"Invalid or duplicate RIFF data chunk.\");",
+    "        dataOff = (int)p; dataLen = (int)csize;",
     "      }",
-    "      offset = p + (long)csize + (csize & 1U);",
+    "      offset = paddedEnd;",
     "    }",
     "    bool supportedBits = (bits == 8 || bits == 16 || bits == 24 || bits == 32);",
-    "    if (audioFmt != 1 || channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 192000 || !supportedBits || blockAlign != (ushort)(channels * (bits / 8)) || byteRate != sampleRate * blockAlign || dataOff < 0) throw new InvalidOperationException(\"Unsupported or truncated PCM WAV data.\");",
-    "    dataLen = dataLen - (dataLen % blockAlign);",
-    "    if (dataLen < blockAlign) throw new InvalidOperationException(\"WAV payload contains no playable PCM frames.\");",
+    "    if (offset != riffEnd || audioFmt != 1 || channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 192000 || !supportedBits || blockAlign != (ushort)(channels * (bits / 8)) || byteRate != sampleRate * blockAlign || dataOff < 0 || dataLen < blockAlign || (dataLen % blockAlign) != 0) throw new InvalidOperationException(\"Unsupported or truncated PCM WAV data.\");",
     "    var fmt = new WAVEFORMATEX { wFormatTag = 1, nChannels = channels, nSamplesPerSec = sampleRate, nAvgBytesPerSec = byteRate, nBlockAlign = blockAlign, wBitsPerSample = bits, cbSize = 0 };",
     "    IntPtr hwo = IntPtr.Zero;",
     "    uint rc = waveOutOpen(out hwo, deviceIndex, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);",
@@ -866,7 +874,7 @@ async function spawnWindowsWinMmPlayback(
     "      prepared = true;",
     "      Task.Run(() => {",
     "        try { Console.In.ReadLine(); } catch {}",
-    "        lock (sync) { stopped = true; if (!handleClosed && hwo != IntPtr.Zero) { try { waveOutReset(hwo); } catch {} } }",
+    "        lock (sync) { stopped = true; if (!handleClosed && hwo != IntPtr.Zero) { try { uint src = waveOutReset(hwo); if (src != 0) Console.Error.WriteLine(\"waveOutReset(stop) returned \" + src); } catch {} } }",
     "      });",
     "      uint wrc = waveOutWrite(hwo, hdrPtr, (uint)hdrSize);",
     "      if (wrc != 0) throw new InvalidOperationException(\"waveOutWrite failed with code \" + wrc);",
@@ -882,13 +890,14 @@ async function spawnWindowsWinMmPlayback(
     "        handleClosed = true;",
     "        if (hwo != IntPtr.Zero) {",
     "          uint rrc = waveOutReset(hwo);",
+    "          if (rrc != 0) Console.Error.WriteLine(\"waveOutReset returned \" + rrc);",
     "          if (prepared && hdrPtr != IntPtr.Zero) {",
     "            uint urc = waveOutUnprepareHeader(hwo, hdrPtr, (uint)hdrSize);",
     "            for (int retry = 0; urc == 33 && retry < 8; retry++) {",
     "              Thread.Sleep(15);",
     "              urc = waveOutUnprepareHeader(hwo, hdrPtr, (uint)hdrSize);",
     "            }",
-    "            if (urc == 0) prepared = false;",
+    "            if (urc == 0) { prepared = false; } else { Console.Error.WriteLine(\"waveOutUnprepareHeader returned \" + urc + \"; retaining DMA buffer ownership.\"); }",
     "          }",
     "          uint crc = waveOutClose(hwo);",
     "          for (int retry = 0; crc == 33 && retry < 8; retry++) {",
@@ -899,7 +908,7 @@ async function spawnWindowsWinMmPlayback(
     "            }",
     "            crc = waveOutClose(hwo);",
     "          }",
-    "          if (crc == 0 && rrc != uint.MaxValue) { hwo = IntPtr.Zero; }",
+    "          if (crc == 0) { hwo = IntPtr.Zero; } else { Console.Error.WriteLine(\"waveOutClose returned \" + crc); }",
     "        }",
     "      }",
     "      // Never free DMA header/buffer memory if waveOutUnprepareHeader did not cleanly release ownership.",
@@ -926,25 +935,33 @@ async function spawnWindowsWinMmPlayback(
     { stdio: ["pipe", "ignore", "pipe"], windowsHide: true }
   );
 
-  return wrapPlaybackChild(child, options.signal, () => fs.rm(tempDir, { recursive: true, force: true }), true);
+  return wrapPlaybackChild(
+    child,
+    options.signal,
+    () => fs.rm(tempDir, { recursive: true, force: true }),
+    true,
+    onDiagnostic
+  );
 }
 
 async function spawnLinuxPaplayPlayback(
-  options: HostPlaybackStartOptions
+  options: HostPlaybackStartOptions,
+  onDiagnostic?: (message: string) => void
 ): Promise<HostPlaybackHandle> {
   const args =
     isNamedPosixDevice(options.deviceId) ? [`--device=${options.deviceId}`, "-"] : ["-"];
   const child = spawn("paplay", args, { stdio: ["pipe", "ignore", "pipe"] });
   child.stdin?.write(options.wavBytes);
   child.stdin?.end();
-  return wrapPlaybackChild(child, options.signal, async () => undefined, false);
+  return wrapPlaybackChild(child, options.signal, async () => undefined, false, onDiagnostic);
 }
 
 function wrapPlaybackChild(
   child: ChildProcess,
   signal: AbortSignal | undefined,
   cleanup: () => Promise<void>,
-  supportsStdinStop: boolean
+  supportsStdinStop: boolean,
+  onDiagnostic?: (message: string) => void
 ): HostPlaybackHandle {
   let closed = false;
   const stderrChunks: Buffer[] = [];
@@ -1009,6 +1026,9 @@ function wrapPlaybackChild(
       const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
       void cleanup().finally(() => {
         if (signal?.aborted || code === 0 || code === null) {
+          if (stderrText !== "") {
+            onDiagnostic?.(stderrText);
+          }
           resolve();
         } else {
           reject(new Error(stderrText || `Host audio playback failed (exit code ${code}).`));

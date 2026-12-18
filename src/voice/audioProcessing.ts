@@ -642,6 +642,14 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
     return null;
   }
   const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+  const riffPayloadSize = view.getUint32(4, true);
+  const riffEnd = 8 + riffPayloadSize;
+  // RIFF size must cover at least WAVE (4) + fmt chunk (24) + data header (8) = 36 payload bytes,
+  // and must not exceed the actual supplied buffer length.
+  if (!Number.isFinite(riffEnd) || riffPayloadSize < 36 || riffEnd > wavBytes.byteLength) {
+    return null;
+  }
+
   let offset = 12;
   let channels = 0;
   let sampleRate = 0;
@@ -651,15 +659,23 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
   let dataOffset = -1;
   let dataSize = 0;
 
-  while (offset < wavBytes.byteLength) {
-    if (offset + 8 > wavBytes.byteLength) {
+  while (offset < riffEnd) {
+    if (offset + 8 > riffEnd) {
       return null;
     }
     const chunkId = ascii(offset, 4);
     const chunkSize = view.getUint32(offset + 4, true);
     const payloadOffset = offset + 8;
+    const padBytes = chunkSize % 2;
+    const chunkEnd = payloadOffset + chunkSize;
+    const paddedEnd = chunkEnd + padBytes;
+
+    if (!Number.isFinite(paddedEnd) || chunkEnd > riffEnd || paddedEnd > riffEnd) {
+      return null;
+    }
+
     if (chunkId === "fmt ") {
-      if (chunkSize < 16 || payloadOffset + chunkSize > wavBytes.byteLength) {
+      if (chunkSize < 16 || channels !== 0) {
         return null;
       }
       const audioFormat = view.getUint16(payloadOffset, true);
@@ -672,20 +688,19 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
       blockAlign = view.getUint16(payloadOffset + 12, true);
       bitsPerSample = view.getUint16(payloadOffset + 14, true);
     } else if (chunkId === "data") {
+      if (dataOffset >= 0) {
+        return null;
+      }
       dataOffset = payloadOffset;
-      const availBytes = Math.max(0, wavBytes.byteLength - payloadOffset);
-      const rawDataSize = Math.min(chunkSize, availBytes);
-      dataSize = blockAlign > 0 ? rawDataSize - (rawDataSize % blockAlign) : rawDataSize;
-      break;
-    } else if (payloadOffset + chunkSize > wavBytes.byteLength) {
-      return null;
+      dataSize = chunkSize;
     }
-    offset = payloadOffset + chunkSize + (chunkSize % 2);
+    offset = paddedEnd;
   }
 
   const supportedBits =
     bitsPerSample === 8 || bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32;
   if (
+    offset !== riffEnd ||
     channels < 1 ||
     channels > 8 ||
     sampleRate < 8000 ||
@@ -694,12 +709,9 @@ function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
     blockAlign !== channels * (bitsPerSample / 8) ||
     byteRate !== sampleRate * blockAlign ||
     dataOffset < 0 ||
-    dataSize < blockAlign
+    dataSize < blockAlign ||
+    dataSize % blockAlign !== 0
   ) {
-    return null;
-  }
-  dataSize = dataSize - (dataSize % blockAlign);
-  if (dataSize < blockAlign) {
     return null;
   }
   return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize };
