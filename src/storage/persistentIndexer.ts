@@ -437,7 +437,13 @@ export class PersistentIndexer {
     const durationMs = Math.max(0, Date.now() - startMs);
     if (!this.repository.isClosed()) {
       const counts = this.repository.getCounts();
+      const prevVersion = Number(this.repository.getMetadata("index_version") ?? "0");
+      const nextVersion =
+        filesIndexed > 0 || filesDeleted > 0
+          ? (Number.isFinite(prevVersion) ? prevVersion : 0) + 1
+          : Math.max(1, Number.isFinite(prevVersion) ? prevVersion : 1);
       this.repository.setMetadata({
+        index_version: String(nextVersion),
         last_indexed_at: now,
         last_run_status: this.shutdownRequested
           ? "interrupted"
@@ -655,7 +661,13 @@ export class PersistentIndexer {
     const durationMs = Math.max(0, Date.now() - startMs);
     if (!this.repository.isClosed()) {
       const counts = this.repository.getCounts();
+      const prevVersion = Number(this.repository.getMetadata("index_version") ?? "0");
+      const nextVersion =
+        filesIndexed > 0 || filesDeleted > 0
+          ? (Number.isFinite(prevVersion) ? prevVersion : 0) + 1
+          : Math.max(1, Number.isFinite(prevVersion) ? prevVersion : 1);
       this.repository.setMetadata({
+        index_version: String(nextVersion),
         last_indexed_at: now,
         last_run_status: this.shutdownRequested
           ? "interrupted"

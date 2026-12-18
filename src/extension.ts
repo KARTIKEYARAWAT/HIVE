@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
 import {
   DEFAULT_LLM_SETTINGS,
+  DEFAULT_MEMORY_SETTINGS,
   DEFAULT_PERSONALITY_CONFIG,
   DEFAULT_VOICE_SETTINGS,
 } from "./config/settings.js";
@@ -26,6 +27,7 @@ import {
 } from "./extension/vscodeSettings.js";
 import { registerVscodeWorkspaceWatcher } from "./extension/vscodeWorkspaceWatcher.js";
 import { createLogger } from "./logging/logger.js";
+import { InvestigationMemoryManager } from "./memory/investigationMemoryManager.js";
 import { CodeParserService } from "./parser/codeParserService.js";
 import { createDefaultWasmAssetPaths } from "./parser/treeSitterRuntime.js";
 import { HybridRetriever } from "./retrieval/hybridRetriever.js";
@@ -36,6 +38,11 @@ import {
   type ConversationStore,
 } from "./storage/conversationStore.js";
 import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
+import {
+  InMemoryMemoryStore,
+  SqliteMemoryStore,
+  type InvestigationMemoryStore,
+} from "./storage/memoryStore.js";
 import { PersistentIndexer } from "./storage/persistentIndexer.js";
 import { openManagedSqliteDatabase, type ManagedSqliteConnection } from "./storage/sqliteDatabase.js";
 import { HostAudioCaptureService } from "./voice/hostAudioCapture.js";
@@ -123,6 +130,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const files = scanSchedulerHolder.current.getIndexedFiles();
         enqueueIndexTask(async () => {
           await indexer.syncWorkspace(roots, files);
+          void viewProviderRef.current?.refreshMemory();
         });
       }
     },
@@ -146,6 +154,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const scannerSettings = hiveService.getSettings().scanner;
         enqueueIndexTask(async () => {
           await indexer.applyWatchEvents(events, roots, scannerSettings);
+          void viewProviderRef.current?.refreshMemory();
         });
       }
     },
@@ -175,12 +184,52 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  let memoryStore: InvestigationMemoryStore;
+  if (dbConnection !== undefined) {
+    try {
+      memoryStore = new SqliteMemoryStore(dbConnection);
+    } catch (error) {
+      logger.error("Failed to initialize SQLite memory store; using in-memory fallback", error);
+      memoryStore = new InMemoryMemoryStore();
+    }
+  } else {
+    memoryStore = new InMemoryMemoryStore();
+  }
+
+  const memoryManager = new InvestigationMemoryManager({
+    store: memoryStore,
+    getRoots: getVscodeWorkspaceRoots,
+    getRepository: () => repository,
+    getSettings: () => hiveService.getSettings().memory ?? DEFAULT_MEMORY_SETTINGS,
+    logger,
+  });
+  memoryManager.subscribe((snapshot) => {
+    void viewProviderRef.current?.postMessage({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:state",
+      payload: snapshot,
+    });
+  });
+
+  const conversationManagerRef: { current: ConversationManager | undefined } = { current: undefined };
+
   const investigationCoordinator = new InvestigationCoordinator({
     retriever,
     getRoots: getVscodeWorkspaceRoots,
     getScannerSettings: () => hiveService.getSettings().scanner,
     getLlmSettings: () => hiveService.getSettings().llm ?? DEFAULT_LLM_SETTINGS,
     getRepository: () => repository,
+    retrievePreviousInvestigation: (query) => memoryManager.lookupForAgentTool(query),
+    onInvestigationCompleted: async ({ state, toolRuns }) => {
+      const snap = conversationManagerRef.current
+        ? await conversationManagerRef.current.getSnapshot()
+        : null;
+      await memoryManager.recordInvestigation({
+        sessionId: snap?.session.sessionId ?? null,
+        state,
+        toolRuns,
+      });
+    },
     getSelectedCode: async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.selection.isEmpty) {
@@ -292,6 +341,7 @@ export function activate(context: vscode.ExtensionContext): void {
     getActiveEditorContext,
     logger,
   });
+  conversationManagerRef.current = conversationManager;
 
   const moonshineCacheDir = path.join(
     context.globalStorageUri?.fsPath ?? storageBaseDir,
@@ -435,6 +485,39 @@ export function activate(context: vscode.ExtensionContext): void {
       speak: (text, utteranceId) => voiceManager.speak(text, utteranceId),
       stopSpeaking: (reason) => voiceManager.interruptSpeaking(reason),
     },
+    memoryActions: {
+      getSnapshot: (workspaceId) => memoryManager.getSnapshot(workspaceId),
+      resumeInvestigation: (investigationId) => memoryManager.resumeInvestigation(investigationId),
+      deleteInvestigation: (investigationId) => memoryManager.deleteInvestigation(investigationId),
+      addNote: (input) => {
+        memoryManager.addApprovedNote(input);
+        return memoryManager.getSnapshot();
+      },
+      deleteNote: (noteId) => {
+        memoryManager.deleteNote(noteId);
+        return memoryManager.getSnapshot();
+      },
+      saveProjectSummary: (input) => {
+        memoryManager.saveProjectSummary(input);
+        return memoryManager.getSnapshot();
+      },
+      deleteProjectSummary: (summaryId) => {
+        memoryManager.deleteProjectSummary(summaryId);
+        return memoryManager.getSnapshot();
+      },
+      deleteExternalResearch: (researchId) => {
+        memoryManager.deleteExternalResearch(researchId);
+        return memoryManager.getSnapshot();
+      },
+      clearAll: (workspaceId) => {
+        memoryManager.clearMemory(workspaceId);
+        return memoryManager.getSnapshot();
+      },
+      runRetention: () => {
+        memoryManager.runRetention();
+        return memoryManager.getSnapshot();
+      },
+    },
     logger,
   });
 
@@ -458,6 +541,7 @@ export function activate(context: vscode.ExtensionContext): void {
     investigationCoordinator,
     conversationManager,
     voiceManager,
+    memoryManager,
     outputChannel,
     logger,
   });
@@ -478,6 +562,8 @@ export function activate(context: vscode.ExtensionContext): void {
     await persistentIndexer?.waitForIdle();
     await syncChain.catch(() => undefined);
     parserService.dispose();
+    memoryStore.close();
+    conversationStore.close();
     repository?.close();
   };
   activeShutdownDrain = shutdownSync;
@@ -496,6 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
       });
       void viewProviderRef.current?.refresh();
       void viewProviderRef.current?.refreshConversation();
+      void viewProviderRef.current?.refreshMemory();
       void scanScheduler.scheduleScan("workspace-folders-changed");
     }),
     ...(typeof vscode.window.onDidChangeActiveTextEditor === "function"

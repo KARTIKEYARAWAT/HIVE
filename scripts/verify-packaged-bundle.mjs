@@ -232,6 +232,8 @@ async function main() {
       "hive.switchPersonality",
       "hive.toggleVoiceCapture",
       "hive.stopVoice",
+      "hive.resumeInvestigation",
+      "hive.clearMemoryHistory",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -382,6 +384,37 @@ async function main() {
     if (voiceState.payload.status !== "idle") {
       throw new Error(`Unexpected packaged initial voice state: ${voiceState.payload.status}`);
     }
+
+    const memPromise = waitForPostedMessage(
+      (m) => m.type === "memory:state" && m.payload.notes.some((n) => n.title === "Packaged Rule")
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "memory:addNote",
+      payload: { title: "Packaged Rule", content: "Keep SQLite v5 verified." },
+    });
+    await memPromise;
+
+    const invRecordPromise = waitForPostedMessage(
+      (m) => m.type === "memory:state" && m.payload.investigations.length > 0
+    );
+    const savedMem = await invRecordPromise;
+    const invId = savedMem.payload.investigations[0]?.id;
+    if (!invId) {
+      throw new Error("Packaged investigation memory record was not stored.");
+    }
+    const resumePromise = waitForPostedMessage(
+      (m) => m.type === "memory:resumed" && m.payload.ok === true && m.payload.workspaceMatched === true
+    );
+    receiveMessageHandler({
+      protocolVersion: 1,
+      type: "memory:resumeInvestigation",
+      payload: { investigationId: invId },
+    });
+    const resumedMem = await resumePromise;
+    if (resumedMem.payload.validSources.length === 0) {
+      throw new Error("Packaged investigation resume did not validate stored local source.");
+    }
     await ext.deactivate();
 
     const dbFile = path.join(storageDir, "hive-index.sqlite");
@@ -399,10 +432,12 @@ async function main() {
           "SELECT COUNT(*) AS cnt FROM relationships WHERE relationship_type = 'calls' AND resolution_status = 'confirmed'"
         )[0]?.cnt ?? 0
       );
+      const memInvCount = Number(db.all("SELECT COUNT(*) AS cnt FROM investigations")[0]?.cnt ?? 0);
+      const memNoteCount = Number(db.all("SELECT COUNT(*) AS cnt FROM memory_notes")[0]?.cnt ?? 0);
 
-      if (fileCount !== 2 || symCount !== 2 || confirmedXref !== 1) {
+      if (fileCount !== 2 || symCount !== 2 || confirmedXref !== 1 || memInvCount < 1 || memNoteCount !== 1) {
         throw new Error(
-          `Unexpected packaged verification counts: files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}`
+          `Unexpected packaged verification counts: files=${fileCount}, symbols=${symCount}, confirmedXref=${confirmedXref}, memInv=${memInvCount}, memNotes=${memNoteCount}`
         );
       }
       const errors = logs.filter((line) => line.includes("[ERROR]"));

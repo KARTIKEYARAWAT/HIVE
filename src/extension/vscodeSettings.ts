@@ -52,6 +52,12 @@ export function readVscodeHiveSettings(): HiveSettings {
       outputDeviceId: config.get<unknown>("voice.outputDeviceId"),
       maxRecordingMs: config.get<unknown>("voice.maxRecordingMs"),
     },
+    memory: {
+      enabled: config.get<unknown>("memory.enabled"),
+      maxInvestigations: config.get<unknown>("memory.maxInvestigations"),
+      retentionDays: config.get<unknown>("memory.retentionDays"),
+      allowExternalResearch: config.get<unknown>("memory.allowExternalResearch"),
+    },
   });
 }
 

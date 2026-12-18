@@ -8,6 +8,7 @@ import type {
 import type { ConversationManager } from "../conversation/conversationManager.js";
 import type { CommandExecutor } from "../core/messageRouter.js";
 import type { Logger } from "../logging/logger.js";
+import type { InvestigationMemoryManager } from "../memory/investigationMemoryManager.js";
 import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
 import type { VoiceManager } from "../voice/voiceManager.js";
 import type { ScanScheduler } from "../workspace/scanScheduler.js";
@@ -27,6 +28,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly investigationCoordinator?: InvestigationCoordinator;
   readonly conversationManager?: ConversationManager;
   readonly voiceManager?: VoiceManager;
+  readonly memoryManager?: InvestigationMemoryManager;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -345,5 +347,46 @@ export function registerHiveCommands(
       return;
     }
     await deps.voiceManager.cancel();
+  });
+
+  register("hive.resumeInvestigation", async () => {
+    if (deps.memoryManager === undefined) {
+      logger.warn("Executed hive.resumeInvestigation without configured InvestigationMemoryManager");
+      return;
+    }
+    const snapshot = deps.memoryManager.getSnapshot();
+    if (snapshot.investigations.length === 0) {
+      logger.info("No stored investigations available to resume");
+      return;
+    }
+    const items = snapshot.investigations.map((inv) => ({
+      label: inv.goal,
+      description: `[${inv.status}] ${inv.sources.length} sources · ${inv.updatedAt.slice(0, 16)}`,
+      detail: inv.progressSummary,
+      id: inv.id,
+    }));
+    const picked =
+      typeof vscode.window.showQuickPick === "function"
+        ? await vscode.window.showQuickPick(items, {
+            placeHolder: "Select a stored investigation to revalidate and resume",
+          })
+        : items[0];
+    if (!picked) {
+      return;
+    }
+    const resumed = await deps.memoryManager.resumeInvestigation(picked.id);
+    deps.outputChannel.appendLine(`[HIVE Memory Resume] ${resumed.resumeContextSummary}`);
+    deps.outputChannel.show(true);
+    await deps.viewProvider.refreshMemory();
+  });
+
+  register("hive.clearMemoryHistory", async () => {
+    if (deps.memoryManager === undefined) {
+      logger.warn("Executed hive.clearMemoryHistory without configured InvestigationMemoryManager");
+      return;
+    }
+    deps.memoryManager.clearMemory();
+    await deps.viewProvider.refreshMemory();
+    logger.info("Cleared stored investigation memory history");
   });
 }

@@ -4,7 +4,7 @@
 
 HIVE is designed to understand a developer's repository locally, index code structure incrementally, trace relationships across files and layers, and support grounded, evidence-backed code comprehension without exfiltrating source code to cloud services.
 
-> **Current Stage:** Phases 00–07 and **Phase 08 (Local Voice Interaction)** are implemented and verified with automated unit, audio/VAD, contract, security, conversation/personality, voice, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending. **Phase 09+** (Cross-Session Investigation Memory Recall for `retrievePreviousInvestigation`) is planned and not yet implemented.
+> **Current Stage:** Phases 00–08 and **Phase 09 (Memory & Investigation Continuity)** are implemented and verified with automated unit, storage/migration, continuity/revalidation, audio/VAD, contract, security, conversation/personality, voice, sidecar lifecycle, UI, retrieval benchmark, and packaged-bundle checks passing; interactive Desktop VS Code (`F5`) Electron validation remains manual and pending.
 
 ---
 
@@ -15,8 +15,9 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ VS Code Extension Host (src/extension.ts, src/extension/)                  │
-│  • Activation, 13 commands (searchCode, navigateToSymbol, investigate,     │
-│    newConversation, switchPersonality, toggleVoiceCapture, stopVoice, ...) │
+│  • Activation, 15 commands (searchCode, navigateToSymbol, investigate,     │
+│    newConversation, switchPersonality, toggleVoiceCapture, stopVoice,      │
+│    resumeInvestigation, clearMemoryHistory, ...)                           │
 │  • OutputChannel logging, FileSystemWatcher, settings & editor adapters    │
 │  • HiveViewProvider (CSP-hardened WebviewViewProvider)                     │
 │  • NavigationService (src/extension/navigationService.ts) ──► VS Code Editor
@@ -25,15 +26,17 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
                 │ Typed Bridge                      │ Host-Owned Engine:
                 │ (src/contracts/messages.ts:       │  • Core, Config, Logging
                 │  retrieval:*, navigation:*,       │  • Workspace Scanner (src/workspace/)
-                │  agent:*, conversation:*, voice:*)│  • Tree-sitter WASM (src/parser/)
-                ▼                                   │  • SQLite v4 + FTS5 (src/storage/)
-┌───────────────────────────────────┐               │  • Hybrid Retrieval (src/retrieval/)
-│ React Webview UI (src/webview/)   │               │  • Unified ConversationManager &
-│  • WorkspaceCard & ScanSummaryCard│               │    PersonalityEngine (src/conversation/)
-│  • SearchCard (clickable evidence)│               │  • VoiceManager & Moonshine WASM STT/│
-│  • ConversationCard & VoiceControls               │    Local TTS (src/voice/, dist/voice/)
-│    (mic, VAD, playback, devices)  │               │  • InvestigationCoordinator &
-│  • AgentCard (modes, trace, abort)│               │    9 Narrow HIVE Tools (src/agent/)
+                │  agent:*, conversation:*,         │  • Tree-sitter WASM (src/parser/)
+                │  voice:*, memory:*)               │  • SQLite v5 + FTS5 (src/storage/)
+                ▼                                   │  • Hybrid Retrieval (src/retrieval/)
+┌───────────────────────────────────┐               │  • Unified ConversationManager &
+│ React Webview UI (src/webview/)   │               │    PersonalityEngine (src/conversation/)
+│  • WorkspaceCard & ScanSummaryCard│               │  • VoiceManager & Moonshine WASM STT/│
+│  • SearchCard (clickable evidence)│               │    Local TTS (src/voice/, dist/voice/)
+│  • ConversationCard & VoiceControls               │  • InvestigationMemoryManager &
+│    (mic, VAD, playback, devices)  │               │    Stale Revalidation (src/memory/)
+│  • AgentCard (modes, trace, abort)│               │  • InvestigationCoordinator &
+│  • MemoryCard (resume, notes, etc)│               │    9 Narrow HIVE Tools (src/agent/)
 │  • Diagnostics & Capabilities     │               └───────────────┬────────┘
 └───────────────────────────────────┘                               │ NDJSON Stdio RPC
                                                                     ▼
@@ -64,7 +67,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 
 4. **SQLite Persistent Index & Cross-File Resolution (`src/storage/`)**
    - File-backed WASM SQLite (`node-sqlite3-wasm` with `ENABLE_FTS5`) stored in VS Code's per-workspace `context.storageUri` (`hive-index.sqlite`).
-   - Versioned schema (`v1 -> v4` via sequential transactional migrations: `v1–v3` code index, FTS5, and relationship target preservation; `v4` unified conversation and message tables) with pre-migration backups, corruption quarantine/recovery, write serialization, `ON DELETE SET NULL` preservation on external relationship targets, and graceful shutdown interruption handling.
+   - Versioned schema (`v1 -> v5` via sequential transactional migrations: `v1–v3` code index, FTS5, and relationship target preservation; `v4` unified conversation and message tables; `v5` investigation memory, source hashes, tool run summaries, project summaries, approved user notes, and separated external research) with pre-migration backups, corruption quarantine/recovery, write serialization, `ON DELETE SET NULL` preservation on external relationship targets, and graceful shutdown interruption handling.
    - Incremental SHA-256 content-hash indexing to skip unchanged files across restarts, clean up deleted files, and reconcile renames.
    - Conservative `CrossFileResolver` resolving relative/index/`tsconfig.json` alias/ESM `.js`->`.ts`/Python/Java imports, barrel re-exports, inheritance, and qualified/direct calls into `confirmed`, `ambiguous`, and `unresolved` relationship edges.
 
@@ -81,7 +84,7 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 7. **Google ADK & Agent Orchestration (`src/agent/`, `dist/adk-sidecar.mjs`, `src/webview/components/AgentCard.tsx`)**
    - **Controlled ADK ESM Sidecar**: `@google/adk@2.6.0` + `zod@4.6.7` bundled into `dist/adk-sidecar.mjs`, running `Workflow` + `FunctionNode` + `LlmAgent` + `InMemoryRunner` inside an isolated child Node process (`ELECTRON_RUN_AS_NODE=1` under Electron) over bounded stdio NDJSON IPC with hard process cancellation and strict host-side permission isolation.
    - **Local-First Ollama & Mock Providers**: `OllamaModelProvider` (streaming NDJSON + non-streaming `/api/chat`, native `tool_calls` plus text-JSON/NDJSON fallback and argument unwrapping, malformed JSON checks, loopback-only default endpoints unless `hive.llm.allowRemoteEndpoint` is enabled) and `MockModelProvider` / `DirectModelRuntimeAdapter`.
-   - **9 Narrow Typed HIVE Tools**: Strict `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, permission-gated `openSourceLocation`, and `retrievePreviousInvestigation` (returns `{ available: false }` until **Phase 09+** cross-session investigation trace recall is wired to persisted memory; note that Phase 07 unified conversation/session persistence is already implemented), enforcing `maxToolCalls` budgets, `maxFileSizeKb`, sensitive/excluded path guards, canonical `realpath` symlink checks, and `O_NOFOLLOW` descriptor bounds.
+   - **9 Narrow Typed HIVE Tools**: Strict `.strict()` Zod-validated `searchWorkspace`, `searchSymbol`, `retrieveSnippet`, `getFileContents`, `getSelectedCode`, `findUsages`, `retrieveImports`, permission-gated `openSourceLocation`, and `retrievePreviousInvestigation` (connected in Phase 09 to `InvestigationMemoryManager` with workspace/hash/index-version revalidation), enforcing `maxToolCalls` budgets, `maxFileSizeKb`, sensitive/excluded path guards, canonical `realpath` symlink checks, and `O_NOFOLLOW` descriptor bounds.
    - **Routing Split & Webview AgentCard**: Deterministic `search` (0 LLM calls), 1-call grounded `explain`, and multi-step `investigate` workflows with live trace updates, stale-run protection, `error:protocol` recovery, and clickable citations.
 
 8. **Unified Conversation & Personality (`src/conversation/`, `src/storage/conversationStore.ts`, `src/webview/components/ConversationCard.tsx`)**
@@ -94,6 +97,11 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
    - **Capture, VAD & VS Code Webview Policy Fallback**: `WebviewAudioEngine` attempts Web Audio API capture (`getUserMedia` with echo cancellation, noise suppression, auto gain control, 400 ms circular pre-roll buffer, RMS VAD); when VS Code Webview enforces `Permissions-Policy: microphone=()`, `auto` mode falls back cleanly to `HostAudioCaptureService` (zero-dep Windows WinMM `winmm.dll` P/Invoke or POSIX `rec`/`parec`/`pw-record`/`arecord`).
    - **Editable Confirmation & Unified Conversation Routing**: Live partial transcripts, editable final transcription confirmation, and `modality: "voice"` submission directly into `ConversationManager` (retaining full workspace/editor context, personality, and evidence).
    - **Local Speech Synthesis, Output Selection & Interruption**: Fast offline `os` WAV synthesis (`System.Speech` on Windows ~503 ms cold / ~20 ms warm; `/usr/bin/say` on macOS; `pico2wave`/`espeak-ng` CLI on Linux) or optional `moonshine_kokoro` WASM neural TTS (`Apache-2.0` + MIT G2P — zero bundled GPL code), Webview `Audio` + `setSinkId` output device routing, instant barge-in interruption, and `visibilitychange` backgrounding cleanup.
+
+10. **Memory & Investigation Continuity (`src/memory/`, `src/storage/memoryStore.ts`, `src/webview/components/MemoryCard.tsx`)**
+    - **Separate SQLite Schema v5 Memory Tables**: Persists `project_summaries`, `investigations`, `investigation_sources`, `investigation_tool_runs`, approved `memory_notes`, and separated `investigation_research` entries independently of `conversations` / `conversation_messages` and codebase retrieval tables.
+    - **Resumption & Live Source Revalidation (`InvestigationMemoryManager`)**: Loads stored goal, progress, completed steps, tool execution summaries, SHA-256 baseline file hashes, and workspace `index_version`; validates active workspace identity and re-checks disk file hashes + indexed symbols on every resume (`valid`, `moved`, `modified_hash`, `missing_file`, `workspace_mismatch`), surfacing explicit clarification prompts instead of reusing stale evidence.
+    - **Agent Recall, Privacy Controls & Optional Research**: Connects `retrievePreviousInvestigation` to live revalidated lookup, provides inspection, individual deletion, full clear, and configurable retention pruning (`hive.memory.*`), and isolates an optional `ExternalResearchProvider` abstraction (`allowExternalResearch: false` by default) preserving source title, URL, retrieved date, and publication date.
 
 ---
 
@@ -110,6 +118,8 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 - `HIVE: Switch Personality Mode` (`hive.switchPersonality`) — Lets you pick a personality mode and humour intensity via QuickPick.
 - `HIVE: Toggle Voice Input` (`hive.toggleVoiceCapture`) — Starts or stops local voice capture and transcription inside the companion view.
 - `HIVE: Stop Voice Input / Playback` (`hive.stopVoice`) — Cancels active voice capture, model downloads, or spoken audio playback.
+- `HIVE: Resume Previous Investigation` (`hive.resumeInvestigation`) — Lists stored investigations, validates workspace identity and SHA-256 source evidence against disk/index state, and prints resume context to the `HIVE` Output Channel.
+- `HIVE: Clear Investigation Memory History` (`hive.clearMemoryHistory`) — Clears stored investigation memory, project summaries, approved notes, and external research history.
 - `HIVE: Refresh Workspace Status` (`hive.refreshStatus`) — Refreshes workspace and scan summary state in the Webview.
 - `HIVE: Show Output Logs` (`hive.showLogs`) — Reveals the `HIVE` Output Channel.
 - `HIVE: Open Settings` (`hive.openSettings`) — Opens VS Code settings filtered to `hive.`.
@@ -146,6 +156,10 @@ HIVE enforces strict boundaries between pure domain/infrastructure modules, VS C
 - `hive.voice.inputDeviceId` (`string`, default `"default"`)
 - `hive.voice.outputDeviceId` (`string`, default `"default"`)
 - `hive.voice.maxRecordingMs` (`number`, default `30000`, `5000–120000`)
+- `hive.memory.enabled` (`boolean`, default `true`)
+- `hive.memory.maxInvestigations` (`number`, default `50`, `5–500`)
+- `hive.memory.retentionDays` (`number`, default `90`, `1–3650`)
+- `hive.memory.allowExternalResearch` (`boolean`, default `false`)
 
 ---
 
@@ -201,6 +215,7 @@ Automated Vitest tests and `npm run verify:bundle` validate compiled artifacts, 
 21. Verify **Investigation & Agent** card (`AgentCard`) and `HIVE: Investigate Across Layers`: test `Search (0 LLM)`, `Explain (1 call)`, and `Trace Flow (ADK)` against local Ollama (and verify clear error reporting when Ollama is stopped), confirm streaming trace steps + clickable citations work, and confirm mid-run **Cancel** terminates the ADK sidecar child cleanly.
 22. Verify **Companion Chat** (`ConversationCard`), `HIVE: New Conversation`, and `HIVE: Switch Personality Mode`: verify active editor file/symbol/selection focus updates, ask deictic follow-ups across turns, switch between all 5 personality modes and humour levels, verify humour suppression on a security/outage prompt, click response citations, confirm mid-turn **Cancel** works, and reload the window to verify session history restores from SQLite.
 23. Verify **Local Voice Controls** (`VoiceControls`, `hive.toggleVoiceCapture`, `hive.stopVoice`): verify microphone device listing, fallback to host microphone when VS Code Webview blocks `getUserMedia`, live partial/editable transcription confirmation, unified `You (Voice)` turn entering `ConversationCard` with personality/editor context, spoken audio playback + output device selection, **Stop** / barge-in interruption, and panel backgrounding cancellation.
+24. Verify **Investigation Memory** (`MemoryCard`, `hive.resumeInvestigation`, `hive.clearMemoryHistory`): run an investigation, reload window, resume from **MemoryCard** (or Command Palette), modify one cited source file on disk and confirm `MODIFIED` + clarification warning triggers instead of blindly reusing stale lines, save an approved note + project summary, and confirm retention/deletion updates persist across reloads.
 
 ---
 
@@ -246,7 +261,7 @@ Metric definitions:
 - **SQLite Journal Mode (`DELETE`)**: `node-sqlite3-wasm` uses a Node file-descriptor VFS without `-shm` shared-memory `mmap` support, so `PRAGMA journal_mode = WAL` falls back to `delete` journal mode. Multi-connection safety relies on `busy_timeout`, draining prepared statement reads cleanly, and serialized write transactions.
 - **Ripgrep Cross-Platform Packaging**: `@vscode/ripgrep` declares all 12 platform binaries as `optionalDependencies`; `npm ci` installs **only** the build host's matching OS/CPU binary. Consequently, `--target=<platform>-<arch>` fails fast unless the target `@vscode/ripgrep-<platform>-<arch>` package is already staged; cross-OS `.vsix` releases must be built on native runners per platform (`win32-x64`, `linux-x64`, `darwin-arm64`, etc.). Windows ARM64 and Linux ARM64 remain unverified.
 - **Cross-File Semantic Scope**: Cross-file resolution is syntax-driven (static imports, re-exports, inheritance, and direct/namespace/class-static calls). Dynamic runtime dispatch, CommonJS `require(...)`, instance property type inference, and full compiler type-checking are not inferred as confirmed edges (`unresolved` or `ambiguous` is recorded instead); deeper semantic resolution belongs to future VS Code LSP integration.
-- **Phase 06–07 Agent & Persistence Scope**: Phase 07 conversation/session persistence (`SqliteConversationStore`, schema v4 `conversations` + `conversation_messages`) is implemented; however, cross-session structured trace recall for the `retrievePreviousInvestigation` agent tool remains deferred to **Phase 09+** and still returns `{ available: false }`. `hive.llm.endpoint` enforces loopback-only URLs (`127.0.0.1`, `localhost`, `::1`) unless `hive.llm.allowRemoteEndpoint` is explicitly enabled. Small local Ollama models (`qwen2.5-coder:3b`) vary across hardware and occasionally emit text-JSON/NDJSON or schema-wrapped tool calls (mitigated by `tryExtractTextToolCalls` and budget termination).
+- **Phase 06–09 Agent, Conversation & Memory Scope**: Phase 07 conversation/session persistence (`SqliteConversationStore`, schema v4) and Phase 09 investigation continuity (`SqliteMemoryStore`, schema v5, wiring `retrievePreviousInvestigation` to live workspace/SHA-256/index-version revalidation) are implemented; optional external web research (`hive.memory.allowExternalResearch`) defaults to `false` so local coding never requires internet access. `hive.llm.endpoint` enforces loopback-only URLs (`127.0.0.1`, `localhost`, `::1`) unless `hive.llm.allowRemoteEndpoint` is explicitly enabled. Small local Ollama models (`qwen2.5-coder:3b`) vary across hardware and occasionally emit text-JSON/NDJSON or schema-wrapped tool calls (mitigated by `tryExtractTextToolCalls` and budget termination).
 - **Phase 08 Local Voice Constraints**: VS Code Webviews enforce Chromium `Permissions-Policy: microphone=()` and lack `crossOriginIsolated` headers (`SharedArrayBuffer`), so `@moonshine-ai/moonshine-wasm` (`v0.1.6`) executes inside the Node Extension Host while `WebviewAudioEngine` falls back cleanly in `auto` mode to `HostAudioCaptureService` (zero-dependency `winmm.dll` WinMM capture on Windows; `rec`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux). Moonshine `0.1.6` bundled Piper WASM currently throws `voices_dir is not a directory: /en_us/piper-voices` when loaded from memory, and CPU WASM Kokoro neural TTS takes ~4.4–13.2s per utterance; consequently, fast offline OS speech synthesis (`os` — ~503ms cold / ~20ms warm WAV on Windows `System.Speech`, `/usr/bin/say` on macOS, or `pico2wave`/`espeak-ng`/`espeak` on Linux) is the default `<2s` engine, with `moonshine_kokoro` selectable in settings. On Linux hosts without an installed ALSA/PulseAudio recorder or speech CLI, microphone fallback / OS TTS reports an explicit missing-tool diagnostic.
 - **Automated Mocks vs Live VS Code Desktop Verification**: Vitest tests (`tests/mocks/vscode.ts`) and `npm run verify:bundle` validate against a mocked VS Code API host; the interactive Electron Extension Development Host checklist above must still be verified manually inside Desktop VS Code (`F5`).
 
@@ -263,4 +278,4 @@ Metric definitions:
 - **Phase 06 — Google ADK & Agent Orchestration** (Implemented; ADK sidecar, Ollama provider, 9 narrow tools, `AgentCard`, automated CI & bundle checks verified; live VS Code `F5` Electron walkthrough pending)
 - **Phase 07 — Unified Conversation & Personality** (Implemented; unified `ConversationManager`, SQLite v4 session persistence, 5 personality modes, bounded contextual humour, `ConversationCard`, and automated tests; live VS Code `F5` Electron walkthrough pending)
 - **Phase 08 — Local Voice Interaction** (Implemented; `@moonshine-ai/moonshine-wasm@0.1.6` MIT STT + MIT G2P/Kokoro + fast offline OS WAV TTS, VAD + push-to-talk, editable transcript confirmation, host capture fallback, output device routing, barge-in interruption, and unified `ConversationManager` integration; live VS Code `F5` Electron audio walkthrough pending)
-- **Phase 09+ — Cross-Session Investigation Memory Recall** (Planned: wire structured historical investigation memory into `retrievePreviousInvestigation`)
+- **Phase 09 — Memory & Investigation Continuity** (Implemented; SQLite v5 investigation memory, workspace/SHA-256/index-version stale validation, live `retrievePreviousInvestigation` recall, approved notes, project summaries, retention pruning, optional external research provider abstraction, and `MemoryCard`; live VS Code `F5` walkthrough pending)

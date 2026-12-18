@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_LLM_SETTINGS,
+  DEFAULT_MEMORY_SETTINGS,
   DEFAULT_PERSONALITY_CONFIG,
   DEFAULT_SETTINGS,
   DEFAULT_VOICE_SETTINGS,
@@ -69,6 +70,22 @@ describe("normalizeSettings", () => {
         humourLevel: "high",
       },
       voice: DEFAULT_VOICE_SETTINGS,
+      memory: DEFAULT_MEMORY_SETTINGS,
+    });
+
+    const clampedMemory = normalizeSettings({
+      memory: {
+        enabled: false,
+        maxInvestigations: 9999,
+        retentionDays: 0,
+        allowExternalResearch: true,
+      },
+    });
+    expect(clampedMemory.memory).toEqual({
+      enabled: false,
+      maxInvestigations: 500,
+      retentionDays: 1,
+      allowExternalResearch: true,
     });
 
     const proSettings = normalizeSettings({

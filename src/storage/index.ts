@@ -22,6 +22,12 @@ export {
   type ManagedSqliteConnection,
   type SqliteConnectionOptions,
 } from "./sqliteDatabase.js";
+export {
+  InMemoryMemoryStore,
+  SqliteMemoryStore,
+  type InvestigationMemoryStore,
+  type MemoryRetentionResult,
+} from "./memoryStore.js";
 export type {
   DatabasePragmasReport,
   IncrementalIndexStats,

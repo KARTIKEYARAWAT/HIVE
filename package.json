@@ -89,6 +89,14 @@
       {
         "command": "hive.stopVoice",
         "title": "HIVE: Stop Voice Input / Playback"
+      },
+      {
+        "command": "hive.resumeInvestigation",
+        "title": "HIVE: Resume Previous Investigation"
+      },
+      {
+        "command": "hive.clearMemoryHistory",
+        "title": "HIVE: Clear Investigation Memory History"
       }
     ],
     "configuration": {
@@ -328,6 +336,30 @@
           "minimum": 5000,
           "maximum": 120000,
           "description": "Maximum single-turn recording duration in milliseconds before automatic stop."
+        },
+        "hive.memory.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist workspace-linked investigations, source evidence hashes, project summaries, and approved user notes locally in SQLite."
+        },
+        "hive.memory.maxInvestigations": {
+          "type": "number",
+          "default": 50,
+          "minimum": 5,
+          "maximum": 500,
+          "description": "Maximum number of stored investigations retained per installation."
+        },
+        "hive.memory.retentionDays": {
+          "type": "number",
+          "default": 90,
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "Retention period in days for completed or interrupted investigations before automatic pruning."
+        },
+        "hive.memory.allowExternalResearch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional external documentation research provider toggle (disabled by default; local-first coding never requires internet access)."
         }
       }
     }

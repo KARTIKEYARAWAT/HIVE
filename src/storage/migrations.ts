@@ -8,7 +8,7 @@ export interface MigrationDefinition {
   readonly statements: readonly string[];
 }
 
-export const LATEST_SCHEMA_VERSION = 4;
+export const LATEST_SCHEMA_VERSION = 5;
 
 export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
   {
@@ -248,6 +248,105 @@ export const SCHEMA_MIGRATIONS: readonly MigrationDefinition[] = [
         created_at TEXT NOT NULL
       );`,
       `CREATE INDEX IF NOT EXISTS idx_conv_messages_session_seq ON conversation_messages(session_id, seq);`,
+    ],
+  },
+  {
+    version: 5,
+    name: "investigation_memory_continuity_v5",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS project_summaries (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL UNIQUE,
+        workspace_name TEXT NOT NULL,
+        summary_text TEXT NOT NULL,
+        architecture_notes TEXT NOT NULL,
+        key_modules_json TEXT NOT NULL,
+        index_version TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE TABLE IF NOT EXISTS investigations (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        workspace_id TEXT NOT NULL,
+        workspace_name TEXT NOT NULL,
+        workspace_roots_json TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        progress_summary TEXT NOT NULL,
+        completed_steps_json TEXT NOT NULL,
+        findings_summary TEXT NOT NULL,
+        insufficient_evidence INTEGER NOT NULL DEFAULT 0,
+        clarification_required INTEGER NOT NULL DEFAULT 0,
+        clarification_prompt TEXT,
+        index_version TEXT,
+        runtime TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_resumed_at TEXT
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_investigations_workspace_updated ON investigations(workspace_id, updated_at DESC);`,
+      `CREATE INDEX IF NOT EXISTS idx_investigations_updated ON investigations(updated_at DESC);`,
+      `CREATE TABLE IF NOT EXISTS investigation_sources (
+        id TEXT PRIMARY KEY,
+        investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+        root_id TEXT,
+        root_name TEXT,
+        relative_path TEXT NOT NULL,
+        absolute_path TEXT,
+        symbol_name TEXT,
+        symbol_kind TEXT,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        file_hash TEXT,
+        index_version TEXT,
+        snippet_preview TEXT NOT NULL,
+        essential INTEGER NOT NULL DEFAULT 1,
+        validation_status TEXT NOT NULL DEFAULT 'valid',
+        stale_reason TEXT,
+        validated_start_line INTEGER,
+        validated_end_line INTEGER,
+        validated_symbol_name TEXT,
+        current_file_hash TEXT
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_inv_sources_investigation ON investigation_sources(investigation_id);`,
+      `CREATE TABLE IF NOT EXISTS investigation_tool_runs (
+        id TEXT PRIMARY KEY,
+        investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        tool_name TEXT NOT NULL,
+        args_summary TEXT NOT NULL,
+        result_summary TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_inv_tool_runs_investigation ON investigation_tool_runs(investigation_id, seq);`,
+      `CREATE TABLE IF NOT EXISTS memory_notes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        investigation_id TEXT REFERENCES investigations(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        approved_by_user INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_memory_notes_workspace ON memory_notes(workspace_id, updated_at DESC);`,
+      `CREATE TABLE IF NOT EXISTS investigation_research (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        investigation_id TEXT REFERENCES investigations(id) ON DELETE SET NULL,
+        query TEXT NOT NULL,
+        source_title TEXT NOT NULL,
+        source_url TEXT NOT NULL,
+        snippet TEXT NOT NULL,
+        retrieved_at TEXT NOT NULL,
+        published_at TEXT,
+        origin TEXT NOT NULL DEFAULT 'external_research'
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_inv_research_workspace ON investigation_research(workspace_id, retrieved_at DESC);`,
     ],
   },
 ];

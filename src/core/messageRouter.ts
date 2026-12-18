@@ -11,6 +11,8 @@ import {
   type ExtensionToWebviewMessage,
   type HumourLevel,
   type InvestigationMode,
+  type InvestigationResumeResult,
+  type MemorySnapshotPayload,
   type NavigationOutcome,
   type NavigationSourceReference,
   type PersonalityMode,
@@ -127,6 +129,27 @@ export interface VoiceBridgeActions {
   stopSpeaking(reason?: "user" | "interrupt" | "error" | "dispose"): void;
 }
 
+export interface MemoryBridgeActions {
+  getSnapshot(workspaceId?: string): MemorySnapshotPayload;
+  resumeInvestigation(investigationId: string): Promise<InvestigationResumeResult>;
+  deleteInvestigation(investigationId: string): boolean;
+  addNote(input: {
+    readonly title: string;
+    readonly content: string;
+    readonly investigationId?: string;
+  }): MemorySnapshotPayload;
+  deleteNote(noteId: string): MemorySnapshotPayload;
+  saveProjectSummary(input: {
+    readonly summaryText: string;
+    readonly architectureNotes?: string;
+    readonly keyModules?: readonly string[];
+  }): MemorySnapshotPayload;
+  deleteProjectSummary(summaryId: string): MemorySnapshotPayload;
+  deleteExternalResearch(researchId: string): MemorySnapshotPayload;
+  clearAll(workspaceId?: string): MemorySnapshotPayload;
+  runRetention(): MemorySnapshotPayload;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -148,6 +171,7 @@ export class MessageRouter {
   private readonly agentActions: AgentBridgeActions | undefined;
   private readonly conversationActions: ConversationBridgeActions | undefined;
   private readonly voiceActions: VoiceBridgeActions | undefined;
+  private readonly memoryActions: MemoryBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -160,6 +184,7 @@ export class MessageRouter {
     agentActions?: AgentBridgeActions;
     conversationActions?: ConversationBridgeActions;
     voiceActions?: VoiceBridgeActions;
+    memoryActions?: MemoryBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
@@ -170,6 +195,7 @@ export class MessageRouter {
     this.agentActions = options.agentActions;
     this.conversationActions = options.conversationActions;
     this.voiceActions = options.voiceActions;
+    this.memoryActions = options.memoryActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -241,6 +267,21 @@ export class MessageRouter {
     });
   }
 
+  async sendMemoryState(
+    transport: MessageTransport,
+    snapshot?: MemorySnapshotPayload
+  ): Promise<void> {
+    if (this.memoryActions === undefined && snapshot === undefined) {
+      return;
+    }
+    const resolved = snapshot ?? this.memoryActions!.getSnapshot();
+    await this.safePost(transport, {
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:state",
+      payload: resolved,
+    });
+  }
+
   async sendScanProgress(
     transport: MessageTransport,
     progress: ScanProgressNotification
@@ -282,6 +323,7 @@ export class MessageRouter {
         await this.sendSnapshot(transport);
         await this.sendConversationState(transport);
         await this.sendVoiceState(transport);
+        await this.sendMemoryState(transport);
         await this.sendDiagnosticEvent(
           transport,
           "info",
@@ -654,6 +696,101 @@ export class MessageRouter {
       case "voice:stopSpeaking":
         this.voiceActions?.stopSpeaking("user");
         return;
+
+      case "memory:refresh":
+        await this.sendMemoryState(
+          transport,
+          this.memoryActions?.getSnapshot(message.payload?.workspaceId)
+        );
+        return;
+
+      case "memory:resumeInvestigation": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const resumed = await this.memoryActions.resumeInvestigation(
+          message.payload.investigationId
+        );
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:resumed",
+          payload: resumed,
+        });
+        await this.sendMemoryState(transport);
+        return;
+      }
+
+      case "memory:deleteInvestigation": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        this.memoryActions.deleteInvestigation(message.payload.investigationId);
+        await this.sendMemoryState(transport);
+        return;
+      }
+
+      case "memory:addNote": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.addNote(message.payload);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:deleteNote": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.deleteNote(message.payload.noteId);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:saveProjectSummary": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.saveProjectSummary(message.payload);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:deleteProjectSummary": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.deleteProjectSummary(message.payload.summaryId);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:deleteExternalResearch": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.deleteExternalResearch(message.payload.researchId);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:clearAll": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.clearAll(message.payload?.workspaceId);
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
+
+      case "memory:runRetention": {
+        if (this.memoryActions === undefined) {
+          return;
+        }
+        const snapshot = this.memoryActions.runRetention();
+        await this.sendMemoryState(transport, snapshot);
+        return;
+      }
     }
   }
 

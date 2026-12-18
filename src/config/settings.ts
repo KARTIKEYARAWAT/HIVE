@@ -5,6 +5,7 @@ import type {
   LlmProviderKind,
   LlmSettings,
   LogLevel,
+  MemorySettings,
   PersonalityConfig,
   PersonalityMode,
   ScannerSettings,
@@ -57,6 +58,13 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   maxRecordingMs: 30_000,
 };
 
+export const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
+  enabled: true,
+  maxInvestigations: 50,
+  retentionDays: 90,
+  allowExternalResearch: false,
+};
+
 export const DEFAULT_SETTINGS: HiveSettings = {
   logLevel: "info",
   autoRefreshOnFocus: true,
@@ -64,6 +72,7 @@ export const DEFAULT_SETTINGS: HiveSettings = {
   llm: DEFAULT_LLM_SETTINGS,
   personality: DEFAULT_PERSONALITY_CONFIG,
   voice: DEFAULT_VOICE_SETTINGS,
+  memory: DEFAULT_MEMORY_SETTINGS,
 };
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>([
@@ -351,6 +360,32 @@ export function normalizeVoiceSettings(
   };
 }
 
+function normalizeMemorySettings(
+  raw: Partial<Record<keyof MemorySettings, unknown>> | undefined
+): MemorySettings {
+  const input = raw ?? {};
+  return {
+    enabled:
+      typeof input.enabled === "boolean" ? input.enabled : DEFAULT_MEMORY_SETTINGS.enabled,
+    maxInvestigations: clampInteger(
+      input.maxInvestigations,
+      DEFAULT_MEMORY_SETTINGS.maxInvestigations,
+      5,
+      500
+    ),
+    retentionDays: clampInteger(
+      input.retentionDays,
+      DEFAULT_MEMORY_SETTINGS.retentionDays,
+      1,
+      3650
+    ),
+    allowExternalResearch:
+      typeof input.allowExternalResearch === "boolean"
+        ? input.allowExternalResearch
+        : DEFAULT_MEMORY_SETTINGS.allowExternalResearch,
+  };
+}
+
 export interface RawHiveSettingsInput {
   readonly logLevel?: unknown;
   readonly autoRefreshOnFocus?: unknown;
@@ -358,6 +393,7 @@ export interface RawHiveSettingsInput {
   readonly llm?: Partial<Record<keyof LlmSettings, unknown>> | undefined;
   readonly personality?: Partial<Record<keyof PersonalityConfig, unknown>> | undefined;
   readonly voice?: Partial<Record<keyof VoiceSettings, unknown>> | undefined;
+  readonly memory?: Partial<Record<keyof MemorySettings, unknown>> | undefined;
 }
 
 /**
@@ -377,5 +413,6 @@ export function normalizeSettings(input: RawHiveSettingsInput): HiveSettings {
     llm: normalizeLlmSettings(input.llm),
     personality: normalizePersonalityConfig(input.personality),
     voice: normalizeVoiceSettings(input.voice),
+    memory: normalizeMemorySettings(input.memory),
   };
 }

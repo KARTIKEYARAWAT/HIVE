@@ -42,6 +42,14 @@ const REQUIRED_TABLES = [
   "symbol_references",
   "indexing_metadata",
   "symbols_fts",
+  "conversations",
+  "conversation_messages",
+  "project_summaries",
+  "investigations",
+  "investigation_sources",
+  "investigation_tool_runs",
+  "memory_notes",
+  "investigation_research",
 ] as const;
 
 function configurePragmas(db: Database, busyTimeoutMs: number): DatabasePragmasReport {

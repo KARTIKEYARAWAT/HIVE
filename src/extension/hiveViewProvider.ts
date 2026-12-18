@@ -141,6 +141,13 @@ export class HiveViewProvider implements vscode.WebviewViewProvider {
     await this.messageRouter.sendConversationState(this.activeTransport);
   }
 
+  async refreshMemory(): Promise<void> {
+    if (this.activeTransport === undefined) {
+      return;
+    }
+    await this.messageRouter.sendMemoryState(this.activeTransport);
+  }
+
   async postMessage(message: Parameters<MessageTransport["postMessage"]>[0]): Promise<void> {
     if (this.activeTransport === undefined) {
       return;

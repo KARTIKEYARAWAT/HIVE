@@ -10,6 +10,8 @@ import {
   type HiveSettings,
   type HumourLevel,
   type InvestigationMode,
+  type InvestigationResumeResult,
+  type MemorySnapshotPayload,
   type NavigationOutcome,
   type NavigationSourceReference,
   type PersonalityMode,
@@ -23,6 +25,7 @@ import { CapabilitiesList } from "./components/CapabilitiesList.js";
 import { ConversationCard } from "./components/ConversationCard.js";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel.js";
 import { Header, type ConnectionState } from "./components/Header.js";
+import { MemoryCard } from "./components/MemoryCard.js";
 import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummaryCard.js";
 import { SearchCard } from "./components/SearchCard.js";
 import { WorkspaceCard } from "./components/WorkspaceCard.js";
@@ -50,6 +53,8 @@ export function App(): JSX.Element {
   const [voiceState, setVoiceState] = useState<VoiceSessionState | null>(null);
   const [voiceLocalError, setVoiceLocalError] = useState<string | null>(null);
   const [voiceFallbackNotice, setVoiceFallbackNotice] = useState<string | null>(null);
+  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshotPayload | null>(null);
+  const [lastResumeResult, setLastResumeResult] = useState<InvestigationResumeResult | null>(null);
   const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
   const settingsRef = useRef<HiveSettings | null>(null);
   const voiceStateRef = useRef<VoiceSessionState | null>(null);
@@ -269,6 +274,17 @@ export function App(): JSX.Element {
             audioEngine.stopCapture();
           }
           audioEngine.stopPlayback();
+          return;
+
+        case "memory:state":
+          setMemorySnapshot(data.payload);
+          if (data.payload.lastResumeResult !== undefined) {
+            setLastResumeResult(data.payload.lastResumeResult);
+          }
+          return;
+
+        case "memory:resumed":
+          setLastResumeResult(data.payload);
           return;
 
         case "diagnostics:pong": {
@@ -829,6 +845,99 @@ export function App(): JSX.Element {
     });
   }, []);
 
+  const handleRefreshMemory = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "memory:refresh" });
+  }, []);
+
+  const handleResumeInvestigation = useCallback((investigationId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:resumeInvestigation",
+      payload: { investigationId },
+    });
+  }, []);
+
+  const handleContinueInvestigation = useCallback((resumed: InvestigationResumeResult) => {
+    if (!resumed.investigation) {
+      return;
+    }
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "conversation:send",
+      payload: {
+        query: `Continue previous investigation "${resumed.investigation.goal}".\n\n${resumed.resumeContextSummary}`,
+        mode: "investigate",
+        modality: "text",
+      },
+    });
+  }, []);
+
+  const handleDeleteInvestigation = useCallback((investigationId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:deleteInvestigation",
+      payload: { investigationId },
+    });
+  }, []);
+
+  const handleAddMemoryNote = useCallback(
+    (input: { readonly title: string; readonly content: string; readonly investigationId?: string }) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "memory:addNote",
+        payload: input,
+      });
+    },
+    []
+  );
+
+  const handleDeleteMemoryNote = useCallback((noteId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:deleteNote",
+      payload: { noteId },
+    });
+  }, []);
+
+  const handleSaveProjectSummary = useCallback(
+    (input: {
+      readonly summaryText: string;
+      readonly architectureNotes?: string;
+      readonly keyModules?: readonly string[];
+    }) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "memory:saveProjectSummary",
+        payload: input,
+      });
+    },
+    []
+  );
+
+  const handleDeleteProjectSummary = useCallback((summaryId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:deleteProjectSummary",
+      payload: { summaryId },
+    });
+  }, []);
+
+  const handleDeleteExternalResearch = useCallback((researchId: string) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "memory:deleteExternalResearch",
+      payload: { researchId },
+    });
+  }, []);
+
+  const handleRunRetention = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "memory:runRetention" });
+  }, []);
+
+  const handleClearMemory = useCallback(() => {
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "memory:clearAll" });
+  }, []);
+
   return (
     <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
       <Header connectionState={connectionState} version={status?.extensionVersion} />
@@ -888,6 +997,23 @@ export function App(): JSX.Element {
         state={agentState}
         onInvestigate={handleInvestigate}
         onCancel={handleCancelInvestigation}
+        onNavigate={handleNavigate}
+      />
+
+      <MemoryCard
+        snapshot={memorySnapshot}
+        resumeResult={lastResumeResult}
+        onRefresh={handleRefreshMemory}
+        onResumeInvestigation={handleResumeInvestigation}
+        onContinueInvestigation={handleContinueInvestigation}
+        onDeleteInvestigation={handleDeleteInvestigation}
+        onAddNote={handleAddMemoryNote}
+        onDeleteNote={handleDeleteMemoryNote}
+        onSaveProjectSummary={handleSaveProjectSummary}
+        onDeleteProjectSummary={handleDeleteProjectSummary}
+        onDeleteExternalResearch={handleDeleteExternalResearch}
+        onRunRetention={handleRunRetention}
+        onClearAll={handleClearMemory}
         onNavigate={handleNavigate}
       />
 

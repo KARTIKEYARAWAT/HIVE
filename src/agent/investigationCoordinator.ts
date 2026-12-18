@@ -37,6 +37,17 @@ export interface InvestigationCoordinatorDeps {
   readonly getRepository: () => HiveIndexRepository | undefined;
   readonly getSelectedCode?: SelectionContextProvider;
   readonly openSourceLocation?: NavigateToLocationFn;
+  readonly retrievePreviousInvestigation?: (query: string) => Promise<Record<string, unknown>>;
+  readonly onInvestigationCompleted?: (info: {
+    readonly state: AgentInvestigationState;
+    readonly toolRuns: readonly {
+      readonly toolName: string;
+      readonly argsSummary: string;
+      readonly resultSummary: string;
+      readonly ok: boolean;
+      readonly durationMs: number;
+    }[];
+  }) => Promise<void> | void;
   readonly baseDistDir?: string;
   readonly logger: Logger;
   readonly modelProviderOverride?: ModelProviderAdapter;
@@ -161,11 +172,16 @@ export class InvestigationCoordinator {
     const isSuperseded = (): boolean => this.runSequence !== runSeq;
 
     const onExternalAbort = (): void => controller.abort();
-    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (options.signal?.aborted) {
+      controller.abort();
+    } else {
+      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    }
 
     const startedMs = Date.now();
     const steps: AgentTraceStep[] = [];
     const collectedEvidence: RetrievalEvidenceItem[] = [];
+    let runToolRegistry: HiveToolRegistry | undefined;
 
     let state: AgentInvestigationState = {
       runId,
@@ -389,7 +405,8 @@ export class InvestigationCoordinator {
         maxToolCallsPerRun: llmSettings.maxToolCalls,
       };
       // Per-run isolated registry avoids shared mutable call counts/audit logs across concurrent or superseded runs.
-      const runToolRegistry = new HiveToolRegistry();
+      const activeToolRegistry = new HiveToolRegistry();
+      runToolRegistry = activeToolRegistry;
       const toolDeps: ToolExecutionDeps = {
         retriever: this.deps.retriever,
         getRoots: this.deps.getRoots,
@@ -399,6 +416,9 @@ export class InvestigationCoordinator {
         ...(this.deps.openSourceLocation
           ? { openSourceLocation: this.deps.openSourceLocation }
           : {}),
+        ...(this.deps.retrievePreviousInvestigation
+          ? { retrievePreviousInvestigation: this.deps.retrievePreviousInvestigation }
+          : {}),
         policy,
         logger: this.logger,
         onEvidenceCollected: (items) => {
@@ -406,7 +426,7 @@ export class InvestigationCoordinator {
           publish({});
         },
       };
-      const declarations = runToolRegistry.getDeclarations();
+      const declarations = activeToolRegistry.getDeclarations();
       const runtimeAdapter = this.createRuntimeAdapter(resolvedRuntime, llmSettings);
       let accumulatedText = "";
 
@@ -426,7 +446,7 @@ export class InvestigationCoordinator {
           temperature: 0.1,
           signal: controller.signal,
         },
-        (toolName, args, signal) => runToolRegistry.executeTool(toolName, args, toolDeps, signal),
+        (toolName, args, signal) => activeToolRegistry.executeTool(toolName, args, toolDeps, signal),
         declarations
       )) {
         if (event.type === "workflow_stage") {
@@ -501,6 +521,23 @@ export class InvestigationCoordinator {
       options.signal?.removeEventListener("abort", onExternalAbort);
       if (this.activeRun?.runId === runId) {
         this.activeRun = null;
+      }
+      if (trimmedQuery.length > 0 && state.status !== "running" && this.deps.onInvestigationCompleted) {
+        const toolRuns = (runToolRegistry?.getAuditLog() ?? []).map((entry) => ({
+          toolName: entry.toolName,
+          argsSummary: entry.argsSummary,
+          resultSummary: entry.errorMessage ?? (entry.ok ? "ok" : "failed"),
+          ok: entry.ok,
+          durationMs: entry.durationMs,
+        }));
+        try {
+          await this.deps.onInvestigationCompleted({ state, toolRuns });
+        } catch (memoryError) {
+          this.logger.warn("Failed to persist investigation memory record", {
+            runId,
+            error: memoryError instanceof Error ? memoryError.message : String(memoryError),
+          });
+        }
       }
     }
   }

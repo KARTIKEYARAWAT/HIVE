@@ -524,17 +524,23 @@ export function createDefaultHiveTools(): readonly RegisteredHiveTool[] {
 
   const retrievePreviousInvestigation = createTypedTool(
     "retrievePreviousInvestigation",
-    "Retrieve stored prior investigations when persistent memory is enabled.",
+    "Retrieve stored prior investigations with live workspace and source hash revalidation.",
     retrievePreviousInvestigationSchema,
-    async (args) => ({
-      ok: true,
-      data: {
-        available: false,
-        query: args.query,
-        reason:
-          "Persistent investigation memory is not implemented in Phase 06 (scheduled for Phase 07+). Inspect the active workspace instead.",
-      },
-    })
+    async (args, deps) => {
+      if (deps.retrievePreviousInvestigation) {
+        const result = await deps.retrievePreviousInvestigation(args.query);
+        return { ok: true, data: result };
+      }
+      return {
+        ok: true,
+        data: {
+          available: false,
+          query: args.query,
+          reason:
+            "Persistent investigation memory is not connected in this runtime context. Inspect the active workspace instead.",
+        },
+      };
+    }
   );
 
   return [

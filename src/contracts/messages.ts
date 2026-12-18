@@ -228,6 +228,152 @@ export interface VoiceSessionState {
   readonly errorMessage: string | null;
 }
 
+export interface MemorySettings {
+  readonly enabled: boolean;
+  readonly maxInvestigations: number;
+  readonly retentionDays: number;
+  readonly allowExternalResearch: boolean;
+}
+
+export type InvestigationLifecycleStatus =
+  | "in_progress"
+  | "completed"
+  | "interrupted"
+  | "failed"
+  | "cancelled";
+
+export type SourceValidationStatus =
+  | "valid"
+  | "moved"
+  | "modified_hash"
+  | "missing_file"
+  | "workspace_mismatch"
+  | "unverified";
+
+export interface InvestigationSourceRecord {
+  readonly id: string;
+  readonly investigationId: string;
+  readonly rootId: string | null;
+  readonly rootName: string | null;
+  readonly relativePath: string;
+  readonly absolutePath: string | null;
+  readonly symbolName: string | null;
+  readonly symbolKind: string | null;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly fileHash: string | null;
+  readonly indexVersion: string | null;
+  readonly snippetPreview: string;
+  readonly essential: boolean;
+  readonly validationStatus: SourceValidationStatus;
+  readonly staleReason: string | null;
+  readonly validatedStartLine?: number;
+  readonly validatedEndLine?: number;
+  readonly validatedSymbolName?: string | null;
+  readonly currentFileHash?: string | null;
+}
+
+export interface InvestigationToolRunSummary {
+  readonly id: string;
+  readonly investigationId: string;
+  readonly toolName: string;
+  readonly argsSummary: string;
+  readonly resultSummary: string;
+  readonly ok: boolean;
+  readonly durationMs: number;
+  readonly createdAt: string;
+}
+
+export interface InvestigationMemoryRecord {
+  readonly id: string;
+  readonly sessionId: string | null;
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly workspaceRootPaths: readonly string[];
+  readonly goal: string;
+  readonly mode: InvestigationMode;
+  readonly status: InvestigationLifecycleStatus;
+  readonly progressSummary: string;
+  readonly completedSteps: readonly string[];
+  readonly findingsSummary: string;
+  readonly insufficientEvidence: boolean;
+  readonly clarificationRequired: boolean;
+  readonly clarificationPrompt: string | null;
+  readonly indexVersion: string | null;
+  readonly runtime: AgentRuntimeKind;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastResumedAt: string | null;
+  readonly sources: readonly InvestigationSourceRecord[];
+  readonly toolRuns: readonly InvestigationToolRunSummary[];
+}
+
+export interface ProjectSummaryRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly summaryText: string;
+  readonly architectureNotes: string;
+  readonly keyModules: readonly string[];
+  readonly indexVersion: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ApprovedUserNoteRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly investigationId: string | null;
+  readonly title: string;
+  readonly content: string;
+  readonly approvedByUser: true;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ExternalResearchRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly investigationId: string | null;
+  readonly query: string;
+  readonly sourceTitle: string;
+  readonly sourceUrl: string;
+  readonly snippet: string;
+  readonly retrievedAt: string;
+  readonly publishedAt: string | null;
+  readonly origin: "external_research";
+}
+
+export interface InvestigationResumeResult {
+  readonly ok: boolean;
+  readonly investigation: InvestigationMemoryRecord | null;
+  readonly workspaceMatched: boolean;
+  readonly workspaceMatchReason: string | null;
+  readonly indexVersionMatched: boolean;
+  readonly previousIndexVersion: string | null;
+  readonly currentIndexVersion: string | null;
+  readonly validSources: readonly InvestigationSourceRecord[];
+  readonly staleSources: readonly InvestigationSourceRecord[];
+  readonly missingFiles: readonly string[];
+  readonly modifiedFiles: readonly string[];
+  readonly clarificationRequired: boolean;
+  readonly clarificationPrompt: string | null;
+  readonly resumeContextSummary: string;
+  readonly errorMessage: string | null;
+}
+
+export interface MemorySnapshotPayload {
+  readonly enabled: boolean;
+  readonly workspaceId: string | null;
+  readonly workspaceName: string;
+  readonly currentIndexVersion: string | null;
+  readonly investigations: readonly InvestigationMemoryRecord[];
+  readonly projectSummary: ProjectSummaryRecord | null;
+  readonly notes: readonly ApprovedUserNoteRecord[];
+  readonly externalResearch: readonly ExternalResearchRecord[];
+  readonly lastResumeResult: InvestigationResumeResult | null;
+}
+
 export interface HiveSettings {
   readonly logLevel: LogLevel;
   readonly autoRefreshOnFocus: boolean;
@@ -235,6 +381,7 @@ export interface HiveSettings {
   readonly llm?: LlmSettings;
   readonly personality?: PersonalityConfig;
   readonly voice?: VoiceSettings;
+  readonly memory?: MemorySettings;
 }
 
 export interface WorkspaceFolderSummary {
@@ -539,6 +686,77 @@ export type WebviewToExtensionMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:refresh";
+      readonly payload?: {
+        readonly workspaceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:resumeInvestigation";
+      readonly payload: {
+        readonly investigationId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:deleteInvestigation";
+      readonly payload: {
+        readonly investigationId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:addNote";
+      readonly payload: {
+        readonly title: string;
+        readonly content: string;
+        readonly investigationId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:deleteNote";
+      readonly payload: {
+        readonly noteId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:saveProjectSummary";
+      readonly payload: {
+        readonly summaryText: string;
+        readonly architectureNotes?: string;
+        readonly keyModules?: readonly string[];
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:deleteProjectSummary";
+      readonly payload: {
+        readonly summaryId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:deleteExternalResearch";
+      readonly payload: {
+        readonly researchId: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:clearAll";
+      readonly payload?: {
+        readonly workspaceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:runRetention";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:ping";
       readonly payload: {
         readonly nonce: string;
@@ -621,6 +839,16 @@ export type ExtensionToWebviewMessage =
       readonly payload: {
         readonly reason: "user" | "interrupt" | "error" | "dispose";
       };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:state";
+      readonly payload: MemorySnapshotPayload;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "memory:resumed";
+      readonly payload: InvestigationResumeResult;
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -1451,6 +1679,225 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
         message: { protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" },
       };
 
+    case "memory:refresh": {
+      const payload = raw["payload"];
+      if (payload !== undefined && !isRecord(payload)) {
+        return { ok: false, reason: "memory:refresh payload must be an object." };
+      }
+      const wsId = payload?.["workspaceId"];
+      if (wsId !== undefined && (typeof wsId !== "string" || wsId.trim() === "" || wsId.length > 128)) {
+        return { ok: false, reason: "memory:refresh payload.workspaceId must be a non-empty string." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:refresh",
+          ...(typeof wsId === "string" ? { payload: { workspaceId: wsId.trim() } } : {}),
+        },
+      };
+    }
+
+    case "memory:resumeInvestigation": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["investigationId"] !== "string" ||
+        payload["investigationId"].trim() === "" ||
+        payload["investigationId"].length > 128
+      ) {
+        return { ok: false, reason: "memory:resumeInvestigation requires a valid payload.investigationId." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:resumeInvestigation",
+          payload: { investigationId: payload["investigationId"].trim() },
+        },
+      };
+    }
+
+    case "memory:deleteInvestigation": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["investigationId"] !== "string" ||
+        payload["investigationId"].trim() === "" ||
+        payload["investigationId"].length > 128
+      ) {
+        return { ok: false, reason: "memory:deleteInvestigation requires a valid payload.investigationId." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:deleteInvestigation",
+          payload: { investigationId: payload["investigationId"].trim() },
+        },
+      };
+    }
+
+    case "memory:addNote": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["title"] !== "string" ||
+        payload["title"].trim() === "" ||
+        typeof payload["content"] !== "string" ||
+        payload["content"].trim() === ""
+      ) {
+        return { ok: false, reason: "memory:addNote requires non-empty payload.title and payload.content." };
+      }
+      const invId = payload["investigationId"];
+      if (invId !== undefined && (typeof invId !== "string" || invId.trim() === "" || invId.length > 128)) {
+        return { ok: false, reason: "memory:addNote payload.investigationId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:addNote",
+          payload: {
+            title: payload["title"].trim().slice(0, 160),
+            content: payload["content"].trim().slice(0, 4000),
+            ...(typeof invId === "string" ? { investigationId: invId.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "memory:deleteNote": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["noteId"] !== "string" ||
+        payload["noteId"].trim() === "" ||
+        payload["noteId"].length > 128
+      ) {
+        return { ok: false, reason: "memory:deleteNote requires a valid payload.noteId." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:deleteNote",
+          payload: { noteId: payload["noteId"].trim() },
+        },
+      };
+    }
+
+    case "memory:saveProjectSummary": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["summaryText"] !== "string" ||
+        payload["summaryText"].trim() === ""
+      ) {
+        return { ok: false, reason: "memory:saveProjectSummary requires a non-empty payload.summaryText." };
+      }
+      const archNotes = payload["architectureNotes"];
+      if (archNotes !== undefined && typeof archNotes !== "string") {
+        return { ok: false, reason: "memory:saveProjectSummary payload.architectureNotes must be a string." };
+      }
+      const keyModsRaw = payload["keyModules"];
+      if (
+        keyModsRaw !== undefined &&
+        (!Array.isArray(keyModsRaw) || !keyModsRaw.every((item) => typeof item === "string"))
+      ) {
+        return { ok: false, reason: "memory:saveProjectSummary payload.keyModules must be an array of strings." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:saveProjectSummary",
+          payload: {
+            summaryText: payload["summaryText"].trim().slice(0, 4000),
+            ...(typeof archNotes === "string"
+              ? { architectureNotes: archNotes.trim().slice(0, 4000) }
+              : {}),
+            ...(Array.isArray(keyModsRaw)
+              ? {
+                  keyModules: keyModsRaw
+                    .map((item) => item.trim())
+                    .filter((item) => item.length > 0)
+                    .slice(0, 40),
+                }
+              : {}),
+          },
+        },
+      };
+    }
+
+    case "memory:deleteProjectSummary": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["summaryId"] !== "string" ||
+        payload["summaryId"].trim() === "" ||
+        payload["summaryId"].length > 128
+      ) {
+        return { ok: false, reason: "memory:deleteProjectSummary requires a valid payload.summaryId." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:deleteProjectSummary",
+          payload: { summaryId: payload["summaryId"].trim() },
+        },
+      };
+    }
+
+    case "memory:deleteExternalResearch": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["researchId"] !== "string" ||
+        payload["researchId"].trim() === "" ||
+        payload["researchId"].length > 128
+      ) {
+        return {
+          ok: false,
+          reason: "memory:deleteExternalResearch requires a valid payload.researchId.",
+        };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:deleteExternalResearch",
+          payload: { researchId: payload["researchId"].trim() },
+        },
+      };
+    }
+
+    case "memory:clearAll": {
+      const payload = raw["payload"];
+      if (payload !== undefined && !isRecord(payload)) {
+        return { ok: false, reason: "memory:clearAll payload must be an object." };
+      }
+      const wsId = payload?.["workspaceId"];
+      if (wsId !== undefined && (typeof wsId !== "string" || wsId.trim() === "" || wsId.length > 128)) {
+        return { ok: false, reason: "memory:clearAll payload.workspaceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "memory:clearAll",
+          ...(typeof wsId === "string" ? { payload: { workspaceId: wsId.trim() } } : {}),
+        },
+      };
+    }
+
+    case "memory:runRetention":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "memory:runRetention" },
+      };
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -1495,6 +1942,8 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "voice:state" ||
     type === "voice:playAudio" ||
     type === "voice:stopAudio" ||
+    type === "memory:state" ||
+    type === "memory:resumed" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

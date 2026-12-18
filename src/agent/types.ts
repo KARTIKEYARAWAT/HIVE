@@ -100,6 +100,7 @@ export interface ToolExecutionDeps {
   readonly getRepository: () => HiveIndexRepository | undefined;
   readonly getSelectedCode?: SelectionContextProvider;
   readonly openSourceLocation?: NavigateToLocationFn;
+  readonly retrievePreviousInvestigation?: (query: string) => Promise<Record<string, unknown>>;
   readonly policy: ToolPermissionPolicy;
   readonly logger: Logger;
   readonly onEvidenceCollected?: (items: readonly RetrievalEvidenceItem[]) => void;

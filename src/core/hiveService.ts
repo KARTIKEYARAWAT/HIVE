@@ -16,6 +16,7 @@ export const PHASE_05_LABEL = "Phase 05 — VS Code Source Navigation";
 export const PHASE_06_LABEL = "Phase 06 — Google ADK & Agent Orchestration";
 export const PHASE_07_LABEL = "Phase 07 — Unified Conversation & Personality";
 export const PHASE_08_LABEL = "Phase 08 — Local Voice Interaction";
+export const PHASE_09_LABEL = "Phase 09 — Memory & Investigation Continuity";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -89,6 +90,14 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
     description:
       "Local Moonshine STT, VAD, local WAV speech synthesis, device selection, interruption, and unified conversation.",
   },
+  {
+    id: "memory",
+    name: "Memory & Investigation Continuity",
+    phase: "Phase 09",
+    status: "active",
+    description:
+      "SQLite investigation memory, workspace & SHA-256 source revalidation, stale evidence detection, approved notes, and retention.",
+  },
 ];
 
 /**
@@ -143,7 +152,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_08_LABEL,
+      phase: PHASE_09_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };
