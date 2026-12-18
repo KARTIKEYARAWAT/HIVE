@@ -21,6 +21,7 @@ import {
   splitSpeechChunks,
 } from "../../src/voice/ttsSynthesizer.js";
 import { VoiceManager } from "../../src/voice/voiceManager.js";
+import { resolveHostInputDevice } from "../../src/voice/deviceMapping.js";
 import { HostAudioCaptureService } from "../../src/voice/hostAudioCapture.js";
 import { HiveService } from "../../src/core/hiveService.js";
 import { MessageRouter } from "../../src/core/messageRouter.js";
@@ -536,5 +537,160 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     );
     expect(stopSpeakingSpy).toHaveBeenCalledWith("interrupt");
     expect(posted.some((m) => (m as { type?: string }).type === "conversation:state")).toBe(true);
+  });
+
+  it("maps opaque Webview device IDs safely onto matching host devices or defaults explicitly", async () => {
+    const knownDevices = [
+      {
+        id: "host:0",
+        label: "Microphone Array (Realtek(R) Au",
+        kind: "audioinput" as const,
+        backend: "host" as const,
+        isDefault: true,
+      },
+      {
+        id: "host:1",
+        label: "Blue Yeti Nano USB",
+        kind: "audioinput" as const,
+        backend: "host" as const,
+      },
+      {
+        id: "wv-realtek-hash",
+        label: "Default - Microphone Array (Realtek(R) Audio)",
+        kind: "audioinput" as const,
+        backend: "webview" as const,
+      },
+      {
+        id: "wv-usb-hash",
+        label: "Blue Yeti Nano USB",
+        kind: "audioinput" as const,
+        backend: "webview" as const,
+      },
+      {
+        id: "wv-unmatched-hash",
+        label: "Bluetooth Headset Hands-Free",
+        kind: "audioinput" as const,
+        backend: "webview" as const,
+      },
+    ];
+
+    expect(
+      resolveHostInputDevice({ requestedDeviceId: "host:1", knownDevices })
+    ).toMatchObject({
+      hostDeviceId: "host:1",
+      resolution: "explicit_host",
+      fallbackNotice: null,
+    });
+
+    // Exact normalized label match -> host:1
+    expect(
+      resolveHostInputDevice({ requestedDeviceId: "wv-usb-hash", knownDevices })
+    ).toMatchObject({
+      hostDeviceId: "host:1",
+      resolution: "mapped_by_label",
+    });
+
+    // Chromium "Default - " prefix + WinMM 31-char truncated prefix match -> host:0
+    expect(
+      resolveHostInputDevice({ requestedDeviceId: "wv-realtek-hash", knownDevices })
+    ).toMatchObject({
+      hostDeviceId: "host:0",
+      resolution: "mapped_by_label",
+    });
+
+    // Unmatched opaque ID -> explicit "default" with fallback notice
+    const unmatched = resolveHostInputDevice({
+      requestedDeviceId: "wv-unmatched-hash",
+      knownDevices,
+    });
+    expect(unmatched.hostDeviceId).toBe("default");
+    expect(unmatched.resolution).toBe("fallback_default");
+    expect(unmatched.fallbackNotice).toContain("Bluetooth Headset Hands-Free");
+
+    // Ambiguous duplicate host labels -> refuse unsafe guess and choose "default"
+    const ambiguous = resolveHostInputDevice({
+      requestedDeviceId: "wv-dup",
+      knownDevices: [
+        { id: "wv-dup", label: "USB Audio Device", kind: "audioinput", backend: "webview" },
+        { id: "host:0", label: "USB Audio Device", kind: "audioinput", backend: "host" },
+        { id: "host:1", label: "USB Audio Device", kind: "audioinput", backend: "host" },
+      ],
+    });
+    expect(ambiguous.hostDeviceId).toBe("default");
+    expect(ambiguous.resolution).toBe("fallback_default");
+
+    // Verify VoiceManager enforces mapping even when an opaque ID is selected before host startCapture.
+    const hostStartCalls: string[] = [];
+    let shouldFailHost = false;
+    const manager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => true,
+        ensureLoaded: async () => undefined,
+        createStreamingSession: () => ({
+          addAudio16k: () => undefined,
+          flushAndClose: () => "ok",
+          cancelAndClose: () => undefined,
+        }),
+        transcribeBatch16k: () => "ok",
+        dispose: () => undefined,
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({ logger: createTestLogger() }),
+      hostCapture: {
+        listInputDevices: async () => knownDevices.filter((d) => d.backend === "host"),
+        startCapture: async (opts) => {
+          hostStartCalls.push(opts.deviceId);
+          if (shouldFailHost) {
+            throw new Error("WinMM device busy");
+          }
+          return { stop: async () => undefined, kill: () => undefined };
+        },
+      },
+      getVoiceSettings: () => DEFAULT_VOICE_SETTINGS,
+      sendConversation: async () => {
+        throw new Error("unused");
+      },
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: () => undefined,
+        onStopAudio: () => undefined,
+      },
+    });
+
+    await manager.refreshDevices(knownDevices.filter((d) => d.backend === "webview"));
+
+    // Matching Webview ID -> maps cleanly to host:1 and updates selectedInputDeviceId truthfully.
+    await manager.selectDevices({ inputDeviceId: "wv-usb-hash" });
+    const mappedState = await manager.startCapture({ backend: "host" });
+    expect(hostStartCalls).toEqual(["host:1"]);
+    expect(mappedState.selectedInputDeviceId).toBe("host:1");
+    expect(mappedState.captureNotice).toContain("Blue Yeti Nano USB");
+
+    // Unmatched Webview ID -> falls back to "default" cleanly without passing "wv-unmatched-hash".
+    await manager.cancel();
+    await manager.selectDevices({ inputDeviceId: "wv-unmatched-hash" });
+    const fallbackState = await manager.startCapture({ backend: "host" });
+    expect(hostStartCalls).toEqual(["host:1", "default"]);
+    expect(fallbackState.selectedInputDeviceId).toBe("default");
+    expect(fallbackState.captureNotice).toContain("System Default Microphone");
+
+    // Explicit host:1 -> preserved verbatim without fallback notice.
+    await manager.cancel();
+    await manager.selectDevices({ inputDeviceId: "host:1" });
+    const explicitState = await manager.startCapture({ backend: "host", inputDeviceId: "host:1" });
+    expect(hostStartCalls).toEqual(["host:1", "default", "host:1"]);
+    expect(explicitState.selectedInputDeviceId).toBe("host:1");
+    expect(explicitState.captureNotice).toBeNull();
+
+    // Host fallback failure surfaces combined context + host failure cleanly.
+    await manager.cancel();
+    await manager.selectDevices({ inputDeviceId: "wv-unmatched-hash" });
+    shouldFailHost = true;
+    const failedFallbackState = await manager.startCapture({ backend: "host" });
+    expect(failedFallbackState.status).toBe("error");
+    expect(failedFallbackState.errorMessage).toContain("WinMM device busy");
+    expect(failedFallbackState.errorMessage).toContain("System Default Microphone");
+
+    manager.dispose();
   });
 });

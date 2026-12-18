@@ -17,6 +17,7 @@ export interface ConversationCardProps {
   readonly voiceState?: VoiceSessionState | null;
   readonly voiceSettings?: VoiceSettings | undefined;
   readonly voiceLocalError?: string | null;
+  readonly voiceLocalNotice?: string | null;
   readonly onSend: (query: string, mode: InvestigationMode, sessionId?: string) => void;
   readonly onCancel: (sessionId?: string) => void;
   readonly onNewSession: () => void;
@@ -61,6 +62,7 @@ export function ConversationCard({
   voiceState = null,
   voiceSettings,
   voiceLocalError = null,
+  voiceLocalNotice = null,
   onSend,
   onCancel,
   onNewSession,
@@ -319,6 +321,7 @@ export function ConversationCard({
             conversationRunning={isRunning}
             execMode={execMode}
             localError={voiceLocalError}
+            localNotice={voiceLocalNotice}
             onStartVoice={onStartVoice}
             onStopVoiceCapture={onStopVoiceCapture}
             onCancelVoice={onCancelVoice}

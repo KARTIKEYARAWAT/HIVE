@@ -200,6 +200,7 @@ export interface VoiceSessionState {
   readonly outputDevices: readonly VoiceAudioDevice[];
   readonly selectedInputDeviceId: string;
   readonly selectedOutputDeviceId: string;
+  readonly captureNotice?: string | null;
   readonly errorMessage: string | null;
 }
 

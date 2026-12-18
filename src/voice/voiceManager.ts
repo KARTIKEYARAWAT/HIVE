@@ -14,6 +14,7 @@ import {
   int16PcmToFloat32,
   resamplePcmMono,
 } from "./audioProcessing.js";
+import { isExplicitHostDeviceId, resolveHostInputDevice } from "./deviceMapping.js";
 import type { HostAudioCaptureAdapter, HostCaptureHandle } from "./hostAudioCapture.js";
 import type { StreamingSttSession, VoiceSttEngine } from "./moonshineEngine.js";
 import type { LocalTtsSynthesizer } from "./ttsSynthesizer.js";
@@ -109,6 +110,7 @@ export class VoiceManager {
       outputDevices: [],
       selectedInputDeviceId: settings.inputDeviceId,
       selectedOutputDeviceId: settings.outputDeviceId,
+      captureNotice: null,
       errorMessage: null,
     };
   }
@@ -142,6 +144,7 @@ export class VoiceManager {
     this.setState({
       selectedInputDeviceId: nextInput,
       selectedOutputDeviceId: nextOutput,
+      captureNotice: null,
     });
     if (this.deps.updateDevicePreference !== undefined) {
       await this.deps.updateDevicePreference({
@@ -185,7 +188,36 @@ export class VoiceManager {
             ? "webview"
             : "host";
 
-    const inputDeviceId = options?.inputDeviceId ?? this.state.selectedInputDeviceId;
+    const requestedInputDeviceId = options?.inputDeviceId ?? this.state.selectedInputDeviceId;
+    let resolvedInputDeviceId = requestedInputDeviceId;
+    let captureNotice: string | null = null;
+
+    if (backend === "host") {
+      const initialKnown = [...this.webviewDevices, ...this.hostDevices];
+      if (
+        requestedInputDeviceId !== "default" &&
+        !isExplicitHostDeviceId(requestedInputDeviceId, initialKnown) &&
+        this.hostDevices.length === 0
+      ) {
+        this.hostDevices = await this.deps.hostCapture.listInputDevices();
+        const inputDevices = mergeInputDevices(this.webviewDevices, this.hostDevices);
+        this.setState({ inputDevices });
+      }
+      const resolution = resolveHostInputDevice({
+        requestedDeviceId: requestedInputDeviceId,
+        knownDevices: [...this.webviewDevices, ...this.hostDevices],
+      });
+      resolvedInputDeviceId = resolution.hostDeviceId;
+      captureNotice = resolution.fallbackNotice;
+      if (resolution.resolution === "mapped_by_label" || resolution.resolution === "fallback_default") {
+        this.logger.info("Resolved cross-backend host microphone selection", {
+          requestedInputDeviceId,
+          resolvedInputDeviceId,
+          resolution: resolution.resolution,
+        });
+      }
+    }
+
     this.capturedPcm16kChunks = [];
     this.vad = new VoiceActivityDetector({
       sensitivity: settings.vadSensitivity,
@@ -197,6 +229,8 @@ export class VoiceManager {
         this.setState({
           status: "downloading_models",
           captureBackend: backend,
+          selectedInputDeviceId: resolvedInputDeviceId,
+          captureNotice,
           downloading: true,
           downloadProgress: 0,
           downloadLabel: `Loading Moonshine ${settings.sttModel} speech model...`,
@@ -239,7 +273,7 @@ export class VoiceManager {
 
       if (backend === "host") {
         this.activeHostCapture = await this.deps.hostCapture.startCapture({
-          deviceId: inputDeviceId,
+          deviceId: resolvedInputDeviceId,
           signal: controller.signal,
           onPcm16k: (samples) => {
             if (seq !== this.captureSeq || this.disposed) {
@@ -278,7 +312,8 @@ export class VoiceManager {
         partialTranscript: "",
         finalTranscript: "",
         awaitingConfirmation: false,
-        selectedInputDeviceId: inputDeviceId,
+        selectedInputDeviceId: resolvedInputDeviceId,
+        captureNotice,
         inputLevel: 0,
         errorMessage: null,
       });
@@ -286,13 +321,16 @@ export class VoiceManager {
       const wasCancelled = controller.signal.aborted;
       if (seq === this.captureSeq && !this.disposed) {
         await this.teardownActiveCapture();
+        const rawErr = error instanceof Error ? error.message : String(error);
         const message = wasCancelled
           ? "Voice capture cancelled."
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          : captureNotice !== null
+            ? `${captureNotice} ${rawErr}`
+            : rawErr;
         this.setState({
           status: wasCancelled ? "idle" : "error",
+          selectedInputDeviceId: resolvedInputDeviceId,
+          captureNotice: wasCancelled ? null : captureNotice,
           downloading: false,
           downloadProgress: null,
           downloadLabel: null,
@@ -614,6 +652,7 @@ export class VoiceManager {
       finalTranscript: "",
       awaitingConfirmation: false,
       inputLevel: 0,
+      captureNotice: null,
       errorMessage: null,
     });
     return this.state;

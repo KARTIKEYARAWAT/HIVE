@@ -28,6 +28,7 @@ import { SearchCard } from "./components/SearchCard.js";
 import { WorkspaceCard } from "./components/WorkspaceCard.js";
 import { sendToExtension } from "./vscodeApi.js";
 import { WebviewAudioEngine } from "./voice/webAudioEngine.js";
+import { isExplicitHostDeviceId, resolveHostInputDevice } from "../voice/deviceMapping.js";
 
 const MAX_DIAGNOSTIC_EVENTS = 10;
 
@@ -48,8 +49,10 @@ export function App(): JSX.Element {
   >([]);
   const [voiceState, setVoiceState] = useState<VoiceSessionState | null>(null);
   const [voiceLocalError, setVoiceLocalError] = useState<string | null>(null);
+  const [voiceFallbackNotice, setVoiceFallbackNotice] = useState<string | null>(null);
   const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
   const settingsRef = useRef<HiveSettings | null>(null);
+  const voiceStateRef = useRef<VoiceSessionState | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
@@ -142,11 +145,15 @@ export function App(): JSX.Element {
 
         case "voice:state":
           setVoiceState(data.payload);
+          voiceStateRef.current = data.payload;
           if (data.payload.status !== "listening") {
             audioEngine.stopCapture();
           }
           if (data.payload.status === "idle" || data.payload.status === "listening") {
             setVoiceLocalError(null);
+          }
+          if (data.payload.status === "idle" || data.payload.status === "error") {
+            setVoiceFallbackNotice(null);
           }
           return;
 
@@ -366,6 +373,10 @@ export function App(): JSX.Element {
 
   const handleSelectVoiceDevices = useCallback(
     (update: { readonly inputDeviceId?: string; readonly outputDeviceId?: string }) => {
+      if (update.inputDeviceId !== undefined) {
+        setVoiceFallbackNotice(null);
+        setVoiceLocalError(null);
+      }
       sendToExtension({
         protocolVersion: PROTOCOL_VERSION,
         type: "voice:selectDevices",
@@ -377,23 +388,33 @@ export function App(): JSX.Element {
 
   const handleStartVoice = useCallback(() => {
     setVoiceLocalError(null);
+    setVoiceFallbackNotice(null);
     const engine = audioEngineRef.current;
     engine?.stopPlayback();
     const voiceCfg = settingsRef.current?.voice;
     const capturePref = voiceCfg?.captureBackend ?? "auto";
-    const selectedInput = voiceState?.selectedInputDeviceId ?? voiceCfg?.inputDeviceId ?? "default";
+    const latestVoiceState = voiceStateRef.current;
+    const knownInputs = latestVoiceState?.inputDevices ?? [];
+    const selectedInput = latestVoiceState?.selectedInputDeviceId ?? voiceCfg?.inputDeviceId ?? "default";
 
-    // Explicit host mode or host-selected device goes straight to OS host capture.
-    if (capturePref === "host" || selectedInput.startsWith("host:") || engine === null) {
+    // Explicit host mode or explicit host-selected device goes straight to OS host capture.
+    if (capturePref === "host" || isExplicitHostDeviceId(selectedInput, knownInputs) || engine === null) {
+      const resolved = resolveHostInputDevice({
+        requestedDeviceId: selectedInput,
+        knownDevices: knownInputs,
+      });
+      if (resolved.fallbackNotice !== null) {
+        setVoiceFallbackNotice(resolved.fallbackNotice);
+      }
       sendToExtension({
         protocolVersion: PROTOCOL_VERSION,
         type: "voice:startCapture",
-        payload: { backend: "host", inputDeviceId: selectedInput },
+        payload: { backend: "host", inputDeviceId: resolved.hostDeviceId },
       });
       return;
     }
 
-    // Try Web Audio capture first; fall back automatically to local OS host capture when VS Code Webview blocks getUserMedia.
+    // Try Web Audio capture first; fall back safely to OS host capture when VS Code Webview blocks getUserMedia.
     void engine
       .startWebAudioCapture(
         {
@@ -436,21 +457,28 @@ export function App(): JSX.Element {
         });
       })
       .catch((error) => {
+        // Ensure no partial/stale Webview MediaStream or AudioContext remains active after failure.
+        engine.stopCapture();
         const message = error instanceof Error ? error.message : String(error);
         if (capturePref === "auto") {
-          setVoiceLocalError(
-            `${message} Using host microphone fallback instead.`
+          const currentInputs = voiceStateRef.current?.inputDevices ?? knownInputs;
+          const resolved = resolveHostInputDevice({
+            requestedDeviceId: selectedInput,
+            knownDevices: currentInputs,
+          });
+          setVoiceFallbackNotice(
+            resolved.fallbackNotice ?? `${message} Using host microphone fallback instead.`
           );
           sendToExtension({
             protocolVersion: PROTOCOL_VERSION,
             type: "voice:startCapture",
-            payload: { backend: "host", inputDeviceId: selectedInput },
+            payload: { backend: "host", inputDeviceId: resolved.hostDeviceId },
           });
         } else {
           setVoiceLocalError(message);
         }
       });
-  }, [voiceState?.selectedInputDeviceId]);
+  }, []);
 
   const handleStopVoiceCapture = useCallback(() => {
     audioEngineRef.current?.stopCapture();
@@ -532,6 +560,7 @@ export function App(): JSX.Element {
         voiceState={voiceState}
         voiceSettings={settings?.voice}
         voiceLocalError={voiceLocalError}
+        voiceLocalNotice={voiceFallbackNotice}
         onSend={handleConversationSend}
         onCancel={handleConversationCancel}
         onNewSession={handleConversationNewSession}

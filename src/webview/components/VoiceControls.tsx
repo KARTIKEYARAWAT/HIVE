@@ -11,6 +11,7 @@ export interface VoiceControlsProps {
   readonly conversationRunning: boolean;
   readonly execMode: InvestigationMode;
   readonly localError: string | null;
+  readonly localNotice?: string | null;
   readonly onStartVoice: () => void;
   readonly onStopVoiceCapture: () => void;
   readonly onCancelVoice: () => void;
@@ -40,6 +41,7 @@ export function VoiceControls({
   conversationRunning,
   execMode,
   localError,
+  localNotice = null,
   onStartVoice,
   onStopVoiceCapture,
   onCancelVoice,
@@ -55,6 +57,7 @@ export function VoiceControls({
   const enabled = voiceSettings?.enabled ?? true;
   const awaitingConfirmation = voiceState?.awaitingConfirmation ?? false;
   const combinedError = localError ?? voiceState?.errorMessage ?? null;
+  const combinedNotice = voiceState?.captureNotice ?? localNotice ?? null;
 
   useEffect(() => {
     if (voiceState?.awaitingConfirmation && voiceState.finalTranscript !== "") {
@@ -261,6 +264,16 @@ export function VoiceControls({
             </select>
           </label>
         </div>
+      )}
+
+      {combinedNotice && !combinedError && (
+        <p
+          role="status"
+          aria-label="Voice fallback notice"
+          className="rounded border border-hive-border bg-hive-surface p-1.5 text-[11px] text-hive-muted"
+        >
+          {combinedNotice}
+        </p>
       )}
 
       {combinedError && (

@@ -273,5 +273,201 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
       type: "voice:stopCapture",
       payload: { reason: "background" },
     });
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+  });
+
+  it("never passes opaque Webview device IDs to host fallback, resolves host matches, preserves host:N, surfaces fallback errors, and stops leaked Webview tracks", async () => {
+    const getUserMediaMock = vi.fn(async (): Promise<MediaStream> => {
+      const err = new Error("Permissions policy blocked mic");
+      err.name = "NotAllowedError";
+      throw err;
+    });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => []),
+        getUserMedia: getUserMediaMock,
+      },
+    });
+
+    const inputDevices = [
+      {
+        id: "host:0",
+        label: "Built-in Mic",
+        kind: "audioinput" as const,
+        backend: "host" as const,
+        isDefault: true,
+      },
+      {
+        id: "host:1",
+        label: "USB Studio Mic",
+        kind: "audioinput" as const,
+        backend: "host" as const,
+      },
+      {
+        id: "wv-opaque-matched",
+        label: "Default - USB Studio Mic",
+        kind: "audioinput" as const,
+        backend: "webview" as const,
+      },
+      {
+        id: "wv-opaque-unmatched",
+        label: "Virtual Mixer Audio",
+        kind: "audioinput" as const,
+        backend: "webview" as const,
+      },
+    ];
+
+    const dispatchSnapshot = () => {
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            data: {
+              protocolVersion: PROTOCOL_VERSION,
+              type: "state:snapshot",
+              payload: {
+                status: {
+                  workspaceName: "HIVE",
+                  folderCount: 1,
+                  folders: [{ name: "HIVE", uri: "/HIVE" }],
+                  extensionVersion: "0.1.0",
+                  phase: "Phase 08 — Local Voice Interaction",
+                  updatedAt: "2026-12-18T00:00:00.000Z",
+                  scanSummary: null,
+                },
+                settings: {
+                  logLevel: "info",
+                  autoRefreshOnFocus: true,
+                  scanner: DEFAULT_SCANNER_SETTINGS,
+                  voice: DEFAULT_VOICE_SETTINGS,
+                },
+                capabilities: [],
+              },
+            },
+          })
+        );
+      });
+    };
+
+    const dispatchVoiceState = (overrides: Partial<VoiceSessionState>) => {
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            data: {
+              protocolVersion: PROTOCOL_VERSION,
+              type: "voice:state",
+              payload: makeVoiceState({ inputDevices, ...overrides }),
+            },
+          })
+        );
+      });
+    };
+
+    render(<App />);
+    dispatchSnapshot();
+
+    // 1) Opaque Webview device WITH matching host device -> maps reliably to host:1.
+    dispatchVoiceState({ selectedInputDeviceId: "wv-opaque-matched" });
+    postMessageSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:startCapture",
+      payload: { backend: "host", inputDeviceId: "host:1" },
+    });
+    expect(screen.getByLabelText("Voice fallback notice").textContent).toContain("USB Studio Mic");
+
+    // Host responds listening with resolved device -> fallback notice remains visible while listening.
+    dispatchVoiceState({
+      status: "listening",
+      captureBackend: "host",
+      selectedInputDeviceId: "host:1",
+      captureNotice: 'Webview microphone "Default - USB Studio Mic" is unavailable; switched to matching host microphone "USB Studio Mic".',
+    });
+    expect(screen.getByLabelText("Voice fallback notice").textContent).toContain("USB Studio Mic");
+    dispatchVoiceState({ status: "idle", captureNotice: null });
+
+    // 2) Opaque Webview device WITHOUT matching host device -> selects "default", never sends "wv-opaque-unmatched".
+    dispatchVoiceState({ selectedInputDeviceId: "wv-opaque-unmatched" });
+    postMessageSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:startCapture",
+      payload: { backend: "host", inputDeviceId: "default" },
+    });
+    expect(
+      postMessageSpy.mock.calls.some(
+        (call) =>
+          (call[0] as { type?: string; payload?: { inputDeviceId?: string } }).payload
+            ?.inputDeviceId === "wv-opaque-unmatched"
+      )
+    ).toBe(false);
+    expect(screen.getByLabelText("Voice fallback notice").textContent).toContain(
+      "System Default Microphone"
+    );
+
+    // 3) Fallback error from host capture surfaces clearly via alert feedback.
+    dispatchVoiceState({
+      status: "error",
+      selectedInputDeviceId: "default",
+      errorMessage:
+        'Webview microphone "Virtual Mixer Audio" is unavailable in host capture; using System Default Microphone instead. No microphone input devices were detected.',
+    });
+    expect(screen.getByLabelText("Voice error feedback").textContent).toContain(
+      "No microphone input devices were detected"
+    );
+
+    // 4) Explicit host:1 selection preserves ID verbatim and bypasses getUserMedia completely.
+    getUserMediaMock.mockClear();
+    dispatchVoiceState({ status: "idle", selectedInputDeviceId: "host:1", errorMessage: null });
+    postMessageSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+      await Promise.resolve();
+    });
+    expect(getUserMediaMock).not.toHaveBeenCalled();
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:startCapture",
+      payload: { backend: "host", inputDeviceId: "host:1" },
+    });
+
+    // 5) Partial Webview capture failure (getUserMedia resolves track, then AudioContext throws) stops track cleanly before fallback.
+    const trackStopSpy = vi.fn();
+    getUserMediaMock.mockImplementationOnce(async () => ({
+      getTracks: () => [{ stop: trackStopSpy }],
+    }) as unknown as MediaStream);
+    vi.stubGlobal(
+      "AudioContext",
+      class ThrowingAudioContext {
+        constructor() {
+          throw new Error("AudioContext suspended");
+        }
+      }
+    );
+
+    dispatchVoiceState({ status: "idle", selectedInputDeviceId: "wv-opaque-unmatched" });
+    postMessageSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(trackStopSpy).toHaveBeenCalledTimes(1);
+    expect(postMessageSpy).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:startCapture",
+      payload: { backend: "host", inputDeviceId: "default" },
+    });
   });
 });

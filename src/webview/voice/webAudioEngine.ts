@@ -145,69 +145,84 @@ export class WebviewAudioEngine {
       throw error instanceof Error ? error : new Error(String(error));
     }
 
-    const AudioCtx = window.AudioContext;
-    if (typeof AudioCtx !== "function") {
-      stream.getTracks().forEach((track) => track.stop());
-      throw new Error("Web Audio AudioContext is not supported in this environment.");
-    }
-
-    const context = new AudioCtx();
-    if (context.state === "suspended") {
-      await context.resume();
-    }
-    const source = context.createMediaStreamSource(stream);
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
-    const processor = context.createScriptProcessor(4096, 1, 1);
-
-    // Keep 400ms pre-roll @ 16kHz so speech onset syllables are preserved cleanly.
-    const preRoll = new PcmRollingBuffer(Math.round(16000 * 0.4));
-    const vad = new VoiceActivityDetector({
-      sensitivity: options.vadSensitivity,
-      silenceMs: options.vadSilenceMs,
-    });
-    let speechActive = false;
-
-    this.activeStream = stream;
-    this.activeContext = context;
-    this.activeSource = source;
-    this.activeAnalyser = analyser;
-    this.activeProcessor = processor;
-    this.activeRollingBuffer = preRoll;
-    this.capturing = true;
-
-    processor.onaudioprocess = (event) => {
-      if (!this.capturing) {
-        return;
+    let context: AudioContext | null = null;
+    try {
+      const AudioCtx = window.AudioContext;
+      if (typeof AudioCtx !== "function") {
+        throw new Error("Web Audio AudioContext is not supported in this environment.");
       }
-      const input = event.inputBuffer.getChannelData(0);
-      const resampled16k = resamplePcmMono(new Float32Array(input), context.sampleRate, 16000);
-      const frameMs = (resampled16k.length / 16000) * 1000;
-      const vadRes = vad.analyzeFrame(resampled16k, frameMs);
-      callbacks.onLevel(vadRes.normalizedLevel);
 
-      if (!speechActive && vadRes.speechStarted) {
-        speechActive = true;
-        const buffered = preRoll.drain();
-        if (buffered.length > 0) {
-          callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(buffered)), 16000);
+      context = new AudioCtx();
+      if (context.state === "suspended") {
+        await context.resume();
+      }
+      const source = context.createMediaStreamSource(stream);
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      const processor = context.createScriptProcessor(4096, 1, 1);
+
+      // Keep 400ms pre-roll @ 16kHz so speech onset syllables are preserved cleanly.
+      const preRoll = new PcmRollingBuffer(Math.round(16000 * 0.4));
+      const vad = new VoiceActivityDetector({
+        sensitivity: options.vadSensitivity,
+        silenceMs: options.vadSilenceMs,
+      });
+      let speechActive = false;
+
+      this.activeStream = stream;
+      this.activeContext = context;
+      this.activeSource = source;
+      this.activeAnalyser = analyser;
+      this.activeProcessor = processor;
+      this.activeRollingBuffer = preRoll;
+      this.capturing = true;
+
+      processor.onaudioprocess = (event) => {
+        if (!this.capturing) {
+          return;
         }
-      }
+        const input = event.inputBuffer.getChannelData(0);
+        const resampled16k = resamplePcmMono(new Float32Array(input), context!.sampleRate, 16000);
+        const frameMs = (resampled16k.length / 16000) * 1000;
+        const vadRes = vad.analyzeFrame(resampled16k, frameMs);
+        callbacks.onLevel(vadRes.normalizedLevel);
 
-      if (speechActive || !options.vadEnabled) {
-        callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(resampled16k)), 16000);
-      } else {
-        preRoll.push(resampled16k);
-      }
+        if (!speechActive && vadRes.speechStarted) {
+          speechActive = true;
+          const buffered = preRoll.drain();
+          if (buffered.length > 0) {
+            callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(buffered)), 16000);
+          }
+        }
 
-      if (options.vadEnabled && vadRes.speechEnded) {
-        callbacks.onVadSpeechEnd();
-      }
-    };
+        if (speechActive || !options.vadEnabled) {
+          callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(resampled16k)), 16000);
+        } else {
+          preRoll.push(resampled16k);
+        }
 
-    source.connect(analyser);
-    analyser.connect(processor);
-    processor.connect(context.destination);
+        if (options.vadEnabled && vadRes.speechEnded) {
+          callbacks.onVadSpeechEnd();
+        }
+      };
+
+      source.connect(analyser);
+      analyser.connect(processor);
+      processor.connect(context.destination);
+    } catch (error) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore cleanup failures
+        }
+      });
+      if (context !== null) {
+        void context.close().catch(() => undefined);
+      }
+      this.stopCapture();
+      throw error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   stopCapture(): void {
