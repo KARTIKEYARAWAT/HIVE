@@ -551,6 +551,16 @@ export function createEcmaAdapter(language: EcmaLanguage): LanguageAdapter {
                   ...nodeRange(fnNode),
                 });
               }
+            } else if (fnNode.type === "subscript_expression") {
+              const objNode = fnNode.childForFieldName("object");
+              const qualifierName = objNode ? getNameText(objNode) : null;
+              references.push({
+                sourceSymbolId: parentSymbolId,
+                targetName: qualifierName ? `${qualifierName}[dynamic]` : "<dynamic_call>",
+                qualifierName,
+                referenceKind: "calls",
+                ...nodeRange(fnNode),
+              });
             }
           }
           break;

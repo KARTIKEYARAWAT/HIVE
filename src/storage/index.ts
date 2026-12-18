@@ -6,6 +6,7 @@ export {
 } from "./architectureExtractor.js";
 export {
   HiveIndexRepository,
+  type IndexedRepositorySnapshot,
   type ReplaceFileArtifactsInput,
   type RepositoryCounts,
 } from "./hiveIndexRepository.js";

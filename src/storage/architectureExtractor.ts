@@ -372,7 +372,7 @@ export function extractFileArchitectureNodes(options: {
           .map((part) => part.trim())
           .map((part) => {
             const bound = part.match(/^([a-zA-Z_$][a-zA-Z0-9_$.]*)/);
-            return bound?.[1] ?? "";
+            return (bound?.[1] ?? "").replace(/\.bind$/, "");
           })
           .filter((h) => h.length > 0 && h !== "async" && h !== "function");
 
@@ -778,29 +778,46 @@ export function resolveWorkspaceArchitectureEdges(
     }
   }
 
+  const allUiEvents = input.nodes.filter((n) => n.layer === "ui_event");
   for (const apiNode of input.nodes.filter((n) => n.layer === "frontend_api")) {
-    // Link enclosing symbol / UI event in same file to frontend API node
+    // Link enclosing symbol / UI event (same-file or cross-file API client module) to frontend API node
     if (apiNode.symbolId) {
-      const uiInFile = (nodesByFile.get(apiNode.fileId) ?? []).filter((n) => n.layer === "ui_event");
-      for (const ui of uiInFile) {
-        const uiMeta = parseNodeMetadata(ui.metadataJson);
-        const encSym = symbolById.get(apiNode.symbolId);
-        if (encSym && uiMeta.handlerNames?.includes(encSym.name)) {
-          pushEdge({
-            workspaceId: apiNode.workspaceId,
-            sourceFileId: ui.fileId,
-            sourceNodeId: ui.id,
-            sourceSymbolId: ui.symbolId,
-            targetFileId: apiNode.fileId,
-            targetNodeId: apiNode.id,
-            targetSymbolId: apiNode.symbolId,
-            edgeKind: "frontend_api_call",
-            certainty: "confirmed",
-            confidence: 0.9,
-            reason: `Handler ${encSym.name} triggers HTTP ${apiNode.name}`,
-            evidenceLine: apiNode.startLine,
-            evidenceSnippet: apiNode.evidenceSnippet,
-          });
+      const encSym = symbolById.get(apiNode.symbolId);
+      if (encSym) {
+        for (const ui of allUiEvents) {
+          const uiMeta = parseNodeMetadata(ui.metadataJson);
+          const sameFileMatch = ui.fileId === apiNode.fileId && uiMeta.handlerNames?.includes(encSym.name);
+          const crossFileRel =
+            !sameFileMatch && ui.fileId !== apiNode.fileId
+              ? input.relationships.find(
+                  (r) =>
+                    r.fileId === ui.fileId &&
+                    (r.relationshipType === "calls" || r.relationshipType === "imports") &&
+                    (r.targetSymbolId === apiNode.symbolId ||
+                      (r.targetFileId === apiNode.fileId &&
+                        (uiMeta.handlerNames?.includes(encSym.name) ?? false)))
+                )
+              : undefined;
+
+          if (sameFileMatch || crossFileRel) {
+            const certainty: ArchitectureCertainty =
+              sameFileMatch || crossFileRel?.resolutionStatus === "confirmed" ? "confirmed" : "probable";
+            pushEdge({
+              workspaceId: apiNode.workspaceId,
+              sourceFileId: ui.fileId,
+              sourceNodeId: ui.id,
+              sourceSymbolId: ui.symbolId,
+              targetFileId: apiNode.fileId,
+              targetNodeId: apiNode.id,
+              targetSymbolId: apiNode.symbolId,
+              edgeKind: "frontend_api_call",
+              certainty,
+              confidence: certainty === "confirmed" ? 0.9 : 0.72,
+              reason: `Handler ${ui.name} triggers HTTP ${apiNode.name} via ${encSym.name}`,
+              evidenceLine: apiNode.startLine,
+              evidenceSnippet: apiNode.evidenceSnippet,
+            });
+          }
         }
       }
     }

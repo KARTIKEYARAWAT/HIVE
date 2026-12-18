@@ -7,6 +7,12 @@ import type {
   RetrievalEvidenceItem,
   ScannerSettings,
 } from "../contracts/messages.js";
+import {
+  CodebaseAnalyzer,
+  FastInvestigationEngine,
+  type FastInvestigateOptions,
+  type FastInvestigationResult,
+} from "../analysis/index.js";
 import type { Logger } from "../logging/logger.js";
 import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
 import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
@@ -74,6 +80,8 @@ function deduplicateEvidence(items: readonly RetrievalEvidenceItem[]): readonly 
 export class InvestigationCoordinator {
   private readonly deps: InvestigationCoordinatorDeps;
   private readonly logger: Logger;
+  private readonly analyzer: CodebaseAnalyzer;
+  private readonly fastEngine: FastInvestigationEngine;
   private activeRun: { readonly runId: string; readonly controller: AbortController } | null = null;
   private latestState: AgentInvestigationState | null = null;
   private runSequence = 0;
@@ -81,6 +89,30 @@ export class InvestigationCoordinator {
   constructor(deps: InvestigationCoordinatorDeps) {
     this.deps = deps;
     this.logger = deps.logger.child("agent");
+    this.analyzer = new CodebaseAnalyzer({
+      getRepository: deps.getRepository,
+      getRoots: deps.getRoots,
+      logger: deps.logger,
+    });
+    this.fastEngine = new FastInvestigationEngine({
+      analyzer: this.analyzer,
+      retriever: deps.retriever,
+      getRepository: deps.getRepository,
+      getRoots: deps.getRoots,
+      getModelProvider: () => this.createModelProvider(this.deps.getLlmSettings()),
+      logger: deps.logger,
+    });
+  }
+
+  getFastEngine(): FastInvestigationEngine {
+    return this.fastEngine;
+  }
+
+  async investigateFast(
+    query: string,
+    options?: FastInvestigateOptions
+  ): Promise<FastInvestigationResult> {
+    return this.fastEngine.investigate(query, options);
   }
 
   getLatestState(): AgentInvestigationState | null {
@@ -396,6 +428,44 @@ export class InvestigationCoordinator {
       }
 
       // 3. Complex multi-step investigation (ADK or Direct runtime comparison).
+      // First emit instant deterministic matches & cross-layer graph hops before model/sidecar startup.
+      const preTrace = await this.fastEngine.investigate(trimmedQuery, {
+        reasoningMode: "deterministic_only",
+        skipFallbackRipgrep: true,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return publish({ status: "cancelled", errorMessage: "Investigation cancelled." });
+      }
+      if (preTrace.locations.length > 0 || preTrace.traceHops.length > 0) {
+        for (const loc of preTrace.locations.slice(0, 6)) {
+          collectedEvidence.push({
+            ...(loc.rootId !== undefined ? { rootId: loc.rootId } : {}),
+            rootName: loc.rootName ?? "workspace",
+            relativePath: loc.relativePath,
+            startLine: loc.startLine,
+            endLine: loc.endLine ?? loc.startLine,
+            ...(loc.startColumn !== undefined ? { startColumn: loc.startColumn } : {}),
+            ...(loc.endColumn !== undefined ? { endColumn: loc.endColumn } : {}),
+            symbolName: loc.symbolName ?? null,
+            symbolKind: loc.symbolKind ?? null,
+            method: "architecture_graph+cached_index",
+            score: 0.9,
+            rankingExplanation: "Phase 10A progressive deterministic pre-trace",
+            snippet: "",
+          });
+        }
+        steps.push({
+          id: "fast_pretrace",
+          kind: "routing",
+          name: "FastInvestigationPreTrace",
+          status: "completed",
+          summary: `${preTrace.locations.length} indexed location(s), ${preTrace.traceHops.length} trace hop(s) in ${preTrace.metrics.retrievalLatencyMs.toFixed(1)}ms`,
+          durationMs: Math.round(preTrace.metrics.retrievalLatencyMs),
+        });
+        publish({});
+      }
+
       const workflow = selectWorkflowForQuery(trimmedQuery);
       publish({ workflowName: workflow.id });
 

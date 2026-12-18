@@ -12,7 +12,7 @@ import type {
 } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import { normalizeRoutePath } from "../storage/architectureExtractor.js";
-import type { HiveIndexRepository } from "../storage/hiveIndexRepository.js";
+import type { HiveIndexRepository, IndexedRepositorySnapshot } from "../storage/hiveIndexRepository.js";
 import type {
   StoredArchitectureNodeRecord,
   StoredFileRecord,
@@ -57,7 +57,7 @@ export class CodebaseAnalyzer {
   }
 
   private buildWorkspaceMeta(
-    repo: HiveIndexRepository
+    snapshot: IndexedRepositorySnapshot
   ): ReadonlyMap<string, { readonly rootId: string; readonly rootName: string }> {
     const roots = this.getRoots();
     const byPath = new Map<string, WorkspaceRoot>();
@@ -66,7 +66,7 @@ export class CodebaseAnalyzer {
       byPath.set(process.platform === "win32" ? norm.toLowerCase() : norm, r);
     }
     const meta = new Map<string, { readonly rootId: string; readonly rootName: string }>();
-    for (const ws of repo.getAllWorkspaces()) {
+    for (const ws of snapshot.workspaces) {
       const norm = normalizeFsPath(ws.rootPath);
       const matched = byPath.get(process.platform === "win32" ? norm.toLowerCase() : norm);
       meta.set(ws.id, {
@@ -106,18 +106,12 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const wsMeta = this.buildWorkspaceMeta(repo);
-    const allFiles = repo.getAllFiles();
-    const fileById = new Map(allFiles.map((f) => [f.id, f]));
-    const allSymbols = repo.getAllSymbols();
-    const symbolById = new Map(allSymbols.map((s) => [s.id, s]));
-    const allRels = repo.getAllRelationships();
-    const archEdges = repo.getAllArchitectureEdges();
+    const snap = repo.getIndexSnapshot();
+    const wsMeta = this.buildWorkspaceMeta(snap);
+    const fileById = snap.fileById;
+    const symbolById = snap.symbolById;
 
-    const matchedDefs = allSymbols.filter((s) => {
-      if (s.name.toLowerCase() !== trimmed.toLowerCase()) {
-        return false;
-      }
+    const matchedDefs = (snap.symbolsByNameLower.get(trimmed.toLowerCase()) ?? []).filter((s) => {
       if (relativePath) {
         const f = fileById.get(s.fileId);
         return f?.relativePath === relativePath;
@@ -158,22 +152,24 @@ export class CodebaseAnalyzer {
       );
     }
 
-    // Incoming callers from relationships
-    for (const rel of allRels) {
+    // Incoming callers from indexed relationships maps (O(deg) instead of O(N))
+    const candidateIncomingRels = new Set<typeof snap.relationships[number]>();
+    for (const defId of defIds) {
+      for (const rel of snap.relationshipsByTargetSymbolId.get(defId) ?? []) {
+        candidateIncomingRels.add(rel);
+      }
+    }
+    for (const rel of snap.relationshipsByTargetNameLower.get(trimmed.toLowerCase()) ?? []) {
+      candidateIncomingRels.add(rel);
+    }
+
+    for (const rel of candidateIncomingRels) {
       if (
         rel.relationshipType !== "calls" &&
         rel.relationshipType !== "references" &&
         rel.relationshipType !== "extends" &&
         rel.relationshipType !== "implements"
       ) {
-        continue;
-      }
-      const hitsTargetId = rel.targetSymbolId !== null && defIds.has(rel.targetSymbolId);
-      const hitsTargetName =
-        rel.targetName.toLowerCase() === trimmed.toLowerCase() ||
-        rel.targetName.toLowerCase().endsWith(`.${trimmed.toLowerCase()}`);
-
-      if (!hitsTargetId && !hitsTargetName) {
         continue;
       }
 
@@ -199,11 +195,11 @@ export class CodebaseAnalyzer {
       });
     }
 
-    // Incoming/Outgoing from architecture edges (DI & cross-layer calls)
-    for (const edge of archEdges) {
-      const srcFile = fileById.get(edge.sourceFileId);
-      const tgtFile = edge.targetFileId ? fileById.get(edge.targetFileId) : undefined;
-      if (edge.targetSymbolId && defIds.has(edge.targetSymbolId) && srcFile) {
+    // Incoming/Outgoing from indexed architecture edges maps
+    for (const defId of defIds) {
+      for (const edge of snap.archEdgesByTargetSymbolId.get(defId) ?? []) {
+        const srcFile = fileById.get(edge.sourceFileId);
+        if (!srcFile) continue;
         const callerSym = edge.sourceSymbolId ? symbolById.get(edge.sourceSymbolId) : undefined;
         const key = `${srcFile.id}:${callerSym?.id ?? "arch"}:${edge.evidenceLine}:${edge.edgeKind}`;
         if (!seenIncoming.has(key)) {
@@ -222,7 +218,9 @@ export class CodebaseAnalyzer {
           });
         }
       }
-      if (edge.sourceSymbolId && defIds.has(edge.sourceSymbolId) && tgtFile) {
+      for (const edge of snap.archEdgesBySourceSymbolId.get(defId) ?? []) {
+        const tgtFile = edge.targetFileId ? fileById.get(edge.targetFileId) : undefined;
+        if (!tgtFile) continue;
         const targetSym = edge.targetSymbolId ? symbolById.get(edge.targetSymbolId) : undefined;
         const key = `out:${tgtFile.id}:${targetSym?.id ?? edge.targetNodeId ?? ""}:${edge.evidenceLine}`;
         if (!seenOutgoing.has(key)) {
@@ -245,8 +243,8 @@ export class CodebaseAnalyzer {
 
     // Outgoing callees from relationships for each matched definition
     for (const def of matchedDefs) {
-      for (const rel of allRels) {
-        if (rel.fileId !== def.fileId || rel.relationshipType === "contains" || rel.relationshipType === "imports") {
+      for (const rel of snap.relationshipsByFileId.get(def.fileId) ?? []) {
+        if (rel.relationshipType === "contains" || rel.relationshipType === "imports") {
           continue;
         }
         const insideDef =
@@ -286,6 +284,17 @@ export class CodebaseAnalyzer {
     }
 
     if (
+      matchedDefs.length > 0 &&
+      incomingCallers.length === 0 &&
+      outgoingCallees.length === 0 &&
+      incompleteNotes.length === 0
+    ) {
+      incompleteNotes.push(
+        `No static callers or resolved callees found for "${trimmed}" (dynamic dispatch or external entrypoints may exist).`
+      );
+    }
+
+    if (
       incomingCallers.some((c) => c.certainty !== "confirmed") ||
       outgoingCallees.some((c) => c.certainty !== "confirmed")
     ) {
@@ -315,10 +324,10 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const wsMeta = this.buildWorkspaceMeta(repo);
-    const allFiles = repo.getAllFiles();
-    const fileById = new Map(allFiles.map((f) => [f.id, f]));
-    const rootFile = allFiles.find((f) => f.relativePath === relativePath);
+    const snap = repo.getIndexSnapshot();
+    const wsMeta = this.buildWorkspaceMeta(snap);
+    const fileById = snap.fileById;
+    const rootFile = snap.filesByRelativePath.get(relativePath)?.[0];
     if (!rootFile) {
       return {
         rootFile: relativePath,
@@ -328,7 +337,6 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const allRels = repo.getAllRelationships().filter((r) => r.relationshipType === "imports");
     const outboundImports: DependencyGraphEdge[] = [];
     const inboundDependents: DependencyGraphEdge[] = [];
     const unresolvedSpecifiers = new Set<string>();
@@ -340,7 +348,9 @@ export class CodebaseAnalyzer {
     ];
     while (outQueue.length > 0) {
       const current = outQueue.shift()!;
-      const rels = allRels.filter((r) => r.fileId === current.file.id);
+      const rels = (snap.relationshipsByFileId.get(current.file.id) ?? []).filter(
+        (r) => r.relationshipType === "imports"
+      );
       for (const rel of rels) {
         const target = rel.targetFileId ? fileById.get(rel.targetFileId) : undefined;
         const meta = target ? wsMeta.get(target.workspaceId) : undefined;
@@ -370,9 +380,7 @@ export class CodebaseAnalyzer {
     ];
     while (inQueue.length > 0) {
       const current = inQueue.shift()!;
-      const importers = allRels.filter(
-        (r) => r.targetFileId === current.file.id && r.fileId !== current.file.id
-      );
+      const importers = snap.importRelationshipsByTargetFileId.get(current.file.id) ?? [];
       for (const rel of importers) {
         const src = fileById.get(rel.fileId);
         if (!src) continue;
@@ -414,14 +422,12 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const wsMeta = this.buildWorkspaceMeta(repo);
-    const allFiles = repo.getAllFiles();
-    const fileById = new Map(allFiles.map((f) => [f.id, f]));
-    const allNodes = repo.getAllArchitectureNodes();
-    const nodeById = new Map(allNodes.map((n) => [n.id, n]));
-    const allEdges = repo.getAllArchitectureEdges();
-    const symbols = repo.getAllSymbols();
-    const symbolById = new Map(symbols.map((s) => [s.id, s]));
+    const snap = repo.getIndexSnapshot();
+    const wsMeta = this.buildWorkspaceMeta(snap);
+    const fileById = snap.fileById;
+    const allNodes = snap.architectureNodes;
+    const nodeById = snap.archNodeById;
+    const symbolById = snap.symbolById;
 
     const terms = trimmed
       .toLowerCase()
@@ -432,14 +438,15 @@ export class CodebaseAnalyzer {
     const scoredNodes = allNodes
       .map((node) => {
         const file = fileById.get(node.fileId);
-        const hay = `${node.name} ${node.routePath ?? ""} ${node.tableOrEntity ?? ""} ${file?.relativePath ?? ""} ${node.evidenceSnippet}`.toLowerCase();
+        const symName = node.symbolId ? (symbolById.get(node.symbolId)?.name ?? "") : "";
+        const hay = `${node.name} ${symName} ${node.routePath ?? ""} ${node.tableOrEntity ?? ""} ${file?.relativePath ?? ""} ${node.evidenceSnippet}`.toLowerCase();
         let score = 0;
         if (normalizedRouteQuery && node.routePath === normalizedRouteQuery) {
           score += 5;
         }
         for (const t of terms) {
           if (hay.includes(t)) {
-            score += node.name.toLowerCase().includes(t) ? 2 : 1;
+            score += node.name.toLowerCase().includes(t) || symName.toLowerCase().includes(t) ? 2 : 1;
           }
         }
         return { node, score };
@@ -475,8 +482,11 @@ export class CodebaseAnalyzer {
 
     // Also include 1-hop upstream callers into seeds so mid-layer queries show frontend/controller entrypoint
     for (const seed of seeds) {
-      const upstream = allEdges.filter((e) => e.targetNodeId === seed.id || e.targetFileId === seed.fileId);
-      for (const edge of upstream) {
+      const upstreamSet = new Set([
+        ...(snap.archEdgesByTargetNodeId.get(seed.id) ?? []),
+        ...(snap.archEdgesByTargetFileId.get(seed.fileId) ?? []),
+      ]);
+      for (const edge of upstreamSet) {
         if (seenEdgeIds.has(edge.id)) continue;
         const srcFile = fileById.get(edge.sourceFileId);
         const tgtFile = edge.targetFileId ? fileById.get(edge.targetFileId) : undefined;
@@ -510,7 +520,11 @@ export class CodebaseAnalyzer {
     while (queue.length > 0 && hops.length < 30) {
       const { node, depth } = queue.shift()!;
       if (depth >= 6) continue;
-      const outbound = allEdges.filter(
+      const outboundSet = new Set([
+        ...(snap.archEdgesBySourceNodeId.get(node.id) ?? []),
+        ...(node.symbolId !== null ? (snap.archEdgesBySourceSymbolId.get(node.symbolId) ?? []) : []),
+      ]);
+      const outbound = Array.from(outboundSet).filter(
         (e) =>
           e.sourceNodeId === node.id ||
           (e.sourceFileId === node.fileId &&
@@ -550,7 +564,7 @@ export class CodebaseAnalyzer {
           visitedNodeIds.add(tgtNode.id);
           queue.push({ node: tgtNode, depth: depth + 1 });
         } else if (edge.targetFileId) {
-          for (const peerNode of allNodes.filter((n) => n.fileId === edge.targetFileId)) {
+          for (const peerNode of snap.archNodesByFileId.get(edge.targetFileId) ?? []) {
             if (!visitedNodeIds.has(peerNode.id)) {
               visitedNodeIds.add(peerNode.id);
               queue.push({ node: peerNode, depth: depth + 1 });
@@ -594,9 +608,9 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const wsMeta = this.buildWorkspaceMeta(repo);
-    const allFiles = repo.getAllFiles();
-    const fileById = new Map(allFiles.map((f) => [f.id, f]));
+    const snap = repo.getIndexSnapshot();
+    const wsMeta = this.buildWorkspaceMeta(snap);
+    const fileById = snap.fileById;
     const hierarchy = this.getCallHierarchy(trimmed, relativePath);
     const targetFiles = Array.from(
       new Set([
@@ -611,23 +625,21 @@ export class CodebaseAnalyzer {
       dependentModules.push(...graph.inboundDependents);
     }
 
-    const targetFileIds = new Set(
-      allFiles.filter((f) => targetFiles.includes(f.relativePath)).map((f) => f.id)
-    );
-    const archEdges = repo.getAllArchitectureEdges();
-    const archNodes = repo.getAllArchitectureNodes();
-    const nodeById = new Map(archNodes.map((n) => [n.id, n]));
+    const targetFileIds = new Set<string>();
+    for (const tfRel of targetFiles) {
+      for (const f of snap.filesByRelativePath.get(tfRel) ?? []) {
+        targetFileIds.add(f.id);
+      }
+    }
+    const archNodes = snap.architectureNodes;
 
     // Discover tests covering targetFiles or naming targetSymbol
     const relevantTests: ChangeImpactResult["relevantTests"][number][] = [];
     const seenTestFiles = new Set<string>();
 
-    for (const edge of archEdges) {
-      if (
-        edge.edgeKind === "tests_symbol" &&
-        edge.targetFileId &&
-        targetFileIds.has(edge.targetFileId)
-      ) {
+    for (const tfId of targetFileIds) {
+      for (const edge of snap.archEdgesByTargetFileId.get(tfId) ?? []) {
+        if (edge.edgeKind !== "tests_symbol") continue;
         const testFile = fileById.get(edge.sourceFileId);
         if (testFile && !seenTestFiles.has(testFile.relativePath)) {
           seenTestFiles.add(testFile.relativePath);
@@ -642,9 +654,7 @@ export class CodebaseAnalyzer {
     }
 
     // Also include test files importing/referencing the target symbol name if not yet caught
-    const allRefs = repo.getAllReferences();
-    for (const ref of allRefs) {
-      if (ref.targetName.toLowerCase() !== trimmed.toLowerCase()) continue;
+    for (const ref of snap.referencesByTargetNameLower.get(trimmed.toLowerCase()) ?? []) {
       const f = fileById.get(ref.fileId);
       if (!f) continue;
       const isTest = /(?:test|spec)\./i.test(f.relativePath) || /\/tests?\//i.test(f.relativePath);
@@ -690,9 +700,7 @@ export class CodebaseAnalyzer {
     }
 
     // Check incomplete workspace resolution (unresolved/ambiguous refs or dynamic dispatch)
-    const unresolvedCount = repo
-      .getAllRelationships()
-      .filter((r) => r.resolutionStatus !== "confirmed").length;
+    const unresolvedCount = snap.unresolvedRelationshipCount;
     const completenessNotes = [...hierarchy.incompleteNotes];
     if (unresolvedCount > 0) {
       completenessNotes.push(
@@ -705,7 +713,6 @@ export class CodebaseAnalyzer {
     const completenessStatus: ChangeImpactResult["completenessStatus"] =
       completenessNotes.length > 0 ? "partial_due_to_unresolved_refs" : "complete";
 
-    void nodeById;
     return {
       targetSymbol: trimmed,
       targetFiles,
@@ -738,9 +745,9 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const wsMeta = this.buildWorkspaceMeta(repo);
-    const allFiles = repo.getAllFiles();
-    const targetFile = allFiles.find((f) => f.relativePath === selection.relativePath);
+    const snap = repo.getIndexSnapshot();
+    const wsMeta = this.buildWorkspaceMeta(snap);
+    const targetFile = snap.filesByRelativePath.get(selection.relativePath)?.[0];
     if (!targetFile) {
       return {
         relativePath: selection.relativePath,
@@ -755,9 +762,9 @@ export class CodebaseAnalyzer {
       };
     }
 
-    const fileSymbols = repo
-      .getSymbolsForFile(targetFile.id)
-      .filter((s) => s.kind !== "import" && s.kind !== "export");
+    const fileSymbols = (snap.symbolsByFileId.get(targetFile.id) ?? []).filter(
+      (s) => s.kind !== "import" && s.kind !== "export"
+    );
     const overlapping = fileSymbols.filter(
       (s) => s.startLine <= selection.endLine && selection.startLine <= s.endLine
     );
@@ -798,9 +805,9 @@ export class CodebaseAnalyzer {
       notes.push("Selection lies outside top-level functions/classes (module-level statements).");
     }
 
-    const fileArchNodes = repo
-      .getArchitectureNodesForFile(targetFile.id)
-      .filter((n) => n.startLine <= selection.endLine && selection.startLine <= n.endLine);
+    const fileArchNodes = (snap.archNodesByFileId.get(targetFile.id) ?? []).filter(
+      (n) => n.startLine <= selection.endLine && selection.startLine <= n.endLine
+    );
 
     const architecturalRoles: LayerTraceNodeSummary[] = fileArchNodes.map((n) => ({
       layer: n.layer,

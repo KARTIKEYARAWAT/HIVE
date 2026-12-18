@@ -1,13 +1,13 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 10 — Advanced Codebase Intelligence** (Implemented and verified with automated tests, retrieval ablations, and packaged-bundle verification; live Electron Extension Development Host `F5` GUI & real-microphone audio walkthrough remains manual and pending before production sign-off)
+- **Phase 10A — Fast Cross-Layer Investigation Intelligence** (Implemented and verified with automated 54-task investigation benchmark, before/after latency & edge-case tests, and packaged-bundle verification; live Electron Extension Development Host `F5` GUI & real-microphone audio walkthrough remains manual and pending before production sign-off)
 
 ### Deferred Validation Record (Phase 06 Boundary)
-- **Phase 06–10 automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`).
-- **Phase 06–10 manual F5 integration validation:** PENDING.
-- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–10 remains manual.
-- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–10 before declaring HIVE production-ready.
+- **Phase 06–10A automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`).
+- **Phase 06–10A manual F5 integration validation:** PENDING.
+- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–10A remains manual.
+- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–10A before declaring HIVE production-ready.
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -59,6 +59,11 @@
   - **Deterministic Codebase Intelligence (`CodebaseAnalyzer`)**: Computes call hierarchy (callers & callees), bounded import/dependency graphs, frontend-to-backend-to-database cross-layer feature traces, change impact analysis (direct references, dependent modules, affected features, discoverable test files, explicit `completenessNotes` caveats), and selected-code understanding (innermost symbol, calls, callers, imports, architectural roles) with zero `vscode`/DOM imports, wired to `MessageRouter`, `hive.traceFeature`, `hive.analyzeImpact`, `IntelligenceCard`, and enriched ADK tool handlers (`getSelectedCode`, `findUsages`, `retrieveImports`).
   - **Local Embeddings, Reranking & Measured Retrieval Ablations (`semanticReranker.ts`, `tests/retrieval/phase10RetrievalComparison.test.ts`)**: Evaluates 7 retrieval strategies (`ripgrep`, `fts5`, `structural`, `hybrid`, `hybrid_embeddings`, `hybrid_rerank`, `hybrid_embeddings_rerank`) using an in-memory 256-dim `LocalHashedSubwordEmbedder` + optional `OllamaEmbeddingAdapter` with zero vector DB. Default remains `hybrid` because `hybrid` matched or outperformed embeddings/reranking on External OSS (`nDCG@5=0.988` vs `0.973`/`0.981`) while keeping `hybrid_embeddings` and `hybrid_rerank` available opt-in.
 
+- **Phase 10A**: Fast Cross-Layer Investigation Intelligence (`src/analysis/investigationPlanner.ts`, `src/analysis/compactContextBuilder.ts`, `src/analysis/fastInvestigationEngine.ts`, `src/storage/hiveIndexRepository.ts` `IndexedRepositorySnapshot` cache, `src/agent/investigationCoordinator.ts`, `src/storage/architectureExtractor.ts`, `src/parser/adapters/ecmaAdapter.ts`):
+  - **Mutation-Invalidated Snapshot Cache (`HiveIndexRepository.getIndexSnapshot`, `findSymbolsByNameFast`)**: Eliminates repeated full-table SQLite scans across `CodebaseAnalyzer` (`traceFeature`, `getCallHierarchy`, `getDependencyGraph`, `analyzeChangeImpact`, `analyzeSelectedCode`) with automatic invalidation on file/relationship/architecture writes.
+  - **Layer A -> Layer B -> Layer C Progressive Architecture**: Typed planner extracts symbols, filenames, API routes, HTTP verbs, and feature keywords, skips LLM calls for symbol/usage/dependency/clear deterministic lookups, executes independent retrieval steps concurrently (`Promise.all`), streams immediate deterministic matches before optional Layer C reasoning, deduplicates identical concurrent in-flight runs, and records explicit `"directly_established"`, `"strongly_inferred"`, and `"unverified"` trace hops without inventing missing steps.
+  - **Compact Context Builder**: Enforces configurable budgets (`simple` 1,000–2,000 / default 1,500; `multi_file` 3,000–5,000 / default 4,000; `complex` 6,000–8,000 / default 7,000) with bounded function/symbol line slices and per-item SHA-256 `contentHash` source tracking.
+
 ## Existing Architecture
 ```text
 src/
@@ -67,9 +72,9 @@ src/
 ├── logging/            # Structured logger, error types & sink abstraction
 ├── core/               # Pure domain services (HiveService, MessageRouter)
 ├── workspace/          # Workspace discovery, path normalization, filtering, watching, scheduling
-├── parser/             # WASM Tree-sitter runtime, language adapters, incremental parsing
-├── storage/            # SQLite connection, v1->v6 migrations, repository, ConversationStore, MemoryStore, architectureExtractor, indexer, CrossFileResolver
-├── analysis/           # Deterministic CodebaseAnalyzer: call hierarchy, dependency graph, layer tracing, change impact, selection understanding
+├── parser/             # WASM Tree-sitter runtime, language adapters (incl. dynamic subscript call extraction), incremental parsing
+├── storage/            # SQLite connection, v1->v6 migrations, repository + snapshot cache, ConversationStore, MemoryStore, architectureExtractor, indexer, CrossFileResolver
+├── analysis/           # CodebaseAnalyzer + Phase 10A InvestigationPlanner, CompactContextBuilder & progressive FastInvestigationEngine
 ├── retrieval/          # Hybrid retrieval pipeline (normalizer, classifier, ripgrep, sqlite, ranker, assembler, formatter, semanticReranker)
 │   ├── contextAssembler.ts
 │   ├── evidenceFormatter.ts
@@ -159,8 +164,17 @@ Evaluated across 7 deterministic strategies (plus optional `OllamaEmbeddingAdapt
 - **Controlled TS/React + Java/Spring (`30` queries)**: `ripgrep` (`R@5=0.944, MRR=0.926, nDCG@5=0.904`), `fts5` (`R@5=0.889, MRR=0.981, nDCG@5=0.908`), `structural` (`R@5=0.944, MRR=0.981, nDCG@5=0.943`), `hybrid` (`R@5=0.944, MRR=0.981, nDCG@5=0.944`), `hybrid_embeddings` (`R@5=0.944, MRR=0.981, nDCG@5=0.944`), `hybrid_rerank` (`R@5=0.944, MRR=0.981, nDCG@5=0.944`), `hybrid_embeddings_rerank` (`R@5=0.944, MRR=0.981, nDCG@5=0.944`).
 - **External OSS Slices (`33` queries)**: `ripgrep` (`R@5=0.951, MRR=0.907, nDCG@5=0.880`), `fts5` (`R@5=0.809, MRR=0.889, nDCG@5=0.823`), `structural` (`R@5=0.877, MRR=0.907, nDCG@5=0.866`), `hybrid` (`StrictP@5=0.311, RetP@5=0.494, R@5=1.000, R@10=1.000, MRR=1.000, nDCG@5=0.988`), `hybrid_embeddings` (`R@5=1.000, MRR=0.981, nDCG@5=0.973`), `hybrid_rerank` (`R@5=0.988, MRR=1.000, nDCG@5=0.981`), `hybrid_embeddings_rerank` (`R@5=0.988, MRR=1.000, nDCG@5=0.979`). All 7 strategies achieved `NegInsufficient=6/6`; default stays `hybrid` because embeddings/reranking did not outperform it on external repositories, and zero external vector database was added.
 
+### 6. Phase 10A 54-Task Cross-Layer Benchmark & Before/After Latency Report (`tests/analysis/phase10aBenchmark.test.ts`, `tests/analysis/phase10aEdgeCases.test.ts`)
+Evaluated across 54 tasks spanning 10 categories (`symbol_discovery`, `function_usage`, `frontend_to_api`, `api_to_controller`, `controller_to_service`, `service_to_repository`, `frontend_to_database`, `ambiguous`, `missing_symbol`, `incomplete_path`) over React+Express TS/JS and Java Spring Boot:
+- **Accuracy & Grounding**: `ExactPathAcc=1.000 (49/49)`, `PartialPathAcc=1.000 (49/49)`, `MissingSymbolDet=5/5`, `AmbiguousDet=5/5`, `IncompleteGapDet=4/4`, `UnsupportedRelationshipRate=0.000`, `RetrievalOps=124`, `ModelCalls=17` (zero model calls on direct deterministic lookups; `MockModelProvider` used offline for CI measurement = `796` total tokens).
+- **Before vs After Speedup & Cold/Warm Latencies**:
+  - `UncachedSQLiteSym p95 = 4.12 ms` → `CachedSym p95 = 0.62 ms` (target `< 20 ms`).
+  - `UncachedTrace+Impact p95 = 18.38 ms` → `WarmSnapshotTrace+Impact p95 = 0.62 ms`.
+  - `IndexedSearch p95 = 12.34 ms` (target `< 50 ms`), `ColdRetrieval p95 = 4.95 ms`, `ColdFirstResult p95 = 23.58 ms` (target `< 300 ms`), `WarmCache p95 = 0.26 ms`.
+  - `Navigation p95 = 8.12 ms` (target `< 150 ms`), `Search+Open p95 = 16.93 ms` (target `< 300 ms`).
+
 ## Important Files
-- `src/analysis/`: `codebaseAnalyzer.ts`, `index.ts`.
+- `src/analysis/`: `codebaseAnalyzer.ts`, `investigationPlanner.ts`, `compactContextBuilder.ts`, `fastInvestigationEngine.ts`, `index.ts`.
 - `src/memory/`: `externalResearch.ts`, `investigationMemoryManager.ts`, `index.ts`.
 - `src/voice/`: `audioProcessing.ts`, `moonshineEngine.ts`, `ttsSynthesizer.ts`, `hostAudioCapture.ts`, `voiceManager.ts`.
 - `src/webview/`: `App.tsx`, `components/IntelligenceCard.tsx`, `components/ConversationCard.tsx`, `components/VoiceControls.tsx`, `components/MemoryCard.tsx`, `voice/webAudioEngine.ts`.
@@ -168,7 +182,7 @@ Evaluated across 7 deterministic strategies (plus optional `OllamaEmbeddingAdapt
 - `src/storage/`: `architectureExtractor.ts`, `memoryStore.ts`, `conversationStore.ts`, `migrations.ts` (v6), `hiveIndexRepository.ts`, `persistentIndexer.ts`, `crossFileResolver.ts`, `sqliteDatabase.ts`.
 - `src/agent/`: `adkSidecarEntry.ts`, `graphWorkflows.ts`, `hiveTools.ts`, `investigationCoordinator.ts`, `modelProviders.ts`, `runtimeAdapters.ts`, `toolPermissions.ts`, `types.ts`.
 - `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication, context assembly (`TokenEstimator` support), formatting, and opt-in `semanticReranker.ts`.
-- `tests/analysis/`: `phase10Analysis.test.ts`, `intelligenceCard.test.tsx`.
+- `tests/analysis/`: `phase10Analysis.test.ts`, `intelligenceCard.test.tsx`, `phase10aBenchmark.test.ts`, `phase10aEdgeCases.test.ts`.
 - `tests/memory/`: `memoryAndContinuity.test.ts`, `memoryCard.test.tsx`.
 - `tests/voice/`: `voiceEngineAndManager.test.ts`, `winmmAndWavParity.test.ts`.
 - `tests/conversation/`: `personalityEngine.test.ts`, `conversationManagerAndPersistence.test.ts`.
@@ -184,8 +198,8 @@ Evaluated across 7 deterministic strategies (plus optional `OllamaEmbeddingAdapt
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`39` test files, `152` tests).
-- `npm run build`: Build production extension bundle (`966.2 kb`), Webview bundle (`305.0 kb`), ADK sidecar (`4.1 mb`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
+- `npm test`: Run Vitest suite (`41` test files, `156` tests).
+- `npm run build`: Build production extension bundle (`1002.4 kb`), Webview bundle (`305.0 kb`), ADK sidecar (`4.1 mb`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, `17` commands, search, navigation, analysis, agent, conversation, voice & memory round-trips, and SQLite v6 persistence.
 
 ## Known Issues & Limitations

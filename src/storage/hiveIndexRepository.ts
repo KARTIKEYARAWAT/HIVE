@@ -47,6 +47,44 @@ export interface RepositoryCounts {
   readonly ftsRows: number;
 }
 
+export interface IndexedRepositorySnapshot {
+  readonly version: number;
+  readonly workspaces: readonly StoredWorkspaceRecord[];
+  readonly files: readonly StoredFileRecord[];
+  readonly symbols: readonly StoredSymbolRecord[];
+  readonly references: readonly StoredSymbolReferenceRecord[];
+  readonly relationships: readonly StoredRelationshipRecord[];
+  readonly architectureNodes: readonly StoredArchitectureNodeRecord[];
+  readonly architectureEdges: readonly StoredArchitectureEdgeRecord[];
+  readonly fileById: ReadonlyMap<string, StoredFileRecord>;
+  readonly filesByRelativePath: ReadonlyMap<string, readonly StoredFileRecord[]>;
+  readonly symbolById: ReadonlyMap<string, StoredSymbolRecord>;
+  readonly symbolsByNameLower: ReadonlyMap<string, readonly StoredSymbolRecord[]>;
+  readonly symbolsByFileId: ReadonlyMap<string, readonly StoredSymbolRecord[]>;
+  readonly referencesByTargetNameLower: ReadonlyMap<string, readonly StoredSymbolReferenceRecord[]>;
+  readonly relationshipsByFileId: ReadonlyMap<string, readonly StoredRelationshipRecord[]>;
+  readonly relationshipsByTargetSymbolId: ReadonlyMap<string, readonly StoredRelationshipRecord[]>;
+  readonly relationshipsByTargetNameLower: ReadonlyMap<string, readonly StoredRelationshipRecord[]>;
+  readonly importRelationshipsByTargetFileId: ReadonlyMap<string, readonly StoredRelationshipRecord[]>;
+  readonly archNodeById: ReadonlyMap<string, StoredArchitectureNodeRecord>;
+  readonly archNodesByFileId: ReadonlyMap<string, readonly StoredArchitectureNodeRecord[]>;
+  readonly archEdgesBySourceNodeId: ReadonlyMap<string, readonly StoredArchitectureEdgeRecord[]>;
+  readonly archEdgesByTargetNodeId: ReadonlyMap<string, readonly StoredArchitectureEdgeRecord[]>;
+  readonly archEdgesBySourceSymbolId: ReadonlyMap<string, readonly StoredArchitectureEdgeRecord[]>;
+  readonly archEdgesByTargetSymbolId: ReadonlyMap<string, readonly StoredArchitectureEdgeRecord[]>;
+  readonly archEdgesByTargetFileId: ReadonlyMap<string, readonly StoredArchitectureEdgeRecord[]>;
+  readonly unresolvedRelationshipCount: number;
+}
+
+function appendToMapArray<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const existing = map.get(key);
+  if (existing) {
+    existing.push(value);
+  } else {
+    map.set(key, [value]);
+  }
+}
+
 /**
  * Prepared-statement repository encapsulating all SQLite reads and transactional writes.
  */
@@ -81,6 +119,8 @@ export class HiveIndexRepository {
     readonly getMetadata: Statement;
   };
   private finalized = false;
+  private mutationVersion = 1;
+  private cachedSnapshot: IndexedRepositorySnapshot | null = null;
 
   constructor(connection: ManagedSqliteConnection) {
     this.connection = connection;
@@ -230,7 +270,203 @@ export class HiveIndexRepository {
     }
   }
 
+  getIndexMutationVersion(): number {
+    return this.mutationVersion;
+  }
+
+  invalidateSnapshotCache(): void {
+    this.mutationVersion += 1;
+    this.cachedSnapshot = null;
+  }
+
+  getIndexSnapshot(options?: { readonly bypassCache?: boolean }): IndexedRepositorySnapshot {
+    if (!options?.bypassCache && this.cachedSnapshot && this.cachedSnapshot.version === this.mutationVersion) {
+      return this.cachedSnapshot;
+    }
+
+    const workspaces = this.getAllWorkspaces();
+    const files = this.getAllFiles();
+    const symbols = this.getAllSymbols();
+    const references = this.getAllReferences();
+    const relationships = this.getAllRelationships();
+    const architectureNodes = this.getAllArchitectureNodes();
+    const architectureEdges = this.getAllArchitectureEdges();
+
+    const fileById = new Map<string, StoredFileRecord>();
+    const filesByRelativePath = new Map<string, StoredFileRecord[]>();
+    for (const f of files) {
+      fileById.set(f.id, f);
+      appendToMapArray(filesByRelativePath, f.relativePath, f);
+    }
+
+    const symbolById = new Map<string, StoredSymbolRecord>();
+    const symbolsByNameLower = new Map<string, StoredSymbolRecord[]>();
+    const symbolsByFileId = new Map<string, StoredSymbolRecord[]>();
+    for (const s of symbols) {
+      symbolById.set(s.id, s);
+      appendToMapArray(symbolsByNameLower, s.name.toLowerCase(), s);
+      appendToMapArray(symbolsByFileId, s.fileId, s);
+    }
+
+    const referencesByTargetNameLower = new Map<string, StoredSymbolReferenceRecord[]>();
+    for (const r of references) {
+      appendToMapArray(referencesByTargetNameLower, r.targetName.toLowerCase(), r);
+    }
+
+    const relationshipsByFileId = new Map<string, StoredRelationshipRecord[]>();
+    const relationshipsByTargetSymbolId = new Map<string, StoredRelationshipRecord[]>();
+    const relationshipsByTargetNameLower = new Map<string, StoredRelationshipRecord[]>();
+    const importRelationshipsByTargetFileId = new Map<string, StoredRelationshipRecord[]>();
+    let unresolvedRelationshipCount = 0;
+
+    for (const rel of relationships) {
+      if (rel.resolutionStatus !== "confirmed") {
+        unresolvedRelationshipCount += 1;
+      }
+      appendToMapArray(relationshipsByFileId, rel.fileId, rel);
+      if (rel.targetSymbolId) {
+        appendToMapArray(relationshipsByTargetSymbolId, rel.targetSymbolId, rel);
+      }
+      const lowerTarget = rel.targetName.toLowerCase();
+      appendToMapArray(relationshipsByTargetNameLower, lowerTarget, rel);
+      const dotIdx = lowerTarget.lastIndexOf(".");
+      if (dotIdx >= 0 && dotIdx < lowerTarget.length - 1) {
+        appendToMapArray(relationshipsByTargetNameLower, lowerTarget.slice(dotIdx + 1), rel);
+      }
+      if (rel.relationshipType === "imports" && rel.targetFileId && rel.targetFileId !== rel.fileId) {
+        appendToMapArray(importRelationshipsByTargetFileId, rel.targetFileId, rel);
+      }
+    }
+
+    const archNodeById = new Map<string, StoredArchitectureNodeRecord>();
+    const archNodesByFileId = new Map<string, StoredArchitectureNodeRecord[]>();
+    for (const n of architectureNodes) {
+      archNodeById.set(n.id, n);
+      appendToMapArray(archNodesByFileId, n.fileId, n);
+    }
+
+    const archEdgesBySourceNodeId = new Map<string, StoredArchitectureEdgeRecord[]>();
+    const archEdgesByTargetNodeId = new Map<string, StoredArchitectureEdgeRecord[]>();
+    const archEdgesBySourceSymbolId = new Map<string, StoredArchitectureEdgeRecord[]>();
+    const archEdgesByTargetSymbolId = new Map<string, StoredArchitectureEdgeRecord[]>();
+    const archEdgesByTargetFileId = new Map<string, StoredArchitectureEdgeRecord[]>();
+    for (const edge of architectureEdges) {
+      if (edge.sourceNodeId) {
+        appendToMapArray(archEdgesBySourceNodeId, edge.sourceNodeId, edge);
+      }
+      if (edge.targetNodeId) {
+        appendToMapArray(archEdgesByTargetNodeId, edge.targetNodeId, edge);
+      }
+      if (edge.sourceSymbolId) {
+        appendToMapArray(archEdgesBySourceSymbolId, edge.sourceSymbolId, edge);
+      }
+      if (edge.targetSymbolId) {
+        appendToMapArray(archEdgesByTargetSymbolId, edge.targetSymbolId, edge);
+      }
+      if (edge.targetFileId) {
+        appendToMapArray(archEdgesByTargetFileId, edge.targetFileId, edge);
+      }
+    }
+
+    const snapshot: IndexedRepositorySnapshot = {
+      version: this.mutationVersion,
+      workspaces,
+      files,
+      symbols,
+      references,
+      relationships,
+      architectureNodes,
+      architectureEdges,
+      fileById,
+      filesByRelativePath,
+      symbolById,
+      symbolsByNameLower,
+      symbolsByFileId,
+      referencesByTargetNameLower,
+      relationshipsByFileId,
+      relationshipsByTargetSymbolId,
+      relationshipsByTargetNameLower,
+      importRelationshipsByTargetFileId,
+      archNodeById,
+      archNodesByFileId,
+      archEdgesBySourceNodeId,
+      archEdgesByTargetNodeId,
+      archEdgesBySourceSymbolId,
+      archEdgesByTargetSymbolId,
+      archEdgesByTargetFileId,
+      unresolvedRelationshipCount,
+    };
+
+    if (!options?.bypassCache) {
+      this.cachedSnapshot = snapshot;
+    }
+    return snapshot;
+  }
+
+  findSymbolsByNameFast(
+    queryName: string,
+    limit = 25,
+    options?: { readonly relativePath?: string; readonly bypassCache?: boolean }
+  ): readonly {
+    readonly symbol: StoredSymbolRecord;
+    readonly filePath: string;
+    readonly relativePath: string;
+  }[] {
+    const trimmed = queryName.trim();
+    if (trimmed === "" || this.isClosed()) {
+      return [];
+    }
+    // Use SQLite directly when bypassCache is requested OR when the full snapshot is still cold
+    // so single symbol lookups never block to hydrate all 7 relationship/architecture tables.
+    if (
+      options?.bypassCache ||
+      this.cachedSnapshot === null ||
+      this.cachedSnapshot.version !== this.mutationVersion
+    ) {
+      const results = this.findSymbolsByName(trimmed, limit * 2);
+      return options?.relativePath
+        ? results.filter((r) => r.relativePath === options.relativePath).slice(0, limit)
+        : results.slice(0, limit);
+    }
+
+    const snap = this.cachedSnapshot;
+    const lower = trimmed.toLowerCase();
+    const exact = snap.symbolsByNameLower.get(lower) ?? [];
+    const results: {
+      readonly symbol: StoredSymbolRecord;
+      readonly filePath: string;
+      readonly relativePath: string;
+    }[] = [];
+    const seenIds = new Set<string>();
+
+    const pushMatches = (items: readonly StoredSymbolRecord[]): void => {
+      for (const s of items) {
+        if (seenIds.has(s.id)) continue;
+        const f = snap.fileById.get(s.fileId);
+        if (!f) continue;
+        if (options?.relativePath && f.relativePath !== options.relativePath) continue;
+        seenIds.add(s.id);
+        results.push({ symbol: s, filePath: f.path, relativePath: f.relativePath });
+        if (results.length >= limit) break;
+      }
+    };
+
+    pushMatches(exact);
+    if (results.length < limit) {
+      const partial: StoredSymbolRecord[] = [];
+      for (const [nameLower, syms] of snap.symbolsByNameLower.entries()) {
+        if (nameLower !== lower && nameLower.includes(lower)) {
+          partial.push(...syms);
+        }
+      }
+      partial.sort((a, b) => a.name.length - b.name.length || a.startLine - b.startLine);
+      pushMatches(partial);
+    }
+    return results;
+  }
+
   upsertWorkspace(workspace: StoredWorkspaceRecord): StoredWorkspaceRecord {
+    this.invalidateSnapshotCache();
     this.stmts.upsertWorkspace.run([
       workspace.id,
       workspace.name,
@@ -288,10 +524,12 @@ export class HiveIndexRepository {
   }
 
   touchUnchangedFile(fileId: string, sizeBytes: number, mtimeMs: number, indexedAt: string): void {
+    this.invalidateSnapshotCache();
     this.stmts.touchFile.run([sizeBytes, mtimeMs, indexedAt, fileId]);
   }
 
   replaceFileArtifacts(input: ReplaceFileArtifactsInput): void {
+    this.invalidateSnapshotCache();
     this.connection.runInTransaction(() => {
       this.replaceFileArtifactsInCurrentTransaction(input);
     });
@@ -301,6 +539,7 @@ export class HiveIndexRepository {
     if (inputs.length === 0) {
       return;
     }
+    this.invalidateSnapshotCache();
     this.connection.runInTransaction(() => {
       for (const item of inputs) {
         this.replaceFileArtifactsInCurrentTransaction(item);
@@ -317,6 +556,7 @@ export class HiveIndexRepository {
     if (updates.length === 0) {
       return;
     }
+    this.invalidateSnapshotCache();
     this.connection.runInTransaction(() => {
       for (const item of updates) {
         this.stmts.deleteCrossFileRelationshipsForFile.run([item.fileId]);
@@ -341,6 +581,7 @@ export class HiveIndexRepository {
   }
 
   deleteFileByPath(filePath: string): boolean {
+    this.invalidateSnapshotCache();
     return this.connection.runInTransaction(() => {
       const existing = this.getFileByPath(filePath);
       if (existing === null) {
@@ -356,6 +597,7 @@ export class HiveIndexRepository {
     if (filePaths.length === 0) {
       return 0;
     }
+    this.invalidateSnapshotCache();
     return this.connection.runInTransaction(() => {
       let deleted = 0;
       for (const filePath of filePaths) {
@@ -371,6 +613,7 @@ export class HiveIndexRepository {
   }
 
   reconcileRenamedFile(oldPath: string, newInput: ReplaceFileArtifactsInput): void {
+    this.invalidateSnapshotCache();
     this.connection.runInTransaction(() => {
       const oldFile = this.getFileByPath(oldPath);
       if (oldFile !== null) {
@@ -382,6 +625,7 @@ export class HiveIndexRepository {
   }
 
   setMetadata(entries: Readonly<Record<string, string>>): void {
+    this.invalidateSnapshotCache();
     const now = new Date().toISOString();
     this.connection.runInTransaction(() => {
       for (const [key, value] of Object.entries(entries)) {
@@ -670,6 +914,7 @@ export class HiveIndexRepository {
   }
 
   replaceArchitectureEdges(edges: readonly StoredArchitectureEdgeRecord[]): void {
+    this.invalidateSnapshotCache();
     this.connection.runInTransaction((db) => {
       db.run("DELETE FROM architecture_edges");
       for (const edge of edges) {
@@ -763,6 +1008,7 @@ export class HiveIndexRepository {
   }
 
   close(): void {
+    this.invalidateSnapshotCache();
     if (!this.finalized) {
       this.finalized = true;
       for (const stmt of Object.values(this.stmts)) {
