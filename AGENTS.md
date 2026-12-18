@@ -22,14 +22,16 @@ HIVE exists to:
 
 ## 2. Technology Decisions
 
-### Active Stack (Phase 07)
+### Active Stack (Phase 08)
 - **Phase 04 — Hybrid Retrieval & Basic RAG**: Implemented (`src/retrieval/`, Ripgrep + SQLite FTS5 + Tree-sitter symbols + cross-file relationships).
 - **Phase 05 — VS Code Source Navigation**: Implemented (`src/extension/navigationService.ts`, `hive.navigateToSymbol`, `hive.searchCode` QuickPick, clickable `SearchCard` evidence results).
 - **Phase 06 — Google ADK & Agent Orchestration**: Implemented via an isolated TypeScript ESM sidecar (`src/agent/adkSidecarEntry.ts` -> `dist/adk-sidecar.mjs` using `@google/adk@2.6.0` + `zod@4.6.7`), local `OllamaModelProvider`, narrow typed `HiveToolRegistry`, `InvestigationCoordinator`, `AgentCard`, and `hive.investigate`.
 - **Phase 07 — Unified Conversation & Personality**: Implemented (`src/conversation/conversationManager.ts`, `src/conversation/personalityEngine.ts`, `src/storage/conversationStore.ts` SQLite schema v4 `conversations` + `conversation_messages`, `ConversationCard`, `hive.newConversation`, `hive.switchPersonality`, 5 personality modes, and bounded contextual humour).
+- **Phase 08 — Local Voice Interaction**: Implemented (`src/voice/` + `src/webview/voice/webAudioEngine.ts` + `VoiceControls`, `@moonshine-ai/moonshine-wasm@0.1.6` MIT STT/G2P + disk asset cache, RMS/pre-roll VAD, Web Audio API playback & `setSinkId` device selection, cross-platform host mic/WAV fallback for restricted VS Code Webview `Permissions-Policy`, speech interruption, `hive.toggleVoiceCapture`, `hive.stopVoice`, wired straight into unified `ConversationManager` with `modality: "voice"`).
 - **VS Code Extension Host**: TypeScript (`strict: true`, ES2022 target, CJS bundle for VS Code).
 - **Webview UI**: React 19 + Tailwind CSS v3 (clean VS Code theme CSS variable integration).
-- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/bin/<platform-arch>/rg(.exe)`).
+- **Bundler**: `esbuild` (`esbuild.config.mjs` building `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/webview.js`, `dist/webview.css`, and copying `dist/wasm/*.wasm`, `dist/node-sqlite3-wasm.wasm`, `dist/voice/moonshine-wasm/*`, `dist/bin/<platform-arch>/rg(.exe)`).
+- **Speech & Audio**: `@moonshine-ai/moonshine-wasm` (`0.1.6`, MIT) for on-device Moonshine STT + MIT G2P / Kokoro (`Apache-2.0`), plus fast offline OS WAV synthesis (`System.Speech` / `say` / Linux speech CLI) and Web Audio API playback.
 - **Agent Orchestration**: `@google/adk` (`2.6.0`) + `zod` (`4.6.7`) isolated inside `dist/adk-sidecar.mjs` (`ELECTRON_RUN_AS_NODE=1` / Node child process) communicating over strict stdio NDJSON with host tool permission checks.
 - **Syntax Parsing**: `web-tree-sitter` (`0.25.10` WASM runtime) + `@vscode/tree-sitter-wasm` (`0.3.1` prebuilt `.wasm` grammars).
 - **Local Storage**: `node-sqlite3-wasm` (`0.8.61` file-backed WASM SQLite with FTS5).
@@ -39,7 +41,7 @@ HIVE exists to:
 - **CI**: GitHub Actions (`.github/workflows/ci.yml`).
 
 ### Planned Future Integrations (Do Not Introduce Prematurely)
-- **Phase 08+ — Local Voice Companion & Advanced Investigation Memory (Planned)**: Local speech-to-text / voice synthesis wired to `ConversationManager` and cross-session investigation recall for `retrievePreviousInvestigation`.
+- **Phase 09+ — Cross-Session Investigation Recall (Planned)**: Wire structured historical investigation memory into `retrievePreviousInvestigation`.
 
 ---
 
@@ -60,11 +62,12 @@ Strict separation of responsibilities is mandatory:
 | **Navigation Service** | `src/extension/navigationService.ts` | `vscode`, Node `fs/promises`/`path`, `contracts`, `logging`, `storage`, `workspace` | Validated workspace-contained navigation, stable workspace root identifiers (`rootId`), sensitive-file and symlink boundary protection, live symbol revalidation, stale range clamping, and VS Code editor navigation adapters. |
 | **Agent Orchestration** | `src/agent/` | `@google/adk` (`adkSidecarEntry.ts` only), `zod`, Node `child_process`/`fs`/`path`, `contracts`, `logging`, `workspace`, `storage`, `retrieval` | Model providers (`Ollama`, `Mock`), isolated ADK sidecar & direct runtimes, 9 narrow permission-checked HIVE tools, graph workflows, `InvestigationCoordinator`, streaming trace steps, and cancellation. Zero `vscode` or DOM imports. |
 | **Conversation & Personality** | `src/conversation/` | Node `crypto`, `contracts`, `logging`, `storage`, `agent` | Unified multi-turn `ConversationManager` (shared text/voice store), follow-up & editor-context assembly, 5 personality modes, contextual humour suppression, and rolling repetition checks. Zero `vscode` or DOM imports. |
-| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `agent`, `conversation`, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands (`hive.searchCode`, `hive.navigateToSymbol`, `hive.investigate`, `hive.newConversation`, `hive.switchPersonality`, etc.), `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
-| **Webview UI** | `src/webview/` | React, browser DOM, `src/contracts/` | Presentation components (`WorkspaceCard`, `ScanSummaryCard`, clickable `SearchCard`, `ConversationCard`, `AgentCard`) and `acquireVsCodeApi()` transport wrapper. |
+| **Voice & Audio** | `src/voice/` | `@moonshine-ai/moonshine-wasm` (dynamically imported from `dist/voice/moonshine-wasm`), Node built-ins (`fs`, `path`, `url`, `child_process`, `os`, `crypto`), `contracts`, `logging` | Digital PCM/VAD/WAV processing, local Moonshine WASM STT & Kokoro TTS + disk cache, fast local OS WAV TTS, host microphone capture fallback, and `VoiceManager` wired cleanly to `ConversationManager`. Zero `vscode` or DOM imports. |
+| **Extension Host Adapters** | `src/extension/` & `src/extension.ts` | `vscode`, Node built-ins, `agent`, `conversation`, `voice`, `core`, `workspace`, `parser`, `storage`, `retrieval`, `logging`, `config`, `contracts` | Activation, commands (`hive.searchCode`, `hive.navigateToSymbol`, `hive.investigate`, `hive.newConversation`, `hive.switchPersonality`, `hive.toggleVoiceCapture`, `hive.stopVoice`, etc.), `OutputChannel`, VS Code settings/watcher adapters, `WebviewViewProvider`. |
+| **Webview UI** | `src/webview/` | React, browser DOM, Web Audio API, `src/contracts/`, pure `src/voice/audioProcessing.ts` | Presentation components (`WorkspaceCard`, `ScanSummaryCard`, clickable `SearchCard`, `ConversationCard`, `VoiceControls`, `AgentCard`), `WebviewAudioEngine`, and `acquireVsCodeApi()` transport wrapper. |
 
 ### Hard Boundary Rules
-1. `src/conversation/`, `src/agent/`, `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
+1. `src/voice/`, `src/conversation/`, `src/agent/`, `src/core/`, `src/workspace/`, `src/parser/`, `src/storage/`, `src/retrieval/`, `src/contracts/`, `src/config/`, and `src/logging/` **must never import `vscode` or DOM APIs**.
 2. `@google/adk` must stay isolated inside `src/agent/adkSidecarEntry.ts` (`dist/adk-sidecar.mjs`) and must never be bundled into `dist/extension.js`.
 3. `src/webview/` **must never import `vscode` or Node built-ins**.
 4. Cross-boundary communication between Extension Host and Webview must pass exclusively through `src/contracts/messages.ts` and be validated at runtime via `parseWebviewMessage` / `isExtensionMessage`.
@@ -96,7 +99,7 @@ Every phase must include automated verification covering:
 
 - **Local-First by Default**: Never exfiltrate source code, workspace paths, or telemetry to external services without explicit user action and phase approval. Restrict `hive.llm.endpoint` to loopback hosts (`127.0.0.1`, `localhost`, `::1`) unless the user explicitly enables `application`-scoped `hive.llm.allowRemoteEndpoint`.
 - **Isolated Sidecar Boundary**: Spawn `dist/adk-sidecar.mjs` with `ELECTRON_RUN_AS_NODE=1` only inside Electron hosts, keep all filesystem/SQLite/navigation access inside the Extension Host, and enforce `O_NOFOLLOW` + canonical `realpath` + `maxFileSizeKb` checks on every tool read.
-- **Strict Webview CSP**: Enforce `default-src 'none'`, nonce-scoped scripts, and `localResourceRoots` restricted to `dist/`. Never allow `unsafe-inline` scripts or remote script sources.
+- **Strict Webview CSP**: Enforce `default-src 'none'`, nonce-scoped scripts, `media-src blob: ${cspSource};` for local WAV playback only, and `localResourceRoots` restricted to `dist/`. Never allow `unsafe-inline` scripts or remote script sources.
 - **Untrusted Message Boundary**: Treat all `webview.onDidReceiveMessage` payloads as untrusted input. Validate protocol version, message type, payload fields, and command allowlists (`ALLOWED_BRIDGE_COMMANDS`) before execution.
 - **Command Allowlisting**: Only explicitly allowlisted bridge commands may be invoked from the Webview.
 

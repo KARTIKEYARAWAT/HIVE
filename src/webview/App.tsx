@@ -15,6 +15,7 @@ import {
   type PersonalityMode,
   type PlannedCapability,
   type RetrievalSearchResponse,
+  type VoiceSessionState,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
 import { AgentCard } from "./components/AgentCard.js";
@@ -26,6 +27,7 @@ import { ScanSummaryCard, type LiveScanProgress } from "./components/ScanSummary
 import { SearchCard } from "./components/SearchCard.js";
 import { WorkspaceCard } from "./components/WorkspaceCard.js";
 import { sendToExtension } from "./vscodeApi.js";
+import { WebviewAudioEngine } from "./voice/webAudioEngine.js";
 
 const MAX_DIAGNOSTIC_EVENTS = 10;
 
@@ -44,6 +46,10 @@ export function App(): JSX.Element {
   const [conversationSessions, setConversationSessions] = useState<
     readonly ConversationSummaryItem[]
   >([]);
+  const [voiceState, setVoiceState] = useState<VoiceSessionState | null>(null);
+  const [voiceLocalError, setVoiceLocalError] = useState<string | null>(null);
+  const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
+  const settingsRef = useRef<HiveSettings | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
@@ -55,6 +61,30 @@ export function App(): JSX.Element {
   }, []);
 
   useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    const audioEngine = new WebviewAudioEngine();
+    audioEngineRef.current = audioEngine;
+
+    const handleVisibilityChange = (): void => {
+      if (document.hidden) {
+        audioEngine.stopCapture();
+        audioEngine.stopPlayback();
+        sendToExtension({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:stopCapture",
+          payload: { reason: "background" },
+        });
+        sendToExtension({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:stopSpeaking",
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     const handleMessage = (event: MessageEvent<unknown>): void => {
       const data = event.data;
       if (!isExtensionMessage(data)) {
@@ -66,6 +96,7 @@ export function App(): JSX.Element {
           setConnectionState("connected");
           setStatus(data.payload.status);
           setSettings(data.payload.settings);
+          settingsRef.current = data.payload.settings;
           setCapabilities(data.payload.capabilities);
           if (data.payload.status.scanSummary !== null) {
             setLiveProgress(null);
@@ -107,6 +138,35 @@ export function App(): JSX.Element {
         case "conversation:state":
           setConversationSession(data.payload.session);
           setConversationSessions(data.payload.sessions);
+          return;
+
+        case "voice:state":
+          setVoiceState(data.payload);
+          if (data.payload.status !== "listening") {
+            audioEngine.stopCapture();
+          }
+          if (data.payload.status === "idle" || data.payload.status === "listening") {
+            setVoiceLocalError(null);
+          }
+          return;
+
+        case "voice:playAudio":
+          setVoiceLocalError(null);
+          void audioEngine.playWavBase64({
+            wavBase64: data.payload.audioBase64,
+            outputDeviceId: data.payload.outputDeviceId,
+            onEnded: () => {
+              sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
+            },
+            onError: (errMsg) => {
+              setVoiceLocalError(errMsg);
+              sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
+            },
+          });
+          return;
+
+        case "voice:stopAudio":
+          audioEngine.stopPlayback();
           return;
 
         case "diagnostics:pong": {
@@ -167,6 +227,9 @@ export function App(): JSX.Element {
 
     return () => {
       window.removeEventListener("message", handleMessage);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      audioEngine.dispose();
+      audioEngineRef.current = null;
     };
   }, [appendEvent]);
 
@@ -286,6 +349,154 @@ export function App(): JSX.Element {
     });
   }, []);
 
+  const handleRefreshVoiceDevices = useCallback(() => {
+    const engine = audioEngineRef.current;
+    if (engine === null) {
+      sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:refreshDevices" });
+      return;
+    }
+    void engine.enumerateDevices().then((webviewDevices) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:refreshDevices",
+        payload: { webviewDevices },
+      });
+    });
+  }, []);
+
+  const handleSelectVoiceDevices = useCallback(
+    (update: { readonly inputDeviceId?: string; readonly outputDeviceId?: string }) => {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:selectDevices",
+        payload: update,
+      });
+    },
+    []
+  );
+
+  const handleStartVoice = useCallback(() => {
+    setVoiceLocalError(null);
+    const engine = audioEngineRef.current;
+    engine?.stopPlayback();
+    const voiceCfg = settingsRef.current?.voice;
+    const capturePref = voiceCfg?.captureBackend ?? "auto";
+    const selectedInput = voiceState?.selectedInputDeviceId ?? voiceCfg?.inputDeviceId ?? "default";
+
+    // Explicit host mode or host-selected device goes straight to OS host capture.
+    if (capturePref === "host" || selectedInput.startsWith("host:") || engine === null) {
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startCapture",
+        payload: { backend: "host", inputDeviceId: selectedInput },
+      });
+      return;
+    }
+
+    // Try Web Audio capture first; fall back automatically to local OS host capture when VS Code Webview blocks getUserMedia.
+    void engine
+      .startWebAudioCapture(
+        {
+          inputDeviceId: selectedInput,
+          vadEnabled: voiceCfg?.vadEnabled ?? true,
+          vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
+          vadSilenceMs: voiceCfg?.vadSilenceMs ?? 1200,
+        },
+        {
+          onPcm16kBase64: (pcm16Base64, sampleRate) => {
+            sendToExtension({
+              protocolVersion: PROTOCOL_VERSION,
+              type: "voice:pushAudioChunk",
+              payload: { pcm16Base64, sampleRate },
+            });
+          },
+          onLevel: () => {
+            // Live levels arrive via host voice:state updates.
+          },
+          onVadSpeechEnd: () => {
+            engine.stopCapture();
+            sendToExtension({
+              protocolVersion: PROTOCOL_VERSION,
+              type: "voice:stopCapture",
+              payload: { reason: "vad" },
+            });
+          },
+          onError: (err) => {
+            engine.stopCapture();
+            setVoiceLocalError(err.message);
+            sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:cancel" });
+          },
+        }
+      )
+      .then(() => {
+        sendToExtension({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:startCapture",
+          payload: { backend: "webview", inputDeviceId: selectedInput },
+        });
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (capturePref === "auto") {
+          setVoiceLocalError(
+            `${message} Using host microphone fallback instead.`
+          );
+          sendToExtension({
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:startCapture",
+            payload: { backend: "host", inputDeviceId: selectedInput },
+          });
+        } else {
+          setVoiceLocalError(message);
+        }
+      });
+  }, [voiceState?.selectedInputDeviceId]);
+
+  const handleStopVoiceCapture = useCallback(() => {
+    audioEngineRef.current?.stopCapture();
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:stopCapture",
+      payload: { reason: "user" },
+    });
+  }, []);
+
+  const handleCancelVoice = useCallback(() => {
+    setVoiceLocalError(null);
+    audioEngineRef.current?.dispose();
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:cancel" });
+  }, []);
+
+  const handleStopSpeaking = useCallback(() => {
+    audioEngineRef.current?.stopPlayback();
+    sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
+  }, []);
+
+  const handleConfirmVoiceTranscript = useCallback(
+    (text: string, mode: InvestigationMode, sessionId?: string) => {
+      setVoiceLocalError(null);
+      sendToExtension({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:confirmTranscript",
+        payload: {
+          text,
+          mode,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+        },
+      });
+    },
+    []
+  );
+
+  const handleSpeakMessage = useCallback((text: string) => {
+    setVoiceLocalError(null);
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:speak",
+      payload: { text },
+    });
+  }, []);
+
   return (
     <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
       <Header connectionState={connectionState} version={status?.extensionVersion} />
@@ -318,12 +529,23 @@ export function App(): JSX.Element {
       <ConversationCard
         session={conversationSession}
         sessions={conversationSessions}
+        voiceState={voiceState}
+        voiceSettings={settings?.voice}
+        voiceLocalError={voiceLocalError}
         onSend={handleConversationSend}
         onCancel={handleConversationCancel}
         onNewSession={handleConversationNewSession}
         onSwitchSession={handleConversationSwitchSession}
         onSetPersonality={handleConversationSetPersonality}
         onNavigate={handleNavigate}
+        onStartVoice={handleStartVoice}
+        onStopVoiceCapture={handleStopVoiceCapture}
+        onCancelVoice={handleCancelVoice}
+        onStopSpeaking={handleStopSpeaking}
+        onConfirmVoiceTranscript={handleConfirmVoiceTranscript}
+        onSpeakMessage={handleSpeakMessage}
+        onRefreshVoiceDevices={handleRefreshVoiceDevices}
+        onSelectVoiceDevices={handleSelectVoiceDevices}
       />
 
       <AgentCard

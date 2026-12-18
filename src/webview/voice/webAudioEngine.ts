@@ -1,0 +1,352 @@
+import type { VoiceAudioDevice } from "../../contracts/messages.js";
+import {
+  PcmRollingBuffer,
+  VoiceActivityDetector,
+  float32ToInt16Pcm,
+  resamplePcmMono,
+} from "../../voice/audioProcessing.js";
+
+export interface WebAudioPlaybackHandle {
+  readonly utteranceId: string;
+  stop(): void;
+}
+
+export interface WebAudioCaptureCallbacks {
+  readonly onPcm16kBase64: (pcm16Base64: string, sampleRate: number) => void;
+  readonly onLevel: (normalizedLevel: number) => void;
+  readonly onVadSpeechEnd: () => void;
+  readonly onError: (error: Error) => void;
+}
+
+type SinkCapableAudioElement = HTMLAudioElement & {
+  setSinkId?(sinkId: string): Promise<void>;
+};
+
+/**
+ * Converts binary bytes to base64 safely in Webview browser environments without Node Buffer.
+ */
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Decodes base64 WAV audio into binary bytes in browser environments.
+ */
+export function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Browser Web Audio API helper handling device enumeration, echo-cancelled capture,
+ * rolling pre-speech buffers, VAD monitoring, WAV playback, and deterministic cleanup.
+ */
+export class WebviewAudioEngine {
+  private activeAudio: SinkCapableAudioElement | null = null;
+  private activeObjectUrl: string | null = null;
+  private activeStream: MediaStream | null = null;
+  private activeContext: AudioContext | null = null;
+  private activeSource: MediaStreamAudioSourceNode | null = null;
+  private activeProcessor: ScriptProcessorNode | null = null;
+  private activeAnalyser: AnalyserNode | null = null;
+  private activeRollingBuffer: PcmRollingBuffer | null = null;
+  private capturing = false;
+
+  async enumerateDevices(): Promise<readonly VoiceAudioDevice[]> {
+    if (
+      typeof navigator === "undefined" ||
+      navigator.mediaDevices === undefined ||
+      typeof navigator.mediaDevices.enumerateDevices !== "function"
+    ) {
+      return [];
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const out: VoiceAudioDevice[] = [];
+      for (const dev of devices) {
+        if (dev.kind !== "audioinput" && dev.kind !== "audiooutput") {
+          continue;
+        }
+        const id = dev.deviceId || "default";
+        out.push({
+          id,
+          label:
+            dev.label.trim() ||
+            (dev.kind === "audioinput" ? `Browser Microphone (${id})` : `Browser Speaker (${id})`),
+          kind: dev.kind,
+          backend: "webview",
+          isDefault: id === "default",
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  async startWebAudioCapture(
+    options: {
+      readonly inputDeviceId: string;
+      readonly vadEnabled: boolean;
+      readonly vadSensitivity: number;
+      readonly vadSilenceMs: number;
+    },
+    callbacks: WebAudioCaptureCallbacks
+  ): Promise<void> {
+    this.stopCapture();
+
+    if (
+      typeof navigator === "undefined" ||
+      navigator.mediaDevices === undefined ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      throw new Error(
+        "Webview MediaDevices.getUserMedia is unavailable in this host. Switching to local host capture."
+      );
+    }
+
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+      ...(options.inputDeviceId !== "" &&
+      options.inputDeviceId !== "default" &&
+      !options.inputDeviceId.startsWith("host:")
+        ? { deviceId: { exact: options.inputDeviceId } }
+        : {}),
+    };
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    } catch (error) {
+      const errName = error instanceof Error ? error.name : "";
+      if (errName === "NotAllowedError" || errName === "SecurityError") {
+        throw new Error(
+          `Webview microphone access was denied (${errName}). VS Code Webviews often restrict getUserMedia via Permissions-Policy.`
+        );
+      }
+      if (errName === "NotFoundError" || errName === "OverconstrainedError") {
+        throw new Error(
+          `Selected microphone device "${options.inputDeviceId}" is unavailable (${errName}).`
+        );
+      }
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+
+    const AudioCtx = window.AudioContext;
+    if (typeof AudioCtx !== "function") {
+      stream.getTracks().forEach((track) => track.stop());
+      throw new Error("Web Audio AudioContext is not supported in this environment.");
+    }
+
+    const context = new AudioCtx();
+    if (context.state === "suspended") {
+      await context.resume();
+    }
+    const source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    const processor = context.createScriptProcessor(4096, 1, 1);
+
+    // Keep 400ms pre-roll @ 16kHz so speech onset syllables are preserved cleanly.
+    const preRoll = new PcmRollingBuffer(Math.round(16000 * 0.4));
+    const vad = new VoiceActivityDetector({
+      sensitivity: options.vadSensitivity,
+      silenceMs: options.vadSilenceMs,
+    });
+    let speechActive = false;
+
+    this.activeStream = stream;
+    this.activeContext = context;
+    this.activeSource = source;
+    this.activeAnalyser = analyser;
+    this.activeProcessor = processor;
+    this.activeRollingBuffer = preRoll;
+    this.capturing = true;
+
+    processor.onaudioprocess = (event) => {
+      if (!this.capturing) {
+        return;
+      }
+      const input = event.inputBuffer.getChannelData(0);
+      const resampled16k = resamplePcmMono(new Float32Array(input), context.sampleRate, 16000);
+      const frameMs = (resampled16k.length / 16000) * 1000;
+      const vadRes = vad.analyzeFrame(resampled16k, frameMs);
+      callbacks.onLevel(vadRes.normalizedLevel);
+
+      if (!speechActive && vadRes.speechStarted) {
+        speechActive = true;
+        const buffered = preRoll.drain();
+        if (buffered.length > 0) {
+          callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(buffered)), 16000);
+        }
+      }
+
+      if (speechActive || !options.vadEnabled) {
+        callbacks.onPcm16kBase64(uint8ArrayToBase64(float32ToInt16Pcm(resampled16k)), 16000);
+      } else {
+        preRoll.push(resampled16k);
+      }
+
+      if (options.vadEnabled && vadRes.speechEnded) {
+        callbacks.onVadSpeechEnd();
+      }
+    };
+
+    source.connect(analyser);
+    analyser.connect(processor);
+    processor.connect(context.destination);
+  }
+
+  stopCapture(): void {
+    this.capturing = false;
+    if (this.activeProcessor !== null) {
+      this.activeProcessor.onaudioprocess = null;
+      try {
+        this.activeProcessor.disconnect();
+      } catch {
+        // ignore
+      }
+      this.activeProcessor = null;
+    }
+    if (this.activeAnalyser !== null) {
+      try {
+        this.activeAnalyser.disconnect();
+      } catch {
+        // ignore
+      }
+      this.activeAnalyser = null;
+    }
+    if (this.activeSource !== null) {
+      try {
+        this.activeSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.activeSource = null;
+    }
+    if (this.activeStream !== null) {
+      for (const track of this.activeStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      this.activeStream = null;
+    }
+    if (this.activeContext !== null) {
+      void this.activeContext.close().catch(() => undefined);
+      this.activeContext = null;
+    }
+    this.activeRollingBuffer?.clear();
+    this.activeRollingBuffer = null;
+  }
+
+  async playWavBase64(options: {
+    readonly wavBase64: string;
+    readonly outputDeviceId: string;
+    readonly onEnded: () => void;
+    readonly onError: (message: string) => void;
+  }): Promise<void> {
+    this.stopPlayback();
+
+    if (typeof Audio !== "function" || typeof URL.createObjectURL !== "function") {
+      options.onError("Audio playback is not available in this browser context.");
+      return;
+    }
+
+    const bytes = base64ToUint8Array(options.wavBase64);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: "audio/wav" });
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url) as SinkCapableAudioElement;
+
+    this.activeObjectUrl = url;
+    this.activeAudio = audio;
+
+    if (
+      options.outputDeviceId !== "" &&
+      options.outputDeviceId !== "default" &&
+      typeof audio.setSinkId === "function"
+    ) {
+      try {
+        await audio.setSinkId(options.outputDeviceId);
+      } catch {
+        // Fall back to default audio output device cleanly if sink id is unavailable.
+      }
+    }
+
+    const cleanup = (): void => {
+      audio.onended = null;
+      audio.onerror = null;
+      if (this.activeAudio === audio) {
+        this.activeAudio = null;
+      }
+      if (this.activeObjectUrl === url) {
+        URL.revokeObjectURL(url);
+        this.activeObjectUrl = null;
+      }
+    };
+
+    audio.onended = () => {
+      cleanup();
+      options.onEnded();
+    };
+    audio.onerror = () => {
+      cleanup();
+      options.onError("Audio playback failed while decoding synthesized speech.");
+    };
+
+    try {
+      await audio.play();
+    } catch (error) {
+      cleanup();
+      options.onError(
+        error instanceof Error
+          ? `Audio playback failed: ${error.message}`
+          : "Audio playback was blocked or failed."
+      );
+    }
+  }
+
+  stopPlayback(): void {
+    if (this.activeAudio !== null) {
+      this.activeAudio.onended = null;
+      this.activeAudio.onerror = null;
+      try {
+        this.activeAudio.pause();
+        this.activeAudio.src = "";
+      } catch {
+        // ignore
+      }
+      this.activeAudio = null;
+    }
+    if (this.activeObjectUrl !== null) {
+      try {
+        URL.revokeObjectURL(this.activeObjectUrl);
+      } catch {
+        // ignore
+      }
+      this.activeObjectUrl = null;
+    }
+  }
+
+  dispose(): void {
+    this.stopCapture();
+    this.stopPlayback();
+  }
+}

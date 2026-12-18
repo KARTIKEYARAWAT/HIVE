@@ -1,0 +1,749 @@
+import { randomUUID } from "node:crypto";
+import type {
+  ConversationSessionSnapshot,
+  ConversationSummaryItem,
+  InvestigationMode,
+  VoiceAudioDevice,
+  VoiceCaptureBackend,
+  VoiceSessionState,
+  VoiceSettings,
+} from "../contracts/messages.js";
+import type { Logger } from "../logging/logger.js";
+import {
+  VoiceActivityDetector,
+  int16PcmToFloat32,
+  resamplePcmMono,
+} from "./audioProcessing.js";
+import type { HostAudioCaptureAdapter, HostCaptureHandle } from "./hostAudioCapture.js";
+import type { StreamingSttSession, VoiceSttEngine } from "./moonshineEngine.js";
+import type { LocalTtsSynthesizer } from "./ttsSynthesizer.js";
+
+export interface VoiceTransportCallbacks {
+  onStateChange(state: VoiceSessionState): void;
+  onPlayAudio(payload: {
+    readonly utteranceId: string;
+    readonly mimeType: "audio/wav";
+    readonly audioBase64: string;
+    readonly text: string;
+    readonly outputDeviceId: string;
+    readonly synthLatencyMs: number;
+    readonly engine: VoiceSettings["ttsEngine"];
+  }): void;
+  onStopAudio(reason: "user" | "interrupt" | "error" | "dispose"): void;
+}
+
+export interface VoiceManagerDeps {
+  readonly sttEngine: VoiceSttEngine;
+  readonly ttsSynthesizer: LocalTtsSynthesizer;
+  readonly hostCapture: HostAudioCaptureAdapter;
+  readonly getVoiceSettings: () => VoiceSettings;
+  readonly updateDevicePreference?: (update: {
+    readonly inputDeviceId?: string;
+    readonly outputDeviceId?: string;
+  }) => Promise<void> | void;
+  readonly sendConversation: (
+    options: {
+      readonly query: string;
+      readonly mode?: InvestigationMode;
+      readonly sessionId?: string;
+      readonly modality: "voice";
+    },
+    onUpdate: (bundle: {
+      readonly session: ConversationSessionSnapshot;
+      readonly sessions: readonly ConversationSummaryItem[];
+    }) => void
+  ) => Promise<{
+    readonly session: ConversationSessionSnapshot;
+    readonly sessions: readonly ConversationSummaryItem[];
+  }>;
+  readonly logger: Logger;
+  readonly callbacks: VoiceTransportCallbacks;
+}
+
+/**
+ * Coordinates push-to-talk / VAD speech capture, Moonshine STT, user
+ * confirmation, unified ConversationManager turns, and local TTS output.
+ */
+export class VoiceManager {
+  private readonly deps: VoiceManagerDeps;
+  private readonly logger: Logger;
+  private state: VoiceSessionState;
+
+  private sttSession: StreamingSttSession | null = null;
+  private capturedPcm16kChunks: Float32Array[] = [];
+  private activeHostCapture: HostCaptureHandle | null = null;
+  private activeCaptureAbort: AbortController | null = null;
+  private activeSynthAbort: AbortController | null = null;
+  private maxRecordingTimer: ReturnType<typeof setTimeout> | null = null;
+  private webviewDevices: readonly VoiceAudioDevice[] = [];
+  private hostDevices: readonly VoiceAudioDevice[] = [];
+  private vad: VoiceActivityDetector;
+  private captureSeq = 0;
+  private synthSeq = 0;
+  private disposed = false;
+
+  constructor(deps: VoiceManagerDeps) {
+    this.deps = deps;
+    this.logger = deps.logger.child("voice:manager");
+    const settings = deps.getVoiceSettings();
+    this.vad = new VoiceActivityDetector({
+      sensitivity: settings.vadSensitivity,
+      silenceMs: settings.vadSilenceMs,
+    });
+    this.state = {
+      status: "idle",
+      captureBackend: settings.captureBackend === "webview" ? "webview" : "host",
+      sttReady: deps.sttEngine.isLoaded(settings.sttModel),
+      ttsReady: settings.ttsEngine === "os" || settings.ttsEngine === "off",
+      downloading: false,
+      downloadProgress: null,
+      downloadLabel: null,
+      partialTranscript: "",
+      finalTranscript: "",
+      awaitingConfirmation: false,
+      activeUtteranceId: null,
+      inputLevel: 0,
+      lastSttLatencyMs: null,
+      lastTtsLatencyMs: null,
+      inputDevices: [],
+      outputDevices: [],
+      selectedInputDeviceId: settings.inputDeviceId,
+      selectedOutputDeviceId: settings.outputDeviceId,
+      errorMessage: null,
+    };
+  }
+
+  getState(): VoiceSessionState {
+    return this.state;
+  }
+
+  async refreshDevices(webviewDevices?: readonly VoiceAudioDevice[]): Promise<VoiceSessionState> {
+    if (webviewDevices !== undefined) {
+      this.webviewDevices = webviewDevices;
+    }
+    this.hostDevices = await this.deps.hostCapture.listInputDevices();
+
+    const inputDevices = mergeInputDevices(this.webviewDevices, this.hostDevices);
+    const outputDevices = this.webviewDevices.filter((d) => d.kind === "audiooutput");
+
+    this.setState({
+      inputDevices,
+      outputDevices,
+    });
+    return this.state;
+  }
+
+  async selectDevices(options: {
+    readonly inputDeviceId?: string;
+    readonly outputDeviceId?: string;
+  }): Promise<VoiceSessionState> {
+    const nextInput = options.inputDeviceId ?? this.state.selectedInputDeviceId;
+    const nextOutput = options.outputDeviceId ?? this.state.selectedOutputDeviceId;
+    this.setState({
+      selectedInputDeviceId: nextInput,
+      selectedOutputDeviceId: nextOutput,
+    });
+    if (this.deps.updateDevicePreference !== undefined) {
+      await this.deps.updateDevicePreference({
+        ...(options.inputDeviceId !== undefined ? { inputDeviceId: nextInput } : {}),
+        ...(options.outputDeviceId !== undefined ? { outputDeviceId: nextOutput } : {}),
+      });
+    }
+    return this.state;
+  }
+
+  async startCapture(options?: {
+    readonly mode?: "push_to_talk" | "vad";
+    readonly backend?: VoiceCaptureBackend;
+    readonly inputDeviceId?: string;
+  }): Promise<VoiceSessionState> {
+    if (this.disposed) {
+      throw new Error("Voice manager is disposed.");
+    }
+    const settings = this.deps.getVoiceSettings();
+    if (!settings.enabled) {
+      this.setState({
+        status: "error",
+        errorMessage: "Voice interaction is disabled in settings (hive.voice.enabled).",
+      });
+      return this.state;
+    }
+
+    // Speech interruption / barge-in: silence any active TTS immediately when the user starts speaking.
+    this.interruptSpeaking("interrupt");
+    await this.teardownActiveCapture();
+
+    const seq = ++this.captureSeq;
+    const controller = new AbortController();
+    this.activeCaptureAbort = controller;
+    const backend: "webview" | "host" =
+      options?.backend === "webview"
+        ? "webview"
+        : options?.backend === "host"
+          ? "host"
+          : settings.captureBackend === "webview"
+            ? "webview"
+            : "host";
+
+    const inputDeviceId = options?.inputDeviceId ?? this.state.selectedInputDeviceId;
+    this.capturedPcm16kChunks = [];
+    this.vad = new VoiceActivityDetector({
+      sensitivity: settings.vadSensitivity,
+      silenceMs: settings.vadSilenceMs,
+    });
+
+    try {
+      if (!this.deps.sttEngine.isLoaded(settings.sttModel)) {
+        this.setState({
+          status: "downloading_models",
+          captureBackend: backend,
+          downloading: true,
+          downloadProgress: 0,
+          downloadLabel: `Loading Moonshine ${settings.sttModel} speech model...`,
+          errorMessage: null,
+          partialTranscript: "",
+          finalTranscript: "",
+          awaitingConfirmation: false,
+        });
+        await this.deps.sttEngine.ensureLoaded(
+          settings.sttModel,
+          (progress) => {
+            if (seq !== this.captureSeq || this.disposed) {
+              return;
+            }
+            this.setState({
+              status: "downloading_models",
+              downloading: true,
+              downloadProgress: progress.fraction,
+              downloadLabel: `Downloading ${progress.file} (${Math.round(progress.fraction * 100)}%)`,
+            });
+          },
+          controller.signal
+        );
+      }
+
+      if (seq !== this.captureSeq || controller.signal.aborted || this.disposed) {
+        return this.state;
+      }
+
+      this.sttSession = this.deps.sttEngine.createStreamingSession({
+        onPartial: (partial) => {
+          if (seq === this.captureSeq && !this.disposed) {
+            this.setState({ partialTranscript: partial });
+          }
+        },
+        onLine: () => {
+          // Final text is aggregated reliably in flushAndClose().
+        },
+      });
+
+      if (backend === "host") {
+        this.activeHostCapture = await this.deps.hostCapture.startCapture({
+          deviceId: inputDeviceId,
+          signal: controller.signal,
+          onPcm16k: (samples) => {
+            if (seq !== this.captureSeq || this.disposed) {
+              return;
+            }
+            this.ingestAudioSamples(samples, 16000, seq, options?.mode ?? "vad");
+          },
+          onError: (error) => {
+            if (seq !== this.captureSeq || this.disposed) {
+              return;
+            }
+            this.logger.warn("Host microphone capture error", { error: error.message });
+            void this.failCapture(seq, error.message);
+          },
+        });
+      }
+
+      if (seq !== this.captureSeq || controller.signal.aborted || this.disposed) {
+        await this.teardownActiveCapture();
+        return this.state;
+      }
+
+      this.maxRecordingTimer = setTimeout(() => {
+        if (seq === this.captureSeq && this.state.status === "listening") {
+          void this.stopCapture("timeout");
+        }
+      }, settings.maxRecordingMs);
+
+      this.setState({
+        status: "listening",
+        captureBackend: backend,
+        sttReady: true,
+        downloading: false,
+        downloadProgress: null,
+        downloadLabel: null,
+        partialTranscript: "",
+        finalTranscript: "",
+        awaitingConfirmation: false,
+        selectedInputDeviceId: inputDeviceId,
+        inputLevel: 0,
+        errorMessage: null,
+      });
+    } catch (error) {
+      const wasCancelled = controller.signal.aborted;
+      if (seq === this.captureSeq && !this.disposed) {
+        await this.teardownActiveCapture();
+        const message = wasCancelled
+          ? "Voice capture cancelled."
+          : error instanceof Error
+            ? error.message
+            : String(error);
+        this.setState({
+          status: wasCancelled ? "idle" : "error",
+          downloading: false,
+          downloadProgress: null,
+          downloadLabel: null,
+          inputLevel: 0,
+          errorMessage: wasCancelled ? null : message,
+        });
+      }
+    }
+
+    return this.state;
+  }
+
+  pushWebviewAudioChunk(pcm16Base64: string, sampleRate: number): void {
+    if (this.disposed || this.state.status !== "listening") {
+      return;
+    }
+    const raw = Buffer.from(pcm16Base64, "base64");
+    const samples = int16PcmToFloat32(raw);
+    this.ingestAudioSamples(samples, sampleRate, this.captureSeq, "vad");
+  }
+
+  async stopCapture(
+    reason: "user" | "vad" | "background" | "timeout" = "user",
+    options?: {
+      readonly autoSubmitMode?: InvestigationMode;
+      readonly sessionId?: string;
+    }
+  ): Promise<VoiceSessionState> {
+    if (this.state.status !== "listening" && this.state.status !== "downloading_models") {
+      return this.state;
+    }
+
+    const seq = this.captureSeq;
+    if (this.state.status === "downloading_models") {
+      await this.cancel();
+      return this.state;
+    }
+
+    this.clearMaxRecordingTimer();
+    const hostCap = this.activeHostCapture;
+    this.activeHostCapture = null;
+    if (hostCap !== null) {
+      try {
+        await hostCap.stop();
+      } catch (error) {
+        this.logger.warn("Error closing host audio capture", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    if (reason === "background") {
+      this.sttSession?.cancelAndClose();
+      this.sttSession = null;
+      this.capturedPcm16kChunks = [];
+      this.setState({
+        status: "idle",
+        inputLevel: 0,
+        partialTranscript: "",
+        finalTranscript: "",
+        awaitingConfirmation: false,
+        errorMessage: "Voice capture stopped because the HIVE panel moved to background.",
+      });
+      return this.state;
+    }
+
+    this.setState({ status: "transcribing", inputLevel: 0 });
+    const startedSttMs = performance.now();
+    let transcript = "";
+
+    try {
+      if (this.sttSession !== null) {
+        transcript = this.sttSession.flushAndClose();
+        this.sttSession = null;
+      }
+      if (transcript === "" && this.capturedPcm16kChunks.length > 0) {
+        const merged = mergeFloat32Chunks(this.capturedPcm16kChunks);
+        transcript = this.deps.sttEngine.transcribeBatch16k(merged);
+      }
+    } catch (error) {
+      this.capturedPcm16kChunks = [];
+      this.setState({
+        status: "error",
+        errorMessage: `Speech transcription failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      });
+      return this.state;
+    } finally {
+      this.capturedPcm16kChunks = [];
+    }
+
+    if (seq !== this.captureSeq || this.disposed) {
+      return this.state;
+    }
+
+    const latencyMs = Math.round(performance.now() - startedSttMs);
+    if (transcript.trim() === "") {
+      this.setState({
+        status: "error",
+        lastSttLatencyMs: latencyMs,
+        partialTranscript: "",
+        finalTranscript: "",
+        awaitingConfirmation: false,
+        errorMessage: "No speech recognized. Check your microphone input and try again.",
+      });
+      return this.state;
+    }
+
+    const settings = this.deps.getVoiceSettings();
+    if (settings.confirmBeforeSend) {
+      this.setState({
+        status: "confirming",
+        lastSttLatencyMs: latencyMs,
+        partialTranscript: transcript,
+        finalTranscript: transcript,
+        awaitingConfirmation: true,
+        errorMessage: null,
+      });
+      return this.state;
+    }
+
+    return this.confirmTranscript({
+      text: transcript,
+      ...(options?.autoSubmitMode !== undefined ? { mode: options.autoSubmitMode } : {}),
+      ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+    });
+  }
+
+  async confirmTranscript(options: {
+    readonly text: string;
+    readonly mode?: InvestigationMode;
+    readonly sessionId?: string;
+    readonly autoSpeak?: boolean;
+  }): Promise<VoiceSessionState> {
+    const trimmed = options.text.trim();
+    if (trimmed === "") {
+      this.setState({
+        status: "error",
+        awaitingConfirmation: false,
+        errorMessage: "Cannot send an empty voice transcript.",
+      });
+      return this.state;
+    }
+
+    this.interruptSpeaking("interrupt");
+    this.setState({
+      status: "processing",
+      awaitingConfirmation: false,
+      finalTranscript: trimmed,
+      partialTranscript: "",
+      errorMessage: null,
+    });
+
+    try {
+      const bundle = await this.deps.sendConversation(
+        {
+          query: trimmed,
+          mode: options.mode ?? "explain",
+          ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+          modality: "voice",
+        },
+        () => {
+          // Live conversation stream updates go directly via ConversationManager -> conversation:state.
+        }
+      );
+
+      const lastAssistant = [...bundle.session.messages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+
+      if (lastAssistant?.status === "cancelled") {
+        this.setState({ status: "idle", errorMessage: null });
+        return this.state;
+      }
+      if (lastAssistant?.status === "failed") {
+        this.setState({
+          status: "error",
+          errorMessage: lastAssistant.errorMessage ?? "Companion failed to answer voice query.",
+        });
+        return this.state;
+      }
+
+      const settings = this.deps.getVoiceSettings();
+      const shouldSpeak =
+        (options.autoSpeak ?? settings.autoSpeakResponses) &&
+        settings.ttsEngine !== "off" &&
+        lastAssistant !== undefined &&
+        lastAssistant.content.trim() !== "";
+
+      if (shouldSpeak) {
+        await this.speak(lastAssistant.content);
+      } else {
+        this.setState({ status: "idle", errorMessage: null });
+      }
+    } catch (error) {
+      this.setState({
+        status: "error",
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    return this.state;
+  }
+
+  async speak(text: string, utteranceId?: string): Promise<VoiceSessionState> {
+    const trimmed = text.trim();
+    if (trimmed === "" || this.disposed) {
+      return this.state;
+    }
+    const settings = this.deps.getVoiceSettings();
+    if (settings.ttsEngine === "off") {
+      this.setState({ status: "idle" });
+      return this.state;
+    }
+
+    this.interruptSpeaking("interrupt");
+    const seq = ++this.synthSeq;
+    const synthController = new AbortController();
+    this.activeSynthAbort = synthController;
+    const id = utteranceId ?? `utt-${randomUUID()}`;
+
+    this.setState({
+      status: settings.ttsEngine === "moonshine_kokoro" ? "downloading_models" : "processing",
+      activeUtteranceId: id,
+      errorMessage: null,
+    });
+
+    try {
+      const result = await this.deps.ttsSynthesizer.synthesize({
+        text: trimmed,
+        engine: settings.ttsEngine,
+        voiceId: settings.ttsVoice,
+        rate: settings.ttsRate,
+        signal: synthController.signal,
+        onProgress: (progress) => {
+          if (seq !== this.synthSeq || this.disposed) {
+            return;
+          }
+          this.setState({
+            status: "downloading_models",
+            downloading: true,
+            downloadProgress: progress.fraction,
+            downloadLabel: `Downloading voice asset ${progress.file} (${Math.round(progress.fraction * 100)}%)`,
+          });
+        },
+      });
+
+      if (seq !== this.synthSeq || synthController.signal.aborted || this.disposed) {
+        return this.state;
+      }
+
+      this.setState({
+        status: "speaking",
+        ttsReady: true,
+        downloading: false,
+        downloadProgress: null,
+        downloadLabel: null,
+        lastTtsLatencyMs: result.latencyMs,
+      });
+
+      this.deps.callbacks.onPlayAudio({
+        utteranceId: id,
+        mimeType: "audio/wav",
+        audioBase64: Buffer.from(result.wavBytes).toString("base64"),
+        text: trimmed,
+        outputDeviceId: this.state.selectedOutputDeviceId,
+        synthLatencyMs: result.latencyMs,
+        engine: result.engine,
+      });
+    } catch (error) {
+      if (seq === this.synthSeq && !this.disposed) {
+        const isCancelled = synthController.signal.aborted;
+        this.setState({
+          status: isCancelled ? "idle" : "error",
+          downloading: false,
+          downloadProgress: null,
+          downloadLabel: null,
+          activeUtteranceId: null,
+          errorMessage: isCancelled
+            ? null
+            : error instanceof Error
+              ? error.message
+              : String(error),
+        });
+      }
+    } finally {
+      if (this.activeSynthAbort === synthController) {
+        this.activeSynthAbort = null;
+      }
+    }
+
+    return this.state;
+  }
+
+  interruptSpeaking(reason: "user" | "interrupt" | "error" | "dispose" = "user"): void {
+    this.synthSeq += 1;
+    this.activeSynthAbort?.abort();
+    this.activeSynthAbort = null;
+    if (this.state.status === "speaking" || this.state.activeUtteranceId !== null) {
+      this.setState({
+        status: "idle",
+        activeUtteranceId: null,
+      });
+    }
+    this.deps.callbacks.onStopAudio(reason);
+  }
+
+  async cancel(): Promise<VoiceSessionState> {
+    this.captureSeq += 1;
+    await this.teardownActiveCapture();
+    this.interruptSpeaking("user");
+    this.setState({
+      status: "idle",
+      downloading: false,
+      downloadProgress: null,
+      downloadLabel: null,
+      partialTranscript: "",
+      finalTranscript: "",
+      awaitingConfirmation: false,
+      inputLevel: 0,
+      errorMessage: null,
+    });
+    return this.state;
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.captureSeq += 1;
+    this.synthSeq += 1;
+    this.clearMaxRecordingTimer();
+    this.activeCaptureAbort?.abort();
+    this.activeCaptureAbort = null;
+    this.activeHostCapture?.kill();
+    this.activeHostCapture = null;
+    try {
+      this.sttSession?.cancelAndClose();
+    } catch {
+      // ignore teardown errors
+    }
+    this.sttSession = null;
+    this.activeSynthAbort?.abort();
+    this.activeSynthAbort = null;
+    this.deps.callbacks.onStopAudio("dispose");
+  }
+
+  private ingestAudioSamples(
+    rawSamples: Float32Array,
+    sampleRate: number,
+    seq: number,
+    captureMode: "push_to_talk" | "vad"
+  ): void {
+    if (seq !== this.captureSeq || this.state.status !== "listening") {
+      return;
+    }
+    const samples16k = resamplePcmMono(rawSamples, sampleRate, 16000);
+    if (samples16k.length === 0) {
+      return;
+    }
+    this.capturedPcm16kChunks.push(samples16k);
+    try {
+      this.sttSession?.addAudio16k(samples16k);
+    } catch (error) {
+      void this.failCapture(seq, error instanceof Error ? error.message : String(error));
+      return;
+    }
+
+    const frameDurationMs = (samples16k.length / 16000) * 1000;
+    const vadResult = this.vad.analyzeFrame(samples16k, frameDurationMs);
+    this.setState({ inputLevel: vadResult.normalizedLevel });
+
+    const settings = this.deps.getVoiceSettings();
+    if (captureMode === "vad" && settings.vadEnabled && vadResult.speechEnded) {
+      void this.stopCapture("vad");
+    }
+  }
+
+  private async failCapture(seq: number, message: string): Promise<void> {
+    if (seq !== this.captureSeq || this.disposed) {
+      return;
+    }
+    await this.teardownActiveCapture();
+    this.setState({
+      status: "error",
+      inputLevel: 0,
+      errorMessage: message,
+    });
+  }
+
+  private async teardownActiveCapture(): Promise<void> {
+    this.clearMaxRecordingTimer();
+    this.activeCaptureAbort?.abort();
+    this.activeCaptureAbort = null;
+    if (this.activeHostCapture !== null) {
+      const cap = this.activeHostCapture;
+      this.activeHostCapture = null;
+      await cap.stop();
+    }
+    if (this.sttSession !== null) {
+      try {
+        this.sttSession.cancelAndClose();
+      } catch {
+        // ignore
+      }
+      this.sttSession = null;
+    }
+    this.capturedPcm16kChunks = [];
+  }
+
+  private clearMaxRecordingTimer(): void {
+    if (this.maxRecordingTimer !== null) {
+      clearTimeout(this.maxRecordingTimer);
+      this.maxRecordingTimer = null;
+    }
+  }
+
+  private setState(patch: Partial<VoiceSessionState>): void {
+    this.state = {
+      ...this.state,
+      ...patch,
+    };
+    this.deps.callbacks.onStateChange(this.state);
+  }
+}
+
+function mergeInputDevices(
+  webviewDevices: readonly VoiceAudioDevice[],
+  hostDevices: readonly VoiceAudioDevice[]
+): readonly VoiceAudioDevice[] {
+  const seen = new Set<string>();
+  const merged: VoiceAudioDevice[] = [];
+  for (const dev of [...hostDevices, ...webviewDevices]) {
+    if (dev.kind !== "audioinput" || seen.has(dev.id)) {
+      continue;
+    }
+    seen.add(dev.id);
+    merged.push(dev);
+  }
+  return merged;
+}
+
+function mergeFloat32Chunks(chunks: readonly Float32Array[]): Float32Array {
+  const total = chunks.reduce((acc, c) => acc + c.length, 0);
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}

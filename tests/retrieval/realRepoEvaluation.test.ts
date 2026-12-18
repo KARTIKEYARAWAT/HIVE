@@ -192,7 +192,7 @@ const REAL_REPO_EVAL_CASES: readonly EvalQueryCase[] = [
   },
   {
     id: "r24",
-    query: "WebRTC microphone audio transcription pipeline",
+    query: "KafkaConsumerGroupRebalanceAssignor",
     category: "negative",
     expectedPaths: [],
   },

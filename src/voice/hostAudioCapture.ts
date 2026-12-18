@@ -1,0 +1,561 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import type { VoiceAudioDevice } from "../contracts/messages.js";
+import type { Logger } from "../logging/logger.js";
+import { int16PcmToFloat32 } from "./audioProcessing.js";
+
+export interface HostCaptureHandle {
+  stop(): Promise<void>;
+  kill(): void;
+}
+
+export interface HostCaptureStartOptions {
+  readonly deviceId: string;
+  readonly onPcm16k: (samples: Float32Array) => void;
+  readonly onError: (error: Error) => void;
+  readonly onEnded?: () => void;
+  readonly signal?: AbortSignal;
+}
+
+export interface HostAudioCaptureAdapter {
+  listInputDevices(): Promise<readonly VoiceAudioDevice[]>;
+  startCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle>;
+}
+
+/**
+ * OS-level fallback audio capture service used when VS Code Webview enforces
+ * `Permissions-Policy: microphone=()` and blocks `navigator.mediaDevices.getUserMedia`.
+ */
+export class HostAudioCaptureService implements HostAudioCaptureAdapter {
+  private readonly logger: Logger;
+  private readonly platform: NodeJS.Platform;
+  private activeHandle: HostCaptureHandle | null = null;
+
+  constructor(options: { readonly logger: Logger; readonly platform?: NodeJS.Platform }) {
+    this.logger = options.logger.child("voice:hostCapture");
+    this.platform = options.platform ?? process.platform;
+  }
+
+  async listInputDevices(): Promise<readonly VoiceAudioDevice[]> {
+    try {
+      switch (this.platform) {
+        case "win32":
+          return await listWindowsInputDevices();
+        case "darwin":
+          return await listMacInputDevices();
+        default:
+          return await listLinuxInputDevices();
+      }
+    } catch (error) {
+      this.logger.warn("Unable to enumerate OS audio input devices", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  }
+
+  async startCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle> {
+    if (options.signal?.aborted) {
+      throw new Error("Microphone capture cancelled before starting.");
+    }
+    this.stopActiveImmediately();
+
+    const devices = await this.listInputDevices();
+    if (devices.length === 0) {
+      throw new Error(
+        "No microphone input devices were detected on this machine. Connect a microphone and refresh devices."
+      );
+    }
+
+    const handle = await this.spawnPlatformCapture(options);
+    this.activeHandle = handle;
+    return {
+      stop: async () => {
+        if (this.activeHandle === handle) {
+          this.activeHandle = null;
+        }
+        await handle.stop();
+      },
+      kill: () => {
+        if (this.activeHandle === handle) {
+          this.activeHandle = null;
+        }
+        handle.kill();
+      },
+    };
+  }
+
+  dispose(): void {
+    this.stopActiveImmediately();
+  }
+
+  private stopActiveImmediately(): void {
+    if (this.activeHandle !== null) {
+      try {
+        this.activeHandle.kill();
+      } catch {
+        // ignore teardown errors
+      }
+      this.activeHandle = null;
+    }
+  }
+
+  private async spawnPlatformCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle> {
+    switch (this.platform) {
+      case "win32":
+        return spawnWindowsWinMmCapture(options);
+      case "darwin":
+        return spawnPosixBinaryCapture(
+          [
+            {
+              cmd: "rec",
+              args: ["-q", "-t", "raw", "-b", "16", "-e", "signed-integer", "-c", "1", "-r", "16000", "-"],
+            },
+            {
+              cmd: "ffmpeg",
+              args: [
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "avfoundation",
+                "-i",
+                `:${parseNumericDeviceIndex(options.deviceId) ?? 0}`,
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "s16le",
+                "pipe:1",
+              ],
+            },
+          ],
+          "macOS host capture requires 'sox' (rec) or 'ffmpeg' on PATH when Webview microphone permission is blocked.",
+          options
+        );
+      default:
+        return spawnPosixBinaryCapture(
+          [
+            {
+              cmd: "parec",
+              args: [
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                ...(isNamedPosixDevice(options.deviceId) ? [`--device=${options.deviceId}`] : []),
+              ],
+            },
+            {
+              cmd: "pw-record",
+              args: ["--format=s16", "--rate=16000", "--channels=1", "-"],
+            },
+            {
+              cmd: "arecord",
+              args: ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"],
+            },
+            {
+              cmd: "rec",
+              args: ["-q", "-t", "raw", "-b", "16", "-e", "signed-integer", "-c", "1", "-r", "16000", "-"],
+            },
+          ],
+          "Linux host capture requires 'parec', 'pw-record', 'arecord', or 'sox' when Webview microphone permission is blocked.",
+          options
+        );
+    }
+  }
+}
+
+function parseNumericDeviceIndex(deviceId: string): number | undefined {
+  const match = /^(?:host:)?(\d+)$/.exec(deviceId.trim());
+  if (!match || match[1] === undefined) {
+    return undefined;
+  }
+  const n = Number(match[1]);
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
+}
+
+function isNamedPosixDevice(deviceId: string): boolean {
+  return (
+    deviceId.trim() !== "" &&
+    deviceId !== "default" &&
+    !deviceId.startsWith("host:") &&
+    !/^\d+$/.test(deviceId)
+  );
+}
+
+async function listWindowsInputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -TypeDefinition @\"",
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "public static class HiveWinMmEnum {",
+    "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+    "  public struct WAVEINCAPS {",
+    "    public ushort wMid; public ushort wPid; public uint vDriverVersion;",
+    "    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;",
+    "    public uint dwFormats; public ushort wChannels; public ushort wReserved1;",
+    "  }",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInGetNumDevs();",
+    "  [DllImport(\"winmm.dll\", CharSet = CharSet.Unicode)] public static extern uint waveInGetDevCaps(IntPtr uDeviceID, ref WAVEINCAPS pwic, uint cbwic);",
+    "  public static string[] ListInputs() {",
+    "    uint count = waveInGetNumDevs();",
+    "    var outArr = new string[count];",
+    "    for (uint i = 0; i < count; i++) {",
+    "      var caps = new WAVEINCAPS();",
+    "      if (waveInGetDevCaps((IntPtr)i, ref caps, (uint)Marshal.SizeOf(typeof(WAVEINCAPS))) == 0) {",
+    "        outArr[i] = i + \"|\" + caps.szPname;",
+    "      }",
+    "    }",
+    "    return outArr;",
+    "  }",
+    "}",
+    "\"@",
+    "[HiveWinMmEnum]::ListInputs() | ForEach-Object { if ($_) { Write-Output $_ } }",
+  ].join("\n");
+
+  const output = await runOneShotStdout(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")]
+  );
+  const lines = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && l.includes("|"));
+
+  return lines.map((line, index) => {
+    const sep = line.indexOf("|");
+    const rawId = line.slice(0, sep).trim();
+    const label = line.slice(sep + 1).trim();
+    return {
+      id: `host:${rawId}`,
+      label: label !== "" ? label : `Windows Microphone ${index + 1}`,
+      kind: "audioinput" as const,
+      backend: "host" as const,
+      isDefault: index === 0,
+    };
+  });
+}
+
+async function listMacInputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  const jsonText = await runOneShotStdout("system_profiler", ["SPAudioDataType", "-json"]);
+  const parsed = JSON.parse(jsonText) as {
+    readonly SPAudioDataType?: readonly {
+      readonly _items?: readonly {
+        readonly _name?: string;
+        readonly coreaudio_device_input?: number;
+        readonly coreaudio_default_audio_input_device?: string;
+      }[];
+    }[];
+  };
+  const items = parsed.SPAudioDataType?.[0]?._items ?? [];
+  const devices: VoiceAudioDevice[] = [];
+  let idx = 0;
+  for (const item of items) {
+    if (typeof item.coreaudio_device_input === "number" && item.coreaudio_device_input > 0) {
+      devices.push({
+        id: `host:${idx}`,
+        label: item._name ?? `macOS Microphone ${idx + 1}`,
+        kind: "audioinput",
+        backend: "host",
+        isDefault: item.coreaudio_default_audio_input_device === "spaudio_yes" || idx === 0,
+      });
+      idx += 1;
+    }
+  }
+  return devices;
+}
+
+async function listLinuxInputDevices(): Promise<readonly VoiceAudioDevice[]> {
+  try {
+    const out = await runOneShotStdout("pactl", ["list", "short", "sources"]);
+    const lines = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.includes(".monitor"));
+    if (lines.length > 0) {
+      return lines.map((line, idx) => {
+        const parts = line.split(/\s+/);
+        const name = parts[1] ?? `source-${idx}`;
+        return {
+          id: name,
+          label: name,
+          kind: "audioinput" as const,
+          backend: "host" as const,
+          isDefault: idx === 0,
+        };
+      });
+    }
+  } catch {
+    // Fallback to arecord -l below.
+  }
+
+  const out = await runOneShotStdout("arecord", ["-l"]);
+  const devices: VoiceAudioDevice[] = [];
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^card\s+(\d+):\s+([^[]+)\[([^\]]+)\],\s+device\s+(\d+):\s+([^[]+)\[([^\]]+)\]/.exec(
+      line.trim()
+    );
+    if (m) {
+      devices.push({
+        id: `plughw:${m[1]},${m[4]}`,
+        label: `${m[3]} (${m[6]})`,
+        kind: "audioinput",
+        backend: "host",
+        isDefault: devices.length === 0,
+      });
+    }
+  }
+  return devices;
+}
+
+function spawnWindowsWinMmCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle> {
+  const devIndex = parseNumericDeviceIndex(options.deviceId) ?? 0;
+  // Streams signed 16-bit 16kHz mono PCM directly to stdout and exits immediately when stdin receives a line.
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -TypeDefinition @\"",
+    "using System;",
+    "using System.IO;",
+    "using System.Runtime.InteropServices;",
+    "using System.Threading;",
+    "public static class HiveWinMmCapture {",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  public struct WAVEFORMATEX {",
+    "    public ushort wFormatTag; public ushort nChannels; public uint nSamplesPerSec;",
+    "    public uint nAvgBytesPerSec; public ushort nBlockAlign; public ushort wBitsPerSample; public ushort cbSize;",
+    "  }",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  public struct WAVEHDR {",
+    "    public IntPtr lpData; public uint dwBufferLength; public uint dwBytesRecorded;",
+    "    public IntPtr dwUser; public uint dwFlags; public uint dwLoops; public IntPtr lpNext; public IntPtr reserved;",
+    "  }",
+    "  public delegate void WaveInProc(IntPtr hwi, uint uMsg, IntPtr dwInstance, IntPtr dwParam1, IntPtr dwParam2);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInOpen(out IntPtr phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, WaveInProc dwCallback, IntPtr dwInstance, uint fdwOpen);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInPrepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInUnprepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInAddBuffer(IntPtr hwi, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInStart(IntPtr hwi);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInReset(IntPtr hwi);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveInClose(IntPtr hwi);",
+    "  public static void Run(uint deviceIndex) {",
+    "    const uint CALLBACK_FUNCTION = 0x30000;",
+    "    const uint WIM_DATA = 0x3C0;",
+    "    var fmt = new WAVEFORMATEX { wFormatTag = 1, nChannels = 1, nSamplesPerSec = 16000, nAvgBytesPerSec = 32000, nBlockAlign = 2, wBitsPerSample = 16, cbSize = 0 };",
+    "    IntPtr hwi = IntPtr.Zero;",
+    "    var stdout = Console.OpenStandardOutput();",
+    "    bool stopping = false;",
+    "    int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));",
+    "    int bufBytes = 3200;", // 100ms @ 16kHz 16-bit mono
+    "    WaveInProc cb = (handle, msg, inst, p1, p2) => {",
+    "      if (msg != WIM_DATA || stopping) return;",
+    "      var hdr = Marshal.PtrToStructure<WAVEHDR>(p1);",
+    "      if (hdr.dwBytesRecorded > 0) {",
+    "        byte[] data = new byte[hdr.dwBytesRecorded];",
+    "        Marshal.Copy(hdr.lpData, data, 0, (int)hdr.dwBytesRecorded);",
+    "        lock (stdout) { stdout.Write(data, 0, data.Length); stdout.Flush(); }",
+    "      }",
+    "      if (!stopping) { waveInAddBuffer(handle, p1, (uint)hdrSize); }",
+    "    };",
+    "    uint rc = waveInOpen(out hwi, deviceIndex, ref fmt, cb, IntPtr.Zero, CALLBACK_FUNCTION);",
+    "    if (rc != 0) throw new InvalidOperationException(\"waveInOpen failed with code \" + rc);",
+    "    IntPtr[] hdrs = new IntPtr[4];",
+    "    IntPtr[] bufs = new IntPtr[4];",
+    "    try {",
+    "      for (int i = 0; i < 4; i++) {",
+    "        bufs[i] = Marshal.AllocHGlobal(bufBytes);",
+    "        var hdr = new WAVEHDR { lpData = bufs[i], dwBufferLength = (uint)bufBytes };",
+    "        hdrs[i] = Marshal.AllocHGlobal(hdrSize);",
+    "        Marshal.StructureToPtr(hdr, hdrs[i], false);",
+    "        waveInPrepareHeader(hwi, hdrs[i], (uint)hdrSize);",
+    "        waveInAddBuffer(hwi, hdrs[i], (uint)hdrSize);",
+    "      }",
+    "      waveInStart(hwi);",
+    "      Console.In.ReadLine();",
+    "    } finally {",
+    "      stopping = true;",
+    "      waveInReset(hwi);",
+    "      for (int i = 0; i < 4; i++) {",
+    "        if (hdrs[i] != IntPtr.Zero) { waveInUnprepareHeader(hwi, hdrs[i], (uint)hdrSize); Marshal.FreeHGlobal(hdrs[i]); }",
+    "        if (bufs[i] != IntPtr.Zero) { Marshal.FreeHGlobal(bufs[i]); }",
+    "      }",
+    "      waveInClose(hwi);",
+    "      GC.KeepAlive(cb);",
+    "    }",
+    "  }",
+    "}",
+    "\"@",
+    `[HiveWinMmCapture]::Run(${devIndex})`,
+  ].join("\n");
+
+  const child = spawn(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")],
+    { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
+  );
+
+  return wrapPcmStdoutChild(child, options, true);
+}
+
+async function spawnPosixBinaryCapture(
+  candidates: readonly { readonly cmd: string; readonly args: readonly string[] }[],
+  missingToolMessage: string,
+  options: HostCaptureStartOptions
+): Promise<HostCaptureHandle> {
+  for (const candidate of candidates) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const probe = spawn("which", [candidate.cmd], { stdio: "ignore" });
+        probe.once("error", reject);
+        probe.once("close", (code) => (code === 0 ? resolve() : reject(new Error("not found"))));
+      });
+      const child = spawn(candidate.cmd, candidate.args, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return await wrapPcmStdoutChild(child, options, false);
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(missingToolMessage);
+}
+
+function wrapPcmStdoutChild(
+  child: ChildProcess,
+  options: HostCaptureStartOptions,
+  supportsStdinStop: boolean
+): Promise<HostCaptureHandle> {
+  return new Promise((resolve, reject) => {
+    let settledStart = false;
+    let remainder: Uint8Array = Buffer.alloc(0);
+    let closed = false;
+    const stderrChunks: Buffer[] = [];
+
+    const finishStop = (): void => {
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const kill = (): void => {
+      finishStop();
+      if (!closed) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const stop = (): Promise<void> => {
+      finishStop();
+      if (closed) {
+        return Promise.resolve();
+      }
+      return new Promise((resolveStop) => {
+        const timer = setTimeout(() => {
+          kill();
+          resolveStop();
+        }, 700);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolveStop();
+        });
+        if (supportsStdinStop && child.stdin && !child.stdin.destroyed) {
+          try {
+            child.stdin.write("STOP\n");
+            child.stdin.end();
+            return;
+          } catch {
+            // fallback to signal
+          }
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          kill();
+        }
+      });
+    };
+
+    const onAbort = (): void => {
+      kill();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const handleObj: HostCaptureHandle = { stop, kill };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (!settledStart) {
+        settledStart = true;
+        resolve(handleObj);
+      }
+      const combined = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
+      const alignedLength = combined.length - (combined.length % 2);
+      if (alignedLength > 0) {
+        const floats = int16PcmToFloat32(combined.subarray(0, alignedLength));
+        options.onPcm16k(floats);
+      }
+      remainder = combined.subarray(alignedLength);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+
+    child.once("error", (error) => {
+      closed = true;
+      finishStop();
+      if (!settledStart) {
+        settledStart = true;
+        reject(error);
+      } else {
+        options.onError(error);
+      }
+    });
+
+    child.once("close", (code) => {
+      closed = true;
+      finishStop();
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      if (!settledStart) {
+        settledStart = true;
+        if (code !== 0 && code !== null) {
+          reject(new Error(stderrText || `Host microphone capture failed (exit code ${code}).`));
+        } else {
+          resolve(handleObj);
+        }
+        return;
+      }
+      if (code !== 0 && code !== null && stderrText !== "") {
+        options.onError(new Error(stderrText));
+      }
+      options.onEnded?.();
+    });
+
+    // If process launches cleanly without early exit within 150ms, resolve handle even before first PCM block.
+    setTimeout(() => {
+      if (!settledStart && !closed) {
+        settledStart = true;
+        resolve(handleObj);
+      }
+    }, 150);
+  });
+}
+
+function runOneShotStdout(command: string, args: readonly string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (c: Buffer) => stdout.push(c));
+    child.stderr.on("data", (c: Buffer) => stderr.push(c));
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(stdout).toString("utf8"));
+      } else {
+        reject(new Error(Buffer.concat(stderr).toString("utf8").trim() || `${command} failed (${code})`));
+      }
+    });
+  });
+}

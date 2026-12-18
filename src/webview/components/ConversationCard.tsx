@@ -6,11 +6,17 @@ import type {
   InvestigationMode,
   NavigationSourceReference,
   PersonalityMode,
+  VoiceSessionState,
+  VoiceSettings,
 } from "../../contracts/messages.js";
+import { VoiceControls } from "./VoiceControls.js";
 
 export interface ConversationCardProps {
   readonly session: ConversationSessionSnapshot | null;
   readonly sessions: readonly ConversationSummaryItem[];
+  readonly voiceState?: VoiceSessionState | null;
+  readonly voiceSettings?: VoiceSettings | undefined;
+  readonly voiceLocalError?: string | null;
   readonly onSend: (query: string, mode: InvestigationMode, sessionId?: string) => void;
   readonly onCancel: (sessionId?: string) => void;
   readonly onNewSession: () => void;
@@ -21,6 +27,17 @@ export interface ConversationCardProps {
     readonly sessionId?: string;
   }) => void;
   readonly onNavigate: (reference: NavigationSourceReference) => void;
+  readonly onStartVoice?: () => void;
+  readonly onStopVoiceCapture?: () => void;
+  readonly onCancelVoice?: () => void;
+  readonly onStopSpeaking?: () => void;
+  readonly onConfirmVoiceTranscript?: (text: string, mode: InvestigationMode, sessionId?: string) => void;
+  readonly onSpeakMessage?: (text: string) => void;
+  readonly onRefreshVoiceDevices?: () => void;
+  readonly onSelectVoiceDevices?: (update: {
+    readonly inputDeviceId?: string;
+    readonly outputDeviceId?: string;
+  }) => void;
 }
 
 const PERSONALITY_LABELS: Readonly<Record<PersonalityMode, string>> = {
@@ -41,12 +58,23 @@ const HUMOUR_LABELS: Readonly<Record<HumourLevel, string>> = {
 export function ConversationCard({
   session,
   sessions,
+  voiceState = null,
+  voiceSettings,
+  voiceLocalError = null,
   onSend,
   onCancel,
   onNewSession,
   onSwitchSession,
   onSetPersonality,
   onNavigate,
+  onStartVoice,
+  onStopVoiceCapture,
+  onCancelVoice,
+  onStopSpeaking,
+  onConfirmVoiceTranscript,
+  onSpeakMessage,
+  onRefreshVoiceDevices,
+  onSelectVoiceDevices,
 }: ConversationCardProps): JSX.Element {
   const [query, setQuery] = useState("");
   const [execMode, setExecMode] = useState<InvestigationMode>("explain");
@@ -213,7 +241,22 @@ export function ConversationCard({
                     ? `You${msg.modality === "voice" ? " (Voice)" : ""}`
                     : `HIVE (${PERSONALITY_LABELS[msg.personalityMode]})`}
                 </span>
-                <span>{msg.status === "streaming" ? "streaming..." : msg.status}</span>
+                <div className="flex items-center gap-1.5">
+                  {msg.role === "assistant" &&
+                    msg.status === "completed" &&
+                    msg.content.trim() !== "" &&
+                    onSpeakMessage !== undefined &&
+                    voiceSettings?.ttsEngine !== "off" && (
+                      <button
+                        type="button"
+                        onClick={() => onSpeakMessage(msg.content)}
+                        className="rounded border border-hive-border px-1 py-0 text-[10px] text-hive-muted hover:text-hive-fg"
+                      >
+                        Speak
+                      </button>
+                    )}
+                  <span>{msg.status === "streaming" ? "streaming..." : msg.status}</span>
+                </div>
               </div>
 
               {msg.content && (
@@ -262,6 +305,31 @@ export function ConversationCard({
       {session?.statusMessage && (
         <p className="mb-2 text-[11px] text-hive-muted">{session.statusMessage}</p>
       )}
+
+      {onStartVoice &&
+        onStopVoiceCapture &&
+        onCancelVoice &&
+        onStopSpeaking &&
+        onConfirmVoiceTranscript &&
+        onRefreshVoiceDevices &&
+        onSelectVoiceDevices && (
+          <VoiceControls
+            voiceState={voiceState}
+            voiceSettings={voiceSettings}
+            conversationRunning={isRunning}
+            execMode={execMode}
+            localError={voiceLocalError}
+            onStartVoice={onStartVoice}
+            onStopVoiceCapture={onStopVoiceCapture}
+            onCancelVoice={onCancelVoice}
+            onStopSpeaking={onStopSpeaking}
+            onConfirmTranscript={(text, mode) =>
+              onConfirmVoiceTranscript(text, mode, session?.sessionId)
+            }
+            onRefreshDevices={onRefreshVoiceDevices}
+            onSelectDevices={onSelectVoiceDevices}
+          />
+        )}
 
       <form onSubmit={handleSubmit} className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">

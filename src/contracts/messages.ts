@@ -140,12 +140,76 @@ export interface ScannerSettings {
   readonly debounceMs: number;
 }
 
+export type VoiceSttModelArch = "tiny" | "tiny_streaming" | "small_streaming";
+
+export type VoiceTtsEngine = "os" | "moonshine_kokoro" | "off";
+
+export type VoiceCaptureBackend = "auto" | "webview" | "host";
+
+export interface VoiceSettings {
+  readonly enabled: boolean;
+  readonly sttModel: VoiceSttModelArch;
+  readonly ttsEngine: VoiceTtsEngine;
+  readonly ttsVoice: string;
+  readonly ttsRate: number;
+  readonly captureBackend: VoiceCaptureBackend;
+  readonly vadEnabled: boolean;
+  readonly vadSensitivity: number;
+  readonly vadSilenceMs: number;
+  readonly confirmBeforeSend: boolean;
+  readonly autoSpeakResponses: boolean;
+  readonly inputDeviceId: string;
+  readonly outputDeviceId: string;
+  readonly maxRecordingMs: number;
+}
+
+export type VoicePipelineStatus =
+  | "idle"
+  | "downloading_models"
+  | "listening"
+  | "transcribing"
+  | "confirming"
+  | "processing"
+  | "speaking"
+  | "error";
+
+export interface VoiceAudioDevice {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "audioinput" | "audiooutput";
+  readonly backend: "webview" | "host";
+  readonly isDefault?: boolean;
+}
+
+export interface VoiceSessionState {
+  readonly status: VoicePipelineStatus;
+  readonly captureBackend: "webview" | "host";
+  readonly sttReady: boolean;
+  readonly ttsReady: boolean;
+  readonly downloading: boolean;
+  readonly downloadProgress: number | null;
+  readonly downloadLabel: string | null;
+  readonly partialTranscript: string;
+  readonly finalTranscript: string;
+  readonly awaitingConfirmation: boolean;
+  readonly activeUtteranceId: string | null;
+  readonly inputLevel: number;
+  readonly lastSttLatencyMs: number | null;
+  readonly lastTtsLatencyMs: number | null;
+  readonly inputDevices: readonly VoiceAudioDevice[];
+  readonly outputDevices: readonly VoiceAudioDevice[];
+  readonly selectedInputDeviceId: string;
+  readonly selectedOutputDeviceId: string;
+  readonly errorMessage: string | null;
+}
+
 export interface HiveSettings {
   readonly logLevel: LogLevel;
   readonly autoRefreshOnFocus: boolean;
   readonly scanner: ScannerSettings;
   readonly llm?: LlmSettings;
   readonly personality?: PersonalityConfig;
+  readonly voice?: VoiceSettings;
 }
 
 export interface WorkspaceFolderSummary {
@@ -341,7 +405,7 @@ export type WebviewToExtensionMessage =
         readonly sessionId: string;
       };
     }
-  | {
+    | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "conversation:setPersonality";
       readonly payload: {
@@ -349,6 +413,75 @@ export type WebviewToExtensionMessage =
         readonly humourLevel?: HumourLevel;
         readonly sessionId?: string;
       };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:getState";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:refreshDevices";
+      readonly payload?: {
+        readonly webviewDevices?: readonly VoiceAudioDevice[];
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:selectDevices";
+      readonly payload: {
+        readonly inputDeviceId?: string;
+        readonly outputDeviceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:startCapture";
+      readonly payload?: {
+        readonly mode?: "push_to_talk" | "vad";
+        readonly backend?: VoiceCaptureBackend;
+        readonly inputDeviceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:pushAudioChunk";
+      readonly payload: {
+        readonly pcm16Base64: string;
+        readonly sampleRate: number;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:stopCapture";
+      readonly payload?: {
+        readonly reason?: "user" | "vad" | "background" | "timeout";
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:cancel";
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:confirmTranscript";
+      readonly payload: {
+        readonly text: string;
+        readonly mode?: InvestigationMode;
+        readonly sessionId?: string;
+        readonly autoSpeak?: boolean;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:speak";
+      readonly payload: {
+        readonly text: string;
+        readonly utteranceId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:stopSpeaking";
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -408,6 +541,31 @@ export type ExtensionToWebviewMessage =
       readonly payload: {
         readonly session: ConversationSessionSnapshot;
         readonly sessions: readonly ConversationSummaryItem[];
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:state";
+      readonly payload: VoiceSessionState;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:playAudio";
+      readonly payload: {
+        readonly utteranceId: string;
+        readonly mimeType: "audio/wav";
+        readonly audioBase64: string;
+        readonly text: string;
+        readonly outputDeviceId: string;
+        readonly synthLatencyMs: number;
+        readonly engine: VoiceTtsEngine;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "voice:stopAudio";
+      readonly payload: {
+        readonly reason: "user" | "interrupt" | "error" | "dispose";
       };
     }
   | {
@@ -834,6 +992,266 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
       };
     }
 
+    case "voice:getState":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "voice:getState" },
+      };
+
+    case "voice:refreshDevices": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:refreshDevices" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:refreshDevices payload must be an object when provided." };
+      }
+      const rawDevices = payload["webviewDevices"];
+      if (rawDevices === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:refreshDevices" },
+        };
+      }
+      if (!Array.isArray(rawDevices) || rawDevices.length > 64) {
+        return {
+          ok: false,
+          reason: "voice:refreshDevices payload.webviewDevices must be an array of at most 64 items.",
+        };
+      }
+      const webviewDevices: VoiceAudioDevice[] = [];
+      for (const item of rawDevices) {
+        if (
+          !isRecord(item) ||
+          typeof item["id"] !== "string" ||
+          item["id"].trim() === "" ||
+          item["id"].length > 256 ||
+          typeof item["label"] !== "string" ||
+          item["label"].length > 256 ||
+          (item["kind"] !== "audioinput" && item["kind"] !== "audiooutput") ||
+          (item["backend"] !== "webview" && item["backend"] !== "host")
+        ) {
+          return { ok: false, reason: "voice:refreshDevices contains an invalid audio device entry." };
+        }
+        webviewDevices.push({
+          id: item["id"].trim(),
+          label: item["label"].trim() || item["id"].trim(),
+          kind: item["kind"],
+          backend: item["backend"],
+          ...(typeof item["isDefault"] === "boolean" ? { isDefault: item["isDefault"] } : {}),
+        });
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:refreshDevices",
+          payload: { webviewDevices },
+        },
+      };
+    }
+
+    case "voice:selectDevices": {
+      const payload = raw["payload"];
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:selectDevices requires an object payload." };
+      }
+      const inputRaw = payload["inputDeviceId"];
+      const outputRaw = payload["outputDeviceId"];
+      if (inputRaw !== undefined && (typeof inputRaw !== "string" || inputRaw.length > 256)) {
+        return { ok: false, reason: "voice:selectDevices payload.inputDeviceId is invalid." };
+      }
+      if (outputRaw !== undefined && (typeof outputRaw !== "string" || outputRaw.length > 256)) {
+        return { ok: false, reason: "voice:selectDevices payload.outputDeviceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:selectDevices",
+          payload: {
+            ...(typeof inputRaw === "string" ? { inputDeviceId: inputRaw.trim() } : {}),
+            ...(typeof outputRaw === "string" ? { outputDeviceId: outputRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:startCapture": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:startCapture" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:startCapture payload must be an object when provided." };
+      }
+      const modeRaw = payload["mode"];
+      if (modeRaw !== undefined && modeRaw !== "push_to_talk" && modeRaw !== "vad") {
+        return { ok: false, reason: "voice:startCapture payload.mode must be push_to_talk or vad." };
+      }
+      const backendRaw = payload["backend"];
+      if (
+        backendRaw !== undefined &&
+        backendRaw !== "auto" &&
+        backendRaw !== "webview" &&
+        backendRaw !== "host"
+      ) {
+        return { ok: false, reason: "voice:startCapture payload.backend is invalid." };
+      }
+      const inputRaw = payload["inputDeviceId"];
+      if (inputRaw !== undefined && (typeof inputRaw !== "string" || inputRaw.length > 256)) {
+        return { ok: false, reason: "voice:startCapture payload.inputDeviceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:startCapture",
+          payload: {
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+            ...(backendRaw !== undefined ? { backend: backendRaw } : {}),
+            ...(typeof inputRaw === "string" ? { inputDeviceId: inputRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:pushAudioChunk": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["pcm16Base64"] !== "string" ||
+        payload["pcm16Base64"].length === 0 ||
+        payload["pcm16Base64"].length > 524_288 ||
+        typeof payload["sampleRate"] !== "number" ||
+        !Number.isFinite(payload["sampleRate"]) ||
+        payload["sampleRate"] < 8000 ||
+        payload["sampleRate"] > 96000
+      ) {
+        return {
+          ok: false,
+          reason: "voice:pushAudioChunk requires valid pcm16Base64 (<=512KB) and sampleRate (8000-96000).",
+        };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:pushAudioChunk",
+          payload: {
+            pcm16Base64: payload["pcm16Base64"],
+            sampleRate: Math.round(payload["sampleRate"]),
+          },
+        },
+      };
+    }
+
+    case "voice:stopCapture": {
+      const payload = raw["payload"];
+      if (payload === undefined) {
+        return {
+          ok: true,
+          message: { protocolVersion: PROTOCOL_VERSION, type: "voice:stopCapture" },
+        };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, reason: "voice:stopCapture payload must be an object when provided." };
+      }
+      const reasonRaw = payload["reason"];
+      if (
+        reasonRaw !== undefined &&
+        reasonRaw !== "user" &&
+        reasonRaw !== "vad" &&
+        reasonRaw !== "background" &&
+        reasonRaw !== "timeout"
+      ) {
+        return { ok: false, reason: "voice:stopCapture payload.reason is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:stopCapture",
+          ...(reasonRaw !== undefined ? { payload: { reason: reasonRaw } } : {}),
+        },
+      };
+    }
+
+    case "voice:cancel":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "voice:cancel" },
+      };
+
+    case "voice:confirmTranscript": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["text"] !== "string" || payload["text"].trim() === "") {
+        return { ok: false, reason: "voice:confirmTranscript requires a non-empty string payload.text." };
+      }
+      const modeRaw = payload["mode"];
+      if (modeRaw !== undefined && modeRaw !== "search" && modeRaw !== "explain" && modeRaw !== "investigate") {
+        return { ok: false, reason: "voice:confirmTranscript payload.mode is invalid." };
+      }
+      const sessionIdRaw = payload["sessionId"];
+      if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== "string" || sessionIdRaw.trim() === "")) {
+        return { ok: false, reason: "voice:confirmTranscript payload.sessionId must be a non-empty string." };
+      }
+      const autoSpeakRaw = payload["autoSpeak"];
+      if (autoSpeakRaw !== undefined && typeof autoSpeakRaw !== "boolean") {
+        return { ok: false, reason: "voice:confirmTranscript payload.autoSpeak must be a boolean." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:confirmTranscript",
+          payload: {
+            text: payload["text"].trim().slice(0, 8000),
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+            ...(typeof sessionIdRaw === "string" ? { sessionId: sessionIdRaw.trim() } : {}),
+            ...(autoSpeakRaw !== undefined ? { autoSpeak: autoSpeakRaw } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:speak": {
+      const payload = raw["payload"];
+      if (!isRecord(payload) || typeof payload["text"] !== "string" || payload["text"].trim() === "") {
+        return { ok: false, reason: "voice:speak requires a non-empty string payload.text." };
+      }
+      const utteranceIdRaw = payload["utteranceId"];
+      if (
+        utteranceIdRaw !== undefined &&
+        (typeof utteranceIdRaw !== "string" || utteranceIdRaw.trim() === "" || utteranceIdRaw.length > 128)
+      ) {
+        return { ok: false, reason: "voice:speak payload.utteranceId is invalid." };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:speak",
+          payload: {
+            text: payload["text"].trim().slice(0, 8000),
+            ...(typeof utteranceIdRaw === "string" ? { utteranceId: utteranceIdRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "voice:stopSpeaking":
+      return {
+        ok: true,
+        message: { protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" },
+      };
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -875,6 +1293,9 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "navigation:result" ||
     type === "agent:state" ||
     type === "conversation:state" ||
+    type === "voice:state" ||
+    type === "voice:playAudio" ||
+    type === "voice:stopAudio" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

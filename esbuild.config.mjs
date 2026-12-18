@@ -101,7 +101,40 @@ function copyWasmAssets() {
     path.resolve("dist", "node-sqlite3-wasm.wasm")
   );
 
+  copyMoonshineAssets();
   copyRipgrepAssets();
+}
+
+function copyMoonshineAssets() {
+  const srcDir = path.resolve("node_modules", "@moonshine-ai", "moonshine-wasm", "dist");
+  const outDir = path.resolve("dist", "voice", "moonshine-wasm");
+  if (!existsSync(srcDir)) {
+    throw new Error(`Missing @moonshine-ai/moonshine-wasm dist directory at ${srcDir}`);
+  }
+  mkdirSync(outDir, { recursive: true });
+  const entries = readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) {
+      continue;
+    }
+    if (
+      entry.name.endsWith(".js") ||
+      entry.name.endsWith(".mjs") ||
+      entry.name.endsWith(".wasm")
+    ) {
+      copyFileSync(path.join(srcDir, entry.name), path.join(outDir, entry.name));
+    }
+  }
+  copyFileSync(
+    path.resolve("node_modules", "@moonshine-ai", "moonshine-wasm", "package.json"),
+    path.resolve("dist", "voice", "moonshine-wasm-package.json")
+  );
+  // Ensure Node treats dist/voice/moonshine-wasm/ explicitly as ESM when imported dynamically from CJS dist/extension.js.
+  writeFileSync(
+    path.join(outDir, "package.json"),
+    `${JSON.stringify({ name: "@moonshine-ai/moonshine-wasm-runtime", type: "module" }, null, 2)}\n`,
+    "utf8"
+  );
 }
 
 function buildCss() {

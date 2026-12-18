@@ -34,6 +34,22 @@ export function readVscodeHiveSettings(): HiveSettings {
       mode: config.get<unknown>("companion.personalityMode"),
       humourLevel: config.get<unknown>("companion.humourLevel"),
     },
+    voice: {
+      enabled: config.get<unknown>("voice.enabled"),
+      sttModel: config.get<unknown>("voice.sttModel"),
+      ttsEngine: config.get<unknown>("voice.ttsEngine"),
+      ttsVoice: config.get<unknown>("voice.ttsVoice"),
+      ttsRate: config.get<unknown>("voice.ttsRate"),
+      captureBackend: config.get<unknown>("voice.captureBackend"),
+      vadEnabled: config.get<unknown>("voice.vadEnabled"),
+      vadSensitivity: config.get<unknown>("voice.vadSensitivity"),
+      vadSilenceMs: config.get<unknown>("voice.vadSilenceMs"),
+      confirmBeforeSend: config.get<unknown>("voice.confirmBeforeSend"),
+      autoSpeakResponses: config.get<unknown>("voice.autoSpeakResponses"),
+      inputDeviceId: config.get<unknown>("voice.inputDeviceId"),
+      outputDeviceId: config.get<unknown>("voice.outputDeviceId"),
+      maxRecordingMs: config.get<unknown>("voice.maxRecordingMs"),
+    },
   });
 }
 

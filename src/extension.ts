@@ -2,8 +2,15 @@ import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
 import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
-import { DEFAULT_LLM_SETTINGS, DEFAULT_PERSONALITY_CONFIG } from "./config/settings.js";
-import type { ActiveEditorContextSummary } from "./contracts/messages.js";
+import {
+  DEFAULT_LLM_SETTINGS,
+  DEFAULT_PERSONALITY_CONFIG,
+  DEFAULT_VOICE_SETTINGS,
+} from "./config/settings.js";
+import {
+  PROTOCOL_VERSION,
+  type ActiveEditorContextSummary,
+} from "./contracts/messages.js";
 import { ConversationManager } from "./conversation/conversationManager.js";
 import { HiveService } from "./core/hiveService.js";
 import { MessageRouter } from "./core/messageRouter.js";
@@ -31,6 +38,10 @@ import {
 import { HiveIndexRepository } from "./storage/hiveIndexRepository.js";
 import { PersistentIndexer } from "./storage/persistentIndexer.js";
 import { openManagedSqliteDatabase, type ManagedSqliteConnection } from "./storage/sqliteDatabase.js";
+import { HostAudioCaptureService } from "./voice/hostAudioCapture.js";
+import { MoonshineEngine } from "./voice/moonshineEngine.js";
+import { LocalTtsSynthesizer } from "./voice/ttsSynthesizer.js";
+import { VoiceManager } from "./voice/voiceManager.js";
 import { WorkspaceWatchCoordinator } from "./workspace/fileWatcher.js";
 import { ScanScheduler } from "./workspace/scanScheduler.js";
 
@@ -282,6 +293,65 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   });
 
+  const moonshineCacheDir = path.join(
+    context.globalStorageUri?.fsPath ?? storageBaseDir,
+    "voice-models"
+  );
+  const moonshineEngine = new MoonshineEngine({
+    cacheDir: moonshineCacheDir,
+    extensionPath: context.extensionUri.fsPath,
+    logger,
+  });
+  const ttsSynthesizer = new LocalTtsSynthesizer({
+    logger,
+    kokoroEngine: moonshineEngine,
+  });
+  const hostCapture = new HostAudioCaptureService({ logger });
+
+  const voiceManager = new VoiceManager({
+    sttEngine: moonshineEngine,
+    ttsSynthesizer,
+    hostCapture,
+    getVoiceSettings: () => hiveService.getSettings().voice ?? DEFAULT_VOICE_SETTINGS,
+    updateDevicePreference: async (update) => {
+      const config = vscode.workspace.getConfiguration("hive");
+      if (typeof config.update !== "function") {
+        return;
+      }
+      if (update.inputDeviceId !== undefined) {
+        await config.update("voice.inputDeviceId", update.inputDeviceId, true);
+      }
+      if (update.outputDeviceId !== undefined) {
+        await config.update("voice.outputDeviceId", update.outputDeviceId, true);
+      }
+    },
+    sendConversation: (opts, onUpdate) => conversationManager.sendMessage(opts, onUpdate),
+    logger,
+    callbacks: {
+      onStateChange: (voiceState) => {
+        void viewProviderRef.current?.postMessage({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:state",
+          payload: voiceState,
+        });
+      },
+      onPlayAudio: (payload) => {
+        void viewProviderRef.current?.postMessage({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:playAudio",
+          payload,
+        });
+      },
+      onStopAudio: (reason) => {
+        void viewProviderRef.current?.postMessage({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "voice:stopAudio",
+          payload: { reason },
+        });
+      },
+    },
+  });
+
   const commandExecutor = createBridgeCommandExecutor({
     outputChannel,
     logger,
@@ -347,6 +417,19 @@ export function activate(context: vscode.ExtensionContext): void {
       switchSession: (sessionId) => conversationManager.switchSession(sessionId),
       setPersonality: (opts) => conversationManager.setPersonality(opts),
     },
+    voiceActions: {
+      getState: () => voiceManager.getState(),
+      refreshDevices: (webviewDevices) => voiceManager.refreshDevices(webviewDevices),
+      selectDevices: (opts) => voiceManager.selectDevices(opts),
+      startCapture: (opts) => voiceManager.startCapture(opts),
+      pushAudioChunk: (pcm16Base64, sampleRate) =>
+        voiceManager.pushWebviewAudioChunk(pcm16Base64, sampleRate),
+      stopCapture: (reason) => voiceManager.stopCapture(reason),
+      cancel: () => voiceManager.cancel(),
+      confirmTranscript: (opts) => voiceManager.confirmTranscript(opts),
+      speak: (text, utteranceId) => voiceManager.speak(text, utteranceId),
+      stopSpeaking: (reason) => voiceManager.interruptSpeaking(reason),
+    },
     logger,
   });
 
@@ -369,6 +452,7 @@ export function activate(context: vscode.ExtensionContext): void {
     navigationService,
     investigationCoordinator,
     conversationManager,
+    voiceManager,
     outputChannel,
     logger,
   });
@@ -379,6 +463,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     disposed = true;
+    voiceManager.dispose();
+    moonshineEngine.dispose();
+    hostCapture.dispose();
     conversationManager.dispose();
     investigationCoordinator.dispose();
     scanScheduler.cancelActiveScan();

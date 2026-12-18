@@ -15,6 +15,7 @@ export interface WorkspaceSnapshotProvider {
 export const PHASE_05_LABEL = "Phase 05 — VS Code Source Navigation";
 export const PHASE_06_LABEL = "Phase 06 — Google ADK & Agent Orchestration";
 export const PHASE_07_LABEL = "Phase 07 — Unified Conversation & Personality";
+export const PHASE_08_LABEL = "Phase 08 — Local Voice Interaction";
 
 const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
@@ -83,9 +84,10 @@ const ARCHITECTURE_CAPABILITIES: readonly PlannedCapability[] = [
   {
     id: "voice",
     name: "Local Voice Companion",
-    phase: "Planned",
-    status: "planned",
-    description: "Unified local speech-to-text and conversational session continuity.",
+    phase: "Phase 08",
+    status: "active",
+    description:
+      "Local Moonshine STT, VAD, local WAV speech synthesis, device selection, interruption, and unified conversation.",
   },
 ];
 
@@ -141,7 +143,7 @@ export class HiveService {
       folderCount: folders.length,
       folders,
       extensionVersion: this.extensionVersion,
-      phase: PHASE_07_LABEL,
+      phase: PHASE_08_LABEL,
       updatedAt: new Date().toISOString(),
       scanSummary: this.scanSummary,
     };

@@ -29,7 +29,7 @@ export function buildWebviewHtml(options: {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource}; script-src 'nonce-${nonce}'; font-src ${cspSource};"
+    content="default-src 'none'; img-src ${cspSource} data:; media-src blob: ${cspSource}; style-src ${cspSource}; script-src 'nonce-${nonce}'; font-src ${cspSource};"
   />
   <link rel="stylesheet" href="${styleUri}" />
   <title>HIVE Companion</title>
@@ -139,6 +139,20 @@ export class HiveViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     await this.messageRouter.sendConversationState(this.activeTransport);
+  }
+
+  async postMessage(message: Parameters<MessageTransport["postMessage"]>[0]): Promise<void> {
+    if (this.activeTransport === undefined) {
+      return;
+    }
+    try {
+      await this.activeTransport.postMessage(message);
+    } catch (error) {
+      this.logger.warn("Failed to post message to active Webview", {
+        type: message.type,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   async postScanProgress(progress: ScanProgressNotification): Promise<void> {

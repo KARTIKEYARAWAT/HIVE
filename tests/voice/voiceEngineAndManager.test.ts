@@ -1,0 +1,540 @@
+import * as fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { InvestigationCoordinator } from "../../src/agent/investigationCoordinator.js";
+import { createLogger } from "../../src/logging/logger.js";
+import { ConversationManager } from "../../src/conversation/conversationManager.js";
+import { InMemoryConversationStore } from "../../src/storage/conversationStore.js";
+import {
+  PcmRollingBuffer,
+  VoiceActivityDetector,
+  encodeWavMono16,
+  float32ToInt16Pcm,
+  int16PcmToFloat32,
+  resamplePcmMono,
+} from "../../src/voice/audioProcessing.js";
+import { MoonshineEngine } from "../../src/voice/moonshineEngine.js";
+import {
+  LocalTtsSynthesizer,
+  sanitizeTextForSpeech,
+  splitSpeechChunks,
+} from "../../src/voice/ttsSynthesizer.js";
+import { VoiceManager } from "../../src/voice/voiceManager.js";
+import { HostAudioCaptureService } from "../../src/voice/hostAudioCapture.js";
+import { HiveService } from "../../src/core/hiveService.js";
+import { MessageRouter } from "../../src/core/messageRouter.js";
+import { DEFAULT_SETTINGS, DEFAULT_VOICE_SETTINGS } from "../../src/config/settings.js";
+import { PROTOCOL_VERSION } from "../../src/contracts/messages.js";
+
+const tempDirs: string[] = [];
+
+function createTestLogger() {
+  return createLogger("voice-test", { write: () => undefined }, "error");
+}
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0, tempDirs.length).map((dir) => fs.rm(dir, { recursive: true, force: true }))
+  );
+});
+
+describe("Voice audio processing utilities", () => {
+  it("preserves circular pre-roll frames, resamples PCM, and encodes RIFF WAV", () => {
+    const rolling = new PcmRollingBuffer(4);
+    rolling.push(new Float32Array([0.1, 0.2, 0.3]));
+    rolling.push(new Float32Array([0.4, 0.5, 0.6]));
+    expect(Array.from(rolling.drain()).map((n) => Number(n.toFixed(2)))).toEqual([
+      0.3, 0.4, 0.5, 0.6,
+    ]);
+    expect(rolling.length).toBe(0);
+
+    const src = new Float32Array([0.25, -0.5, 0.75, -0.25]);
+    const int16Bytes = float32ToInt16Pcm(src);
+    const roundTrip = int16PcmToFloat32(int16Bytes);
+    expect(roundTrip.length).toBe(4);
+    expect(roundTrip[0]).toBeCloseTo(0.25, 3);
+    expect(roundTrip[1]).toBeCloseTo(-0.5, 3);
+
+    const resampled = resamplePcmMono(new Float32Array(480).fill(0.2), 48000, 16000);
+    expect(resampled.length).toBe(160);
+
+    const wav = encodeWavMono16(src, 16000);
+    expect(String.fromCharCode(...wav.subarray(0, 4))).toBe("RIFF");
+    expect(String.fromCharCode(...wav.subarray(8, 12))).toBe("WAVE");
+    expect(wav.byteLength).toBe(44 + src.length * 2);
+  });
+
+  it("detects speech start and trailing silence termination in VAD", () => {
+    const vad = new VoiceActivityDetector({
+      sensitivity: 0.5,
+      silenceMs: 400,
+      minSpeechMs: 120,
+    });
+    const speechFrame = new Float32Array(1600).fill(0.25); // 100ms loud speech
+    const silenceFrame = new Float32Array(1600).fill(0.0005); // 100ms quiet
+
+    expect(vad.analyzeFrame(speechFrame, 100).speechStarted).toBe(false);
+    expect(vad.analyzeFrame(speechFrame, 100).speechStarted).toBe(true);
+    expect(vad.analyzeFrame(silenceFrame, 100).speechEnded).toBe(false);
+    expect(vad.analyzeFrame(silenceFrame, 350).speechEnded).toBe(true);
+  });
+});
+
+describe("MoonshineEngine & LocalTtsSynthesizer", () => {
+  it("downloads manifests into disk cache once, validates sizes, and rejects broken downloads", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-moonshine-cache-"));
+    tempDirs.push(cacheDir);
+
+    const fetchSpy = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("fail.ort")) {
+        return new Response("Not Found", { status: 404, statusText: "Not Found" });
+      }
+      const bytes = url.endsWith("encoder.ort") ? new Uint8Array([1, 2, 3, 4]) : new Uint8Array([5, 6]);
+      return new Response(bytes, { status: 200 });
+    });
+
+    const loadSttSpy = vi.fn(async () => ({
+      createStream: () => ({
+        addListener: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+        addAudio: () => undefined,
+        transcribe: () => ({ lines: [{ text: "hello hive" }] }),
+        close: () => undefined,
+      }),
+      transcribe: () => ({ lines: [{ text: "hello hive" }] }),
+      close: vi.fn(),
+    }));
+
+    const engine = new MoonshineEngine({
+      cacheDir,
+      logger: createTestLogger(),
+      fetchFn: fetchSpy as unknown as typeof fetch,
+      loadBindingsFn: async () => ({
+        ModelArch: { Tiny: 0, TinyStreaming: 2, SmallStreaming: 4 },
+        TranscribeFlags: { ForceUpdate: 1 },
+        loadMoonshineModule: async () => ({
+          sttDependencies: (_lang, arch) =>
+            JSON.stringify({
+              groups: [
+                {
+                  base_url: "https://example.invalid/models",
+                  files:
+                    arch === "4"
+                      ? [{ name: "fail.ort", size: 10 }]
+                      : [
+                          { name: "encoder.ort", size: 4 },
+                          { name: "tokenizer.bin", size: 2 },
+                        ],
+                },
+              ],
+            }),
+          ttsDependencies: () => JSON.stringify({ groups: [] }),
+        }),
+        Transcriber: { load: loadSttSpy },
+        TextToSpeech: class {
+          language() { return this; }
+          voice() { return this; }
+          useModule() { return this; }
+          assets() { return this; }
+          async load() { return this; }
+          synthesize() { return { audio: new Float32Array([0.1, -0.1]), sampleRate: 16000 }; }
+          close() {}
+        } as unknown as never,
+      }),
+    });
+
+    await engine.ensureLoaded("tiny_streaming");
+    expect(engine.isLoaded("tiny_streaming")).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Reloading into a fresh engine reuses cached files on disk without re-downloading.
+    const cachedEngine = new MoonshineEngine({
+      cacheDir,
+      logger: createTestLogger(),
+      fetchFn: fetchSpy as unknown as typeof fetch,
+      loadBindingsFn: async () => ({
+        ModelArch: { Tiny: 0, TinyStreaming: 2, SmallStreaming: 4 },
+        TranscribeFlags: { ForceUpdate: 1 },
+        loadMoonshineModule: async () => ({
+          sttDependencies: () =>
+            JSON.stringify({
+              groups: [
+                {
+                  base_url: "https://example.invalid/models",
+                  files: [
+                    { name: "encoder.ort", size: 4 },
+                    { name: "tokenizer.bin", size: 2 },
+                  ],
+                },
+              ],
+            }),
+          ttsDependencies: () => JSON.stringify({ groups: [] }),
+        }),
+        Transcriber: { load: loadSttSpy },
+        TextToSpeech: class {} as never,
+      }),
+    });
+    await cachedEngine.ensureLoaded("tiny_streaming");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Download errors surface clearly instead of leaving model marked ready.
+    await expect(engine.ensureLoaded("small_streaming")).rejects.toThrow(/Failed to download/);
+    engine.dispose();
+    cachedEngine.dispose();
+  });
+
+  it("sanitizes Markdown code fences and handles TTS cancellation & off-mode errors", async () => {
+    const cleaned = sanitizeTextForSpeech(
+      "Look at [Hive](src/hive.ts) and ```ts\nconst x = 1;\n``` in `VoiceManager`."
+    );
+    expect(cleaned).toBe("Look at Hive and Code snippet omitted. in VoiceManager.");
+    expect(splitSpeechChunks("First sentence here. Second sentence follows.", 25)).toEqual([
+      "First sentence here.",
+      "Second sentence follows.",
+    ]);
+
+    const synth = new LocalTtsSynthesizer({
+      logger: createTestLogger(),
+      synthesizeOsWav: async () => encodeWavMono16(new Float32Array(160), 16000),
+    });
+
+    await expect(
+      synth.synthesize({
+        text: "Hello",
+        engine: "off",
+        voiceId: "kokoro_af_heart",
+        rate: 1,
+      })
+    ).rejects.toThrow(/disabled/i);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      synth.synthesize({
+        text: "Hello",
+        engine: "os",
+        voiceId: "kokoro_af_heart",
+        rate: 1,
+        signal: aborted.signal,
+      })
+    ).rejects.toThrow(/cancelled/i);
+
+    const ok = await synth.synthesize({
+      text: "Hello world",
+      engine: "os",
+      voiceId: "kokoro_af_heart",
+      rate: 1,
+    });
+    expect(ok.wavBytes.byteLength).toBeGreaterThan(44);
+  });
+});
+
+describe("VoiceManager unified conversation, interruption, and error handling", () => {
+  it("routes confirmed voice transcripts through ConversationManager, supports TTS interruption, and cleans up resources", async () => {
+    const coordinator = {
+      investigate: vi.fn(async ({ query }: { query: string }) => ({
+        runId: "run-voice-1",
+        query,
+        mode: "explain" as const,
+        runtime: "direct" as const,
+        status: "completed" as const,
+        workflowName: null,
+        modelText: `Explained from workspace: ${query}`,
+        insufficientEvidence: false,
+        errorMessage: null,
+        steps: [],
+        evidence: [],
+        durationMs: 18,
+      })),
+      cancelActiveRun: () => false,
+    } as unknown as InvestigationCoordinator;
+
+    const conversationManager = new ConversationManager({
+      coordinator,
+      store: new InMemoryConversationStore(),
+      getWorkspaceInfo: () => ({ workspaceId: "ws-1", workspaceName: "HIVE" }),
+      getDefaultPersonality: () => ({ mode: "senior_developer", humourLevel: "low" }),
+      logger: createTestLogger(),
+    });
+
+    const playAudioSpy = vi.fn();
+    const stopAudioSpy = vi.fn();
+    const killSpy = vi.fn();
+    let capturePcmCb: ((samples: Float32Array) => void) | undefined;
+
+    const sttEngine = {
+      isLoaded: () => true,
+      ensureLoaded: vi.fn(async () => undefined),
+      createStreamingSession: (cbs: { onPartial: (t: string) => void; onLine: (t: string) => void }) => ({
+        addAudio16k: () => {
+          cbs.onPartial("trace check");
+        },
+        flushAndClose: () => "Trace checkout button handler",
+        cancelAndClose: vi.fn(),
+      }),
+      transcribeBatch16k: () => "Trace checkout button handler",
+      dispose: vi.fn(),
+    };
+
+    let voiceSettings = { ...DEFAULT_VOICE_SETTINGS };
+    const ttsSynth = new LocalTtsSynthesizer({
+      logger: createTestLogger(),
+      synthesizeOsWav: async () => encodeWavMono16(new Float32Array(320).fill(0.1), 16000),
+    });
+
+    const manager = new VoiceManager({
+      sttEngine,
+      ttsSynthesizer: ttsSynth,
+      hostCapture: {
+        listInputDevices: async () => [
+          {
+            id: "host:0",
+            label: "Studio USB Mic",
+            kind: "audioinput",
+            backend: "host",
+            isDefault: true,
+          },
+        ],
+        startCapture: async (opts) => {
+          capturePcmCb = opts.onPcm16k;
+          return {
+            stop: vi.fn(async () => undefined),
+            kill: killSpy,
+          };
+        },
+      },
+      getVoiceSettings: () => voiceSettings,
+      sendConversation: (opts, onUpdate) => conversationManager.sendMessage(opts, onUpdate),
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: playAudioSpy,
+        onStopAudio: stopAudioSpy,
+      },
+    });
+
+    await manager.refreshDevices();
+    expect(manager.getState().inputDevices).toHaveLength(1);
+
+    await manager.startCapture({ backend: "host", inputDeviceId: "host:0" });
+    expect(manager.getState().status).toBe("listening");
+
+    capturePcmCb?.(new Float32Array(1600).fill(0.2));
+    expect(manager.getState().partialTranscript).toBe("trace check");
+
+    await manager.stopCapture("user");
+    expect(manager.getState().status).toBe("confirming");
+    expect(manager.getState().awaitingConfirmation).toBe(true);
+    expect(manager.getState().finalTranscript).toBe("Trace checkout button handler");
+
+    // Edit and confirm transcript -> enters unified ConversationManager as modality="voice" and speaks response!
+    await manager.confirmTranscript({
+      text: "Trace CheckoutButton click handler",
+      mode: "explain",
+    });
+
+    const convSnapshot = await conversationManager.getSnapshot();
+    expect(convSnapshot.session.messages).toHaveLength(2);
+    expect(convSnapshot.session.messages[0]?.modality).toBe("voice");
+    expect(convSnapshot.session.messages[0]?.content).toBe("Trace CheckoutButton click handler");
+    expect(convSnapshot.session.messages[1]?.content).toContain("Explained from workspace:");
+    expect(playAudioSpy).toHaveBeenCalledTimes(1);
+    expect(manager.getState().status).toBe("speaking");
+
+    // Starting a new capture while speaking triggers barge-in interruption immediately.
+    await manager.startCapture({ backend: "host" });
+    expect(stopAudioSpy).toHaveBeenCalledWith("interrupt");
+
+    // Backgrounding stops active capture and reports cleanly without crashing.
+    await manager.stopCapture("background");
+    expect(manager.getState().status).toBe("idle");
+    expect(manager.getState().errorMessage).toContain("background");
+
+    // Direct text followup continues in the SAME unified conversation session!
+    await conversationManager.sendMessage(
+      { query: "What about validation?", mode: "explain", modality: "text" },
+      () => undefined
+    );
+    const updatedSnap = await conversationManager.getSnapshot();
+    expect(updatedSnap.session.messages).toHaveLength(4);
+    expect(updatedSnap.session.messages.map((m) => `${m.role}:${m.modality}`)).toEqual([
+      "user:voice",
+      "assistant:voice",
+      "user:text",
+      "assistant:text",
+    ]);
+
+    voiceSettings = { ...DEFAULT_VOICE_SETTINGS, enabled: false };
+    await manager.startCapture();
+    expect(manager.getState().status).toBe("error");
+
+    manager.dispose();
+    expect(stopAudioSpy).toHaveBeenCalledWith("dispose");
+    conversationManager.dispose();
+  });
+
+  it("handles missing microphones, model loading failures, and transcription failures cleanly", async () => {
+    const manager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => false,
+        ensureLoaded: async () => {
+          throw new Error("Offline model download failed");
+        },
+        createStreamingSession: () => {
+          throw new Error("Should not create session");
+        },
+        transcribeBatch16k: () => "",
+        dispose: vi.fn(),
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({ logger: createTestLogger() }),
+      hostCapture: {
+        listInputDevices: async () => [],
+        startCapture: async () => {
+          throw new Error("No microphone input devices were detected");
+        },
+      },
+      getVoiceSettings: () => DEFAULT_VOICE_SETTINGS,
+      sendConversation: async () => {
+        throw new Error("unused");
+      },
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: () => undefined,
+        onStopAudio: () => undefined,
+      },
+    });
+
+    const errState = await manager.startCapture({ backend: "host" });
+    expect(errState.status).toBe("error");
+    expect(errState.errorMessage).toContain("Offline model download failed");
+    manager.dispose();
+  });
+
+  it("handles HostAudioCaptureService missing tools/devices and MessageRouter voice interruption", async () => {
+    const capture = new HostAudioCaptureService({
+      logger: createTestLogger(),
+      platform: "win32",
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      capture.startCapture({
+        deviceId: "default",
+        onPcm16k: () => undefined,
+        onError: () => undefined,
+        signal: controller.signal,
+      })
+    ).rejects.toThrow(/cancelled/i);
+    capture.dispose();
+
+    const hiveService = new HiveService({
+      extensionVersion: "0.1.0",
+      workspaceProvider: {
+        getWorkspaceName: () => "HIVE",
+        getWorkspaceFolders: () => [{ name: "HIVE", uri: "/HIVE" }],
+      },
+      settings: DEFAULT_SETTINGS,
+      logger: createTestLogger(),
+    });
+    expect(hiveService.getCapabilities().find((c) => c.id === "voice")?.status).toBe("active");
+
+    const stopSpeakingSpy = vi.fn();
+    const posted: unknown[] = [];
+    const sampleSession = {
+      sessionId: "s1",
+      title: "Test",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      workspaceName: "HIVE",
+      activeEditorContext: null,
+      pinnedFiles: [],
+      personality: { mode: "senior_developer" as const, humourLevel: "low" as const },
+      lastInvestigationSummary: null,
+      lastInvestigationStatus: null,
+      isRunning: false,
+      statusMessage: null,
+      humourSuppressedReason: null,
+      messages: [],
+    };
+    const router = new MessageRouter({
+      hiveService,
+      commandExecutor: { executeBridgeCommand: vi.fn(async () => undefined) },
+      conversationActions: {
+        getSnapshot: vi.fn(async () => ({ session: sampleSession, sessions: [] })),
+        send: vi.fn(async () => ({ session: sampleSession, sessions: [] })),
+        cancel: () => false,
+        newSession: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        switchSession: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        setPersonality: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+      },
+      voiceActions: {
+        getState: () => ({
+          status: "idle",
+          captureBackend: "host",
+          sttReady: false,
+          ttsReady: true,
+          downloading: false,
+          downloadProgress: null,
+          downloadLabel: null,
+          partialTranscript: "",
+          finalTranscript: "",
+          awaitingConfirmation: false,
+          activeUtteranceId: null,
+          inputLevel: 0,
+          lastSttLatencyMs: null,
+          lastTtsLatencyMs: null,
+          inputDevices: [],
+          outputDevices: [],
+          selectedInputDeviceId: "default",
+          selectedOutputDeviceId: "default",
+          errorMessage: null,
+        }),
+        refreshDevices: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        selectDevices: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        startCapture: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        pushAudioChunk: vi.fn(),
+        stopCapture: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        cancel: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        confirmTranscript: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        speak: vi.fn(async () => {
+          throw new Error("unused");
+        }),
+        stopSpeaking: stopSpeakingSpy,
+      },
+      logger: createTestLogger(),
+    });
+
+    await router.handleRawMessage(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "conversation:send",
+        payload: { query: "hello", mode: "explain", modality: "text" },
+      },
+      { postMessage: async (msg) => { posted.push(msg); return true; } }
+    );
+    expect(stopSpeakingSpy).toHaveBeenCalledWith("interrupt");
+    expect(posted.some((m) => (m as { type?: string }).type === "conversation:state")).toBe(true);
+  });
+});

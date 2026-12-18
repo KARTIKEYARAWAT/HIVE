@@ -8,6 +8,10 @@ import type {
   PersonalityConfig,
   PersonalityMode,
   ScannerSettings,
+  VoiceCaptureBackend,
+  VoiceSettings,
+  VoiceSttModelArch,
+  VoiceTtsEngine,
 } from "../contracts/messages.js";
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
@@ -34,12 +38,30 @@ export const DEFAULT_PERSONALITY_CONFIG: PersonalityConfig = {
   humourLevel: "low",
 };
 
+export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
+  enabled: true,
+  sttModel: "tiny_streaming",
+  ttsEngine: "os",
+  ttsVoice: "kokoro_af_heart",
+  ttsRate: 1.0,
+  captureBackend: "auto",
+  vadEnabled: true,
+  vadSensitivity: 0.45,
+  vadSilenceMs: 1200,
+  confirmBeforeSend: true,
+  autoSpeakResponses: true,
+  inputDeviceId: "default",
+  outputDeviceId: "default",
+  maxRecordingMs: 30_000,
+};
+
 export const DEFAULT_SETTINGS: HiveSettings = {
   logLevel: "info",
   autoRefreshOnFocus: true,
   scanner: DEFAULT_SCANNER_SETTINGS,
   llm: DEFAULT_LLM_SETTINGS,
   personality: DEFAULT_PERSONALITY_CONFIG,
+  voice: DEFAULT_VOICE_SETTINGS,
 };
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>([
@@ -226,12 +248,106 @@ export function normalizePersonalityConfig(
   return { mode, humourLevel };
 }
 
+const VALID_VOICE_STT_MODELS: ReadonlySet<string> = new Set<VoiceSttModelArch>([
+  "tiny",
+  "tiny_streaming",
+  "small_streaming",
+]);
+
+const VALID_VOICE_TTS_ENGINES: ReadonlySet<string> = new Set<VoiceTtsEngine>([
+  "os",
+  "moonshine_kokoro",
+  "off",
+]);
+
+const VALID_VOICE_CAPTURE_BACKENDS: ReadonlySet<string> = new Set<VoiceCaptureBackend>([
+  "auto",
+  "webview",
+  "host",
+]);
+
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.round(value * 100) / 100));
+}
+
+export function normalizeVoiceSettings(
+  input: Partial<Record<keyof VoiceSettings, unknown>> | undefined
+): VoiceSettings {
+  if (input === undefined) {
+    return DEFAULT_VOICE_SETTINGS;
+  }
+  const sttModel: VoiceSttModelArch =
+    typeof input.sttModel === "string" && VALID_VOICE_STT_MODELS.has(input.sttModel)
+      ? (input.sttModel as VoiceSttModelArch)
+      : DEFAULT_VOICE_SETTINGS.sttModel;
+  const ttsEngine: VoiceTtsEngine =
+    typeof input.ttsEngine === "string" && VALID_VOICE_TTS_ENGINES.has(input.ttsEngine)
+      ? (input.ttsEngine as VoiceTtsEngine)
+      : DEFAULT_VOICE_SETTINGS.ttsEngine;
+  const captureBackend: VoiceCaptureBackend =
+    typeof input.captureBackend === "string" && VALID_VOICE_CAPTURE_BACKENDS.has(input.captureBackend)
+      ? (input.captureBackend as VoiceCaptureBackend)
+      : DEFAULT_VOICE_SETTINGS.captureBackend;
+
+  return {
+    enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULT_VOICE_SETTINGS.enabled,
+    sttModel,
+    ttsEngine,
+    ttsVoice:
+      typeof input.ttsVoice === "string" && input.ttsVoice.trim().length > 0
+        ? input.ttsVoice.trim().slice(0, 128)
+        : DEFAULT_VOICE_SETTINGS.ttsVoice,
+    ttsRate: clampNumber(input.ttsRate, DEFAULT_VOICE_SETTINGS.ttsRate, 0.5, 2.0),
+    captureBackend,
+    vadEnabled:
+      typeof input.vadEnabled === "boolean" ? input.vadEnabled : DEFAULT_VOICE_SETTINGS.vadEnabled,
+    vadSensitivity: clampNumber(
+      input.vadSensitivity,
+      DEFAULT_VOICE_SETTINGS.vadSensitivity,
+      0.05,
+      1.0
+    ),
+    vadSilenceMs: clampInteger(
+      input.vadSilenceMs,
+      DEFAULT_VOICE_SETTINGS.vadSilenceMs,
+      300,
+      5000
+    ),
+    confirmBeforeSend:
+      typeof input.confirmBeforeSend === "boolean"
+        ? input.confirmBeforeSend
+        : DEFAULT_VOICE_SETTINGS.confirmBeforeSend,
+    autoSpeakResponses:
+      typeof input.autoSpeakResponses === "boolean"
+        ? input.autoSpeakResponses
+        : DEFAULT_VOICE_SETTINGS.autoSpeakResponses,
+    inputDeviceId:
+      typeof input.inputDeviceId === "string" && input.inputDeviceId.trim().length > 0
+        ? input.inputDeviceId.trim().slice(0, 256)
+        : DEFAULT_VOICE_SETTINGS.inputDeviceId,
+    outputDeviceId:
+      typeof input.outputDeviceId === "string" && input.outputDeviceId.trim().length > 0
+        ? input.outputDeviceId.trim().slice(0, 256)
+        : DEFAULT_VOICE_SETTINGS.outputDeviceId,
+    maxRecordingMs: clampInteger(
+      input.maxRecordingMs,
+      DEFAULT_VOICE_SETTINGS.maxRecordingMs,
+      5000,
+      120_000
+    ),
+  };
+}
+
 export interface RawHiveSettingsInput {
   readonly logLevel?: unknown;
   readonly autoRefreshOnFocus?: unknown;
   readonly scanner?: Partial<Record<keyof ScannerSettings, unknown>> | undefined;
   readonly llm?: Partial<Record<keyof LlmSettings, unknown>> | undefined;
   readonly personality?: Partial<Record<keyof PersonalityConfig, unknown>> | undefined;
+  readonly voice?: Partial<Record<keyof VoiceSettings, unknown>> | undefined;
 }
 
 /**
@@ -250,5 +366,6 @@ export function normalizeSettings(input: RawHiveSettingsInput): HiveSettings {
     scanner: normalizeScannerSettings(input.scanner),
     llm: normalizeLlmSettings(input.llm),
     personality: normalizePersonalityConfig(input.personality),
+    voice: normalizeVoiceSettings(input.voice),
   };
 }

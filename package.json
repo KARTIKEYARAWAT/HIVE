@@ -81,6 +81,14 @@
       {
         "command": "hive.switchPersonality",
         "title": "HIVE: Switch Companion Personality"
+      },
+      {
+        "command": "hive.toggleVoiceCapture",
+        "title": "HIVE: Toggle Voice Input"
+      },
+      {
+        "command": "hive.stopVoice",
+        "title": "HIVE: Stop Voice Input / Playback"
       }
     ],
     "configuration": {
@@ -217,6 +225,99 @@
           ],
           "default": "low",
           "description": "Default contextual humour intensity (automatically suppressed during critical debugging, security issues, or distress)."
+        },
+        "hive.voice.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable local voice input and spoken companion output in HIVE."
+        },
+        "hive.voice.sttModel": {
+          "type": "string",
+          "enum": [
+            "tiny_streaming",
+            "tiny",
+            "small_streaming"
+          ],
+          "default": "tiny_streaming",
+          "description": "Moonshine local speech-to-text model architecture."
+        },
+        "hive.voice.ttsEngine": {
+          "type": "string",
+          "enum": [
+            "os",
+            "moonshine_kokoro",
+            "off"
+          ],
+          "default": "os",
+          "description": "Local text-to-speech engine ('os' uses fast offline OS speech synthesis; 'moonshine_kokoro' uses Moonshine WASM Kokoro neural synthesis)."
+        },
+        "hive.voice.ttsVoice": {
+          "type": "string",
+          "default": "kokoro_af_heart",
+          "description": "Voice identifier used for local speech synthesis when supported by the active TTS engine."
+        },
+        "hive.voice.ttsRate": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.5,
+          "maximum": 2,
+          "description": "Speech rate multiplier for local voice responses."
+        },
+        "hive.voice.captureBackend": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "webview",
+            "host"
+          ],
+          "default": "auto",
+          "description": "Microphone capture backend ('auto' tries Webview Web Audio API and falls back cleanly to local OS host capture when VS Code Webview blocks microphone policy)."
+        },
+        "hive.voice.vadEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically stop capture after trailing silence using local Voice Activity Detection."
+        },
+        "hive.voice.vadSensitivity": {
+          "type": "number",
+          "default": 0.45,
+          "minimum": 0.05,
+          "maximum": 1,
+          "description": "Voice Activity Detection threshold sensitivity (higher detects quieter speech)."
+        },
+        "hive.voice.vadSilenceMs": {
+          "type": "number",
+          "default": 1200,
+          "minimum": 300,
+          "maximum": 5000,
+          "description": "Milliseconds of trailing silence before VAD finalizes speech input."
+        },
+        "hive.voice.confirmBeforeSend": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show transcribed speech for optional editing/confirmation before sending to ConversationManager."
+        },
+        "hive.voice.autoSpeakResponses": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically synthesize and play assistant answers for voice-initiated turns."
+        },
+        "hive.voice.inputDeviceId": {
+          "type": "string",
+          "default": "default",
+          "description": "Selected microphone device identifier."
+        },
+        "hive.voice.outputDeviceId": {
+          "type": "string",
+          "default": "default",
+          "description": "Selected audio output device identifier."
+        },
+        "hive.voice.maxRecordingMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 5000,
+          "maximum": 120000,
+          "description": "Maximum single-turn recording duration in milliseconds before automatic stop."
         }
       }
     }
@@ -232,6 +333,7 @@
   },
   "dependencies": {
     "@google/adk": "2.6.0",
+    "@moonshine-ai/moonshine-wasm": "0.1.6",
     "@vscode/ripgrep": "^1.18.0",
     "@vscode/tree-sitter-wasm": "^0.3.1",
     "node-sqlite3-wasm": "^0.8.61",

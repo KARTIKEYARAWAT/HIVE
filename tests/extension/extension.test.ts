@@ -54,6 +54,8 @@ describe("HIVE VS Code extension integration", () => {
     expect(__mockState.registeredCommands.has("hive.investigate")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.newConversation")).toBe(true);
     expect(__mockState.registeredCommands.has("hive.switchPersonality")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.toggleVoiceCapture")).toBe(true);
+    expect(__mockState.registeredCommands.has("hive.stopVoice")).toBe(true);
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith("**/*");
 
     // Resolve WebviewView
@@ -65,6 +67,7 @@ describe("HIVE VS Code extension integration", () => {
 
     expect(mockView.webview.options).toMatchObject({ enableScripts: true });
     expect(mockView.webview.html).toContain("Content-Security-Policy");
+    expect(mockView.webview.html).toContain("media-src blob:");
     expect(mockView.webview.html).toContain("webview.js");
     expect(mockView.webview.html).toContain("webview.css");
 

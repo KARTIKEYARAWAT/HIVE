@@ -1,0 +1,277 @@
+import { useEffect, useState, type JSX } from "react";
+import type {
+  InvestigationMode,
+  VoiceSessionState,
+  VoiceSettings,
+} from "../../contracts/messages.js";
+
+export interface VoiceControlsProps {
+  readonly voiceState: VoiceSessionState | null;
+  readonly voiceSettings: VoiceSettings | undefined;
+  readonly conversationRunning: boolean;
+  readonly execMode: InvestigationMode;
+  readonly localError: string | null;
+  readonly onStartVoice: () => void;
+  readonly onStopVoiceCapture: () => void;
+  readonly onCancelVoice: () => void;
+  readonly onStopSpeaking: () => void;
+  readonly onConfirmTranscript: (editedText: string, mode: InvestigationMode) => void;
+  readonly onRefreshDevices: () => void;
+  readonly onSelectDevices: (update: {
+    readonly inputDeviceId?: string;
+    readonly outputDeviceId?: string;
+  }) => void;
+}
+
+const STATUS_BADGE_LABELS: Readonly<Record<VoiceSessionState["status"], string>> = {
+  idle: "Voice ready",
+  downloading_models: "Loading voice model...",
+  listening: "Recording",
+  transcribing: "Transcribing...",
+  confirming: "Confirm transcript",
+  processing: "Thinking...",
+  speaking: "Speaking",
+  error: "Voice error",
+};
+
+export function VoiceControls({
+  voiceState,
+  voiceSettings,
+  conversationRunning,
+  execMode,
+  localError,
+  onStartVoice,
+  onStopVoiceCapture,
+  onCancelVoice,
+  onStopSpeaking,
+  onConfirmTranscript,
+  onRefreshDevices,
+  onSelectDevices,
+}: VoiceControlsProps): JSX.Element {
+  const [draftTranscript, setDraftTranscript] = useState("");
+  const [showDevices, setShowDevices] = useState(false);
+
+  const status = voiceState?.status ?? "idle";
+  const enabled = voiceSettings?.enabled ?? true;
+  const awaitingConfirmation = voiceState?.awaitingConfirmation ?? false;
+  const combinedError = localError ?? voiceState?.errorMessage ?? null;
+
+  useEffect(() => {
+    if (voiceState?.awaitingConfirmation && voiceState.finalTranscript !== "") {
+      setDraftTranscript(voiceState.finalTranscript);
+    } else if (!voiceState?.awaitingConfirmation && status === "idle") {
+      setDraftTranscript("");
+    }
+  }, [voiceState?.awaitingConfirmation, voiceState?.finalTranscript, status]);
+
+  if (!enabled) {
+    return (
+      <div className="mb-2 rounded border border-hive-border px-2 py-1 text-[11px] text-hive-muted">
+        Local voice is disabled in settings (<code>hive.voice.enabled</code>).
+      </div>
+    );
+  }
+
+  const isListening = status === "listening";
+  const isDownloading = status === "downloading_models";
+  const isTranscribing = status === "transcribing";
+  const isProcessing = status === "processing" || conversationRunning;
+  const isSpeaking = status === "speaking";
+  const canStopAny = isListening || isDownloading || isTranscribing || isSpeaking;
+
+  return (
+    <div
+      aria-label="Local Voice Controls"
+      className="mb-2 flex flex-col gap-1.5 rounded border border-hive-border bg-black/10 p-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isListening ? (
+            <button
+              type="button"
+              onClick={onStopVoiceCapture}
+              className="rounded border border-red-500/70 bg-red-600/80 px-2 py-1 text-[11px] font-medium text-white hover:opacity-90"
+            >
+              Finish Speaking
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isProcessing || isTranscribing || isDownloading}
+              onClick={onStartVoice}
+              aria-label="Start voice input"
+              className="rounded border border-hive-border bg-hive-surface px-2 py-1 text-[11px] font-medium text-hive-fg hover:border-hive-accent disabled:opacity-50"
+            >
+              {isSpeaking ? "Interrupt & Speak" : "Mic (Push to Talk)"}
+            </button>
+          )}
+
+          {canStopAny && (
+            <button
+              type="button"
+              onClick={isSpeaking ? onStopSpeaking : onCancelVoice}
+              aria-label="Stop voice"
+              className="rounded border border-hive-border px-2 py-1 text-[11px] text-hive-fg hover:border-hive-accent"
+            >
+              Stop
+            </button>
+          )}
+
+          <span
+            aria-label="Voice pipeline status"
+            className="rounded border border-hive-border px-1.5 py-0.5 text-[10px] text-hive-muted"
+          >
+            {isListening ? "Recording..." : STATUS_BADGE_LABELS[status]}
+          </span>
+
+          {voiceState && (voiceState.lastSttLatencyMs !== null || voiceState.lastTtsLatencyMs !== null) && (
+            <span className="text-[10px] text-hive-muted">
+              {voiceState.lastSttLatencyMs !== null ? `STT ${voiceState.lastSttLatencyMs}ms` : ""}
+              {voiceState.lastSttLatencyMs !== null && voiceState.lastTtsLatencyMs !== null
+                ? " · "
+                : ""}
+              {voiceState.lastTtsLatencyMs !== null ? `TTS ${voiceState.lastTtsLatencyMs}ms` : ""}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (!showDevices) {
+              onRefreshDevices();
+            }
+            setShowDevices((prev) => !prev);
+          }}
+          aria-label="Toggle audio devices"
+          className="rounded border border-hive-border px-1.5 py-0.5 text-[10px] text-hive-muted hover:text-hive-fg"
+        >
+          {showDevices ? "Hide Devices" : "Audio Devices"}
+        </button>
+      </div>
+
+      {isListening && (
+        <div className="flex items-center gap-2 text-[11px] text-hive-muted">
+          <span
+            aria-hidden="true"
+            className="inline-block h-2 w-2 animate-pulse rounded-full bg-red-500"
+          />
+          <div
+            aria-label="Microphone input level"
+            className="h-1.5 flex-1 overflow-hidden rounded bg-hive-surface"
+          >
+            <div
+              className="h-full bg-hive-accent transition-all"
+              style={{ width: `${Math.round((voiceState?.inputLevel ?? 0) * 100)}%` }}
+            />
+          </div>
+          <span>{voiceState?.captureBackend === "webview" ? "WebAudio" : "Host Mic"}</span>
+        </div>
+      )}
+
+      {voiceState?.downloading && voiceState.downloadLabel && (
+        <div className="flex flex-col gap-1 text-[11px] text-hive-muted">
+          <span>{voiceState.downloadLabel}</span>
+          <div className="h-1.5 w-full overflow-hidden rounded bg-hive-surface">
+            <div
+              className="h-full bg-hive-accent"
+              style={{ width: `${Math.round((voiceState.downloadProgress ?? 0) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {isListening && voiceState?.partialTranscript && (
+        <p aria-label="Live transcription" className="text-[11px] italic text-hive-fg">
+          “{voiceState.partialTranscript}”
+        </p>
+      )}
+
+      {awaitingConfirmation && (
+        <div
+          aria-label="Confirm voice transcription"
+          className="flex flex-col gap-1.5 rounded border border-hive-border bg-hive-surface p-1.5"
+        >
+          <label className="text-[10px] font-medium text-hive-muted">
+            Review / edit recognized speech before sending:
+          </label>
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              aria-label="Recognized voice transcript"
+              value={draftTranscript}
+              onChange={(e) => setDraftTranscript(e.target.value)}
+              className="min-w-0 flex-1 rounded border border-hive-border bg-transparent px-2 py-1 text-xs text-hive-fg focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={draftTranscript.trim().length === 0 || isProcessing}
+              onClick={() => onConfirmTranscript(draftTranscript.trim(), execMode)}
+              className="rounded bg-hive-accent px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+            >
+              Send Voice
+            </button>
+            <button
+              type="button"
+              onClick={onCancelVoice}
+              className="rounded border border-hive-border px-2 py-1 text-[11px] text-hive-muted hover:text-hive-fg"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showDevices && (
+        <div
+          aria-label="Voice device settings"
+          className="grid grid-cols-1 gap-1.5 border-t border-hive-border pt-1.5 text-[11px] sm:grid-cols-2"
+        >
+          <label className="flex flex-col gap-0.5 text-hive-muted">
+            <span>Microphone Input:</span>
+            <select
+              aria-label="Microphone device"
+              value={voiceState?.selectedInputDeviceId ?? "default"}
+              onChange={(e) => onSelectDevices({ inputDeviceId: e.target.value })}
+              className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
+            >
+              <option value="default">System Default Microphone</option>
+              {(voiceState?.inputDevices ?? []).map((dev) => (
+                <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
+                  {dev.label} ({dev.backend})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-hive-muted">
+            <span>Speaker Output:</span>
+            <select
+              aria-label="Output audio device"
+              value={voiceState?.selectedOutputDeviceId ?? "default"}
+              onChange={(e) => onSelectDevices({ outputDeviceId: e.target.value })}
+              className="rounded border border-hive-border bg-hive-surface px-1.5 py-0.5 text-[11px] text-hive-fg"
+            >
+              <option value="default">System Default Output</option>
+              {(voiceState?.outputDevices ?? []).map((dev) => (
+                <option key={`${dev.backend}:${dev.id}`} value={dev.id}>
+                  {dev.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
+
+      {combinedError && (
+        <p
+          role="alert"
+          aria-label="Voice error feedback"
+          className="rounded border border-hive-border bg-hive-surface p-1.5 text-[11px] text-hive-fg"
+        >
+          {combinedError}
+        </p>
+      )}
+    </div>
+  );
+}

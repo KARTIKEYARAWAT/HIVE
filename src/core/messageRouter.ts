@@ -16,6 +16,9 @@ import {
   type PersonalityMode,
   type RetrievalSearchResponse,
   type ScanState,
+  type VoiceAudioDevice,
+  type VoiceCaptureBackend,
+  type VoiceSessionState,
   type WebviewToExtensionMessage,
 } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
@@ -84,6 +87,31 @@ export interface ConversationBridgeActions {
   }): Promise<ConversationStateBundle>;
 }
 
+export interface VoiceBridgeActions {
+  getState(): VoiceSessionState;
+  refreshDevices(webviewDevices?: readonly VoiceAudioDevice[]): Promise<VoiceSessionState>;
+  selectDevices(options: {
+    readonly inputDeviceId?: string;
+    readonly outputDeviceId?: string;
+  }): Promise<VoiceSessionState>;
+  startCapture(options?: {
+    readonly mode?: "push_to_talk" | "vad";
+    readonly backend?: VoiceCaptureBackend;
+    readonly inputDeviceId?: string;
+  }): Promise<VoiceSessionState>;
+  pushAudioChunk(pcm16Base64: string, sampleRate: number): void;
+  stopCapture(reason?: "user" | "vad" | "background" | "timeout"): Promise<VoiceSessionState>;
+  cancel(): Promise<VoiceSessionState>;
+  confirmTranscript(options: {
+    readonly text: string;
+    readonly mode?: InvestigationMode;
+    readonly sessionId?: string;
+    readonly autoSpeak?: boolean;
+  }): Promise<VoiceSessionState>;
+  speak(text: string, utteranceId?: string): Promise<VoiceSessionState>;
+  stopSpeaking(reason?: "user" | "interrupt" | "error" | "dispose"): void;
+}
+
 export interface ScanProgressNotification {
   readonly state: ScanState;
   readonly filesDiscovered: number;
@@ -104,6 +132,7 @@ export class MessageRouter {
   private readonly navigationActions: NavigationBridgeActions | undefined;
   private readonly agentActions: AgentBridgeActions | undefined;
   private readonly conversationActions: ConversationBridgeActions | undefined;
+  private readonly voiceActions: VoiceBridgeActions | undefined;
   private readonly logger: Logger;
   private eventCounter = 0;
 
@@ -115,6 +144,7 @@ export class MessageRouter {
     navigationActions?: NavigationBridgeActions;
     agentActions?: AgentBridgeActions;
     conversationActions?: ConversationBridgeActions;
+    voiceActions?: VoiceBridgeActions;
     logger: Logger;
   }) {
     this.hiveService = options.hiveService;
@@ -124,6 +154,7 @@ export class MessageRouter {
     this.navigationActions = options.navigationActions;
     this.agentActions = options.agentActions;
     this.conversationActions = options.conversationActions;
+    this.voiceActions = options.voiceActions;
     this.logger = options.logger.child("bridge");
   }
 
@@ -183,6 +214,18 @@ export class MessageRouter {
     });
   }
 
+  async sendVoiceState(transport: MessageTransport, state?: VoiceSessionState): Promise<void> {
+    if (this.voiceActions === undefined && state === undefined) {
+      return;
+    }
+    const resolved = state ?? this.voiceActions!.getState();
+    await this.safePost(transport, {
+      protocolVersion: PROTOCOL_VERSION,
+      type: "voice:state",
+      payload: resolved,
+    });
+  }
+
   async sendScanProgress(
     transport: MessageTransport,
     progress: ScanProgressNotification
@@ -223,6 +266,7 @@ export class MessageRouter {
         this.logger.info("Webview connected and ready");
         await this.sendSnapshot(transport);
         await this.sendConversationState(transport);
+        await this.sendVoiceState(transport);
         await this.sendDiagnosticEvent(
           transport,
           "info",
@@ -406,6 +450,10 @@ export class MessageRouter {
           });
           return;
         }
+        // Submitting a new text turn stops any active TTS playback cleanly.
+        if (message.payload.modality !== "voice") {
+          this.voiceActions?.stopSpeaking("interrupt");
+        }
         const finalBundle = await this.conversationActions.send(message.payload, (liveBundle) => {
           void this.safePost(transport, {
             protocolVersion: PROTOCOL_VERSION,
@@ -423,6 +471,7 @@ export class MessageRouter {
 
       case "conversation:cancel": {
         const cancelled = this.conversationActions?.cancel(message.payload?.sessionId) ?? false;
+        this.voiceActions?.stopSpeaking("interrupt");
         await this.sendDiagnosticEvent(
           transport,
           "info",
@@ -470,6 +519,87 @@ export class MessageRouter {
         });
         return;
       }
+
+      case "voice:getState":
+        await this.sendVoiceState(transport);
+        return;
+
+      case "voice:refreshDevices": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.refreshDevices(message.payload?.webviewDevices);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:selectDevices": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.selectDevices(message.payload);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:startCapture": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.startCapture(message.payload);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:pushAudioChunk":
+        this.voiceActions?.pushAudioChunk(
+          message.payload.pcm16Base64,
+          message.payload.sampleRate
+        );
+        return;
+
+      case "voice:stopCapture": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.stopCapture(message.payload?.reason);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:cancel": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.cancel();
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:confirmTranscript": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.confirmTranscript(message.payload);
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:speak": {
+        if (this.voiceActions === undefined) {
+          return;
+        }
+        const state = await this.voiceActions.speak(
+          message.payload.text,
+          message.payload.utteranceId
+        );
+        await this.sendVoiceState(transport, state);
+        return;
+      }
+
+      case "voice:stopSpeaking":
+        this.voiceActions?.stopSpeaking("user");
+        return;
     }
   }
 

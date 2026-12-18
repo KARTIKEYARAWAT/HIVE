@@ -9,6 +9,7 @@ import type { ConversationManager } from "../conversation/conversationManager.js
 import type { CommandExecutor } from "../core/messageRouter.js";
 import type { Logger } from "../logging/logger.js";
 import type { HybridRetriever } from "../retrieval/hybridRetriever.js";
+import type { VoiceManager } from "../voice/voiceManager.js";
 import type { ScanScheduler } from "../workspace/scanScheduler.js";
 import { HIVE_SIDEBAR_VIEW_ID, type HiveViewProvider } from "./hiveViewProvider.js";
 import type { NavigationService } from "./navigationService.js";
@@ -25,6 +26,7 @@ export interface CommandDependencies extends BridgeCommandDependencies {
   readonly navigationService?: NavigationService;
   readonly investigationCoordinator?: InvestigationCoordinator;
   readonly conversationManager?: ConversationManager;
+  readonly voiceManager?: VoiceManager;
 }
 
 export function createBridgeCommandExecutor(deps: BridgeCommandDependencies): CommandExecutor {
@@ -321,5 +323,27 @@ export function registerHiveCommands(
       ...(humourLevel !== undefined ? { humourLevel } : {}),
     });
     await deps.viewProvider.refreshConversation();
+  });
+
+  register("hive.toggleVoiceCapture", async () => {
+    if (deps.voiceManager === undefined) {
+      logger.warn("Executed hive.toggleVoiceCapture without configured VoiceManager");
+      return;
+    }
+    deps.viewProvider.reveal(false);
+    const status = deps.voiceManager.getState().status;
+    if (status === "listening") {
+      await deps.voiceManager.stopCapture("user");
+    } else {
+      await deps.voiceManager.startCapture({ backend: "host" });
+    }
+  });
+
+  register("hive.stopVoice", async () => {
+    if (deps.voiceManager === undefined) {
+      logger.warn("Executed hive.stopVoice without configured VoiceManager");
+      return;
+    }
+    await deps.voiceManager.cancel();
   });
 }

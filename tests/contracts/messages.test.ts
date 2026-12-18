@@ -336,4 +336,105 @@ describe("isExtensionMessage", () => {
       })
     ).toBe(true);
   });
+
+  it("validates Phase 08 voice messages and rejects malformed payloads", () => {
+    expect(
+      parseWebviewMessage({ protocolVersion: PROTOCOL_VERSION, type: "voice:getState" })
+    ).toEqual({
+      ok: true,
+      message: { protocolVersion: PROTOCOL_VERSION, type: "voice:getState" },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startCapture",
+        payload: { mode: "vad", backend: "auto", inputDeviceId: "host:0" },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startCapture",
+        payload: { mode: "vad", backend: "auto", inputDeviceId: "host:0" },
+      },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:startCapture",
+        payload: { backend: "cloud-streaming" },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:pushAudioChunk",
+        payload: { pcm16Base64: "AAAA", sampleRate: 16000 },
+      }).ok
+    ).toBe(true);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:pushAudioChunk",
+        payload: { pcm16Base64: "AAAA", sampleRate: 100 },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:confirmTranscript",
+        payload: { text: "  Explain VoiceManager  ", mode: "explain", autoSpeak: true },
+      })
+    ).toEqual({
+      ok: true,
+      message: {
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:confirmTranscript",
+        payload: { text: "Explain VoiceManager", mode: "explain", autoSpeak: true },
+      },
+    });
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:confirmTranscript",
+        payload: { text: "   " },
+      }).ok
+    ).toBe(false);
+
+    expect(
+      parseWebviewMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:speak",
+        payload: { text: "Hello", utteranceId: "u-1" },
+      }).ok
+    ).toBe(true);
+
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:state",
+        payload: {},
+      })
+    ).toBe(true);
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:playAudio",
+        payload: {},
+      })
+    ).toBe(true);
+    expect(
+      isExtensionMessage({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "voice:stopAudio",
+        payload: { reason: "interrupt" },
+      })
+    ).toBe(true);
+  });
 });

@@ -1,13 +1,13 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 07 — Unified Conversation & Personality** (Implemented and verified with automated tests and packaged-bundle verification; live Electron Extension Development Host `F5` UI walkthrough remains manual and pending before production sign-off)
+- **Phase 08 — Local Voice Interaction** (Implemented and verified with automated tests and packaged-bundle verification; live Electron Extension Development Host `F5` GUI & real-microphone audio walkthrough remains manual and pending before production sign-off)
 
 ### Deferred Validation Record (Phase 06 Boundary)
-- **Phase 06 automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`, verified across Windows, Ubuntu, and macOS CI).
-- **Phase 06/07 manual F5 integration validation:** PENDING.
-- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–07 remains manual.
-- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–07 before declaring HIVE production-ready.
+- **Phase 06–08 automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`).
+- **Phase 06/07/08 manual F5 integration validation:** PENDING.
+- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–08 remains manual.
+- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–08 before declaring HIVE production-ready.
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -35,6 +35,21 @@
   - **Unified Conversation Store & Schema v4 (`SqliteConversationStore`, `InMemoryConversationStore`)**: Persistent SQLite tables (`conversations`, `conversation_messages`) storing session IDs, active workspace metadata, active editor context, pinned source files, investigation status/summary, personality config, rolling humour window, and unified `modality: "text" | "voice"` messages in one shared store.
   - **Context-Aware `ConversationManager` (`src/conversation/conversationManager.ts`)**: Reuses Phase 06 `InvestigationCoordinator` (no duplicated agent/retrieval pipelines), enriches deictic follow-ups (`this`/`that`/`it`/`there`) using active file, cursor line, innermost indexed AST symbol, selected code, pinned files, and recent turns, supports session creation/switching/cancellation, and surfaces actionable provider errors while preserving conversation history. Includes atomic latest-store read-merge persistence (`persistMessageUpdateFromRun`), abort-checked completion handling, and `runSequence` invalidation across session creation/switching so outdated/cancelled/late-failing turns cannot overwrite newer messages, active session selection, or concurrent personality updates.
   - **5 Personality Modes & Dynamic Humour (`src/conversation/personalityEngine.ts`)**: Implements `best_friend`, `roast`, `professional`, `senior_developer`, and `teaching` with `off`/`low`/`medium`/`high` humour levels (`hive.companion.personalityMode`, `hive.companion.humourLevel`, `hive.newConversation`, `hive.switchPersonality`). Technical accuracy always comes first in the same single model call; humour automatically suppresses for security inquiries, critical debugging/outages, user frustration, sensitive topics, `off`, and `professional` mode, while similarity checks against a rolling 15-item history allow at most 1 regeneration attempt.
+- **Phase 08**: Local Voice Interaction (`src/voice/`, `dist/voice/moonshine-wasm/`, `src/webview/voice/webAudioEngine.ts`, `src/webview/components/VoiceControls.tsx`, `src/contracts/messages.ts`, `src/config/settings.ts`, `src/extension/commands.ts`, `src/core/messageRouter.ts`):
+  - **Stage 1 Feasibility & Licensing**:
+    - Rejected `@moonshine-ai/moonshine-js@0.1.29` (unresolvable local `file:../vad-moonshine/packages/web` dependency) and `@mintplex-labs/piper-tts-web@1.0.5` / `@diffusionstudio/piper-wasm` (relies on GPL-3.0 `espeak-ng` WASM and hardcodes external jsDelivr URLs).
+    - Pinned **`@moonshine-ai/moonshine-wasm@0.1.6`** (**MIT**, zero npm dependencies, `13.2 MB` `moonshine.wasm` + `156.5 KB` `moonshine.mjs`, Node `>=18` + `worker_threads` support). Verified C ABI `30000` inside packaged `dist/voice/moonshine-wasm/index.js`, English streaming & non-streaming Moonshine STT (`MIT`), and Moonshine G2P (`MIT` — no GPL `espeak-ng`) + Kokoro-82M (`Apache-2.0`).
+    - Verified upstream Moonshine `0.1.6` Piper WASM currently throws `PiperTTS: voices_dir is not a directory: /en_us/piper-voices` when loaded in memory, and verified VS Code Webviews enforce Chromium `Permissions-Policy: microphone=()` and lack `crossOriginIsolated` headers (`SharedArrayBuffer`), dictating Extension Host WASM execution + automatic host capture fallback + Webview `<audio>` playback.
+    - **Measured Windows x64 (`win32/x64`, 16 cores, `Node v24.20.0`) Stage 1 Cold/Warm Latency**:
+      - Moonshine WASM runtime load: `579 ms`; `TinyStreaming` (`51.4 MB`) load: `622 ms`; STT inference (`3.73s` speech): `1950 ms` cold / `1572 ms` warm / `2729 ms` chunked streaming (`4` partials, verbatim `"Trace the checkout button, click handler to the payment service."`), peak RSS `1085 MB` when paired with Kokoro in memory.
+      - Moonshine Kokoro (`kokoro_af_heart`, `~108.9 MB` w/ MIT G2P) CPU WASM load: `2227 ms`; synthesis: `4395 ms` (`1.3s` `"Got it."`), `13245 ms` cold (`3.73s` audio), `12678 ms` warm (`3.83s` audio) — exceeds `<2s` on CPU WASM.
+      - Windows built-in SAPI (`System.Speech`) offline WAV TTS: `503 ms` cold in-process / `20 ms` warm in-process (`1627 ms` total incl. one-shot PowerShell spawn) — meets `<2s` first-response target locally with `0` extra downloads.
+  - **Stage 2 & 3 Implementation**:
+    - Pure `src/voice/audioProcessing.ts` (`PcmRollingBuffer` 400 ms pre-roll, linear 16 kHz resampler, `VoiceActivityDetector` RMS + adaptive noise floor, RIFF WAVE PCM16 encoder).
+    - `MoonshineEngine` (`src/voice/moonshineEngine.ts`) with persistent disk cache (`globalStorageUri/voice-models/`), file size validation, download progress, and `AbortSignal` cancellation.
+    - `LocalTtsSynthesizer` (`src/voice/ttsSynthesizer.ts`) with Markdown/code-fence stripping (`sanitizeTextForSpeech`), `os` fast offline WAV synthesis (`win32` `System.Speech`, `darwin` `/usr/bin/say`, `linux` `pico2wave`/`espeak-ng`/`espeak`) plus optional `moonshine_kokoro` WASM neural synthesis.
+    - `HostAudioCaptureService` (`src/voice/hostAudioCapture.ts`) + `WebviewAudioEngine` (`src/webview/voice/webAudioEngine.ts`) providing Web Audio `getUserMedia` (AEC/NS/AGC + VAD + `setSinkId` output selection + `visibilitychange` backgrounding) with seamless `auto` host fallback (`winmm.dll` P/Invoke on Windows; `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` on macOS/Linux).
+    - `VoiceManager` + `VoiceControls` (`src/webview/components/VoiceControls.tsx`) integrated into `ConversationCard` and unified `ConversationManager` (`modality: "voice"`), with push-to-talk, live partials, editable transcript confirmation, per-message `Speak` replay, instant Stop / barge-in interruption, and 14 `hive.voice.*` settings.
 
 ## Existing Architecture
 ```text
@@ -69,15 +84,21 @@ src/
 ├── conversation/       # Unified multi-turn ConversationManager & PersonalityEngine (zero vscode/DOM imports)
 │   ├── conversationManager.ts     # Session state, follow-up enrichment, streaming/cancel, <=1 repetition retry
 │   └── personalityEngine.ts       # 5 personality modes, humour suppression guards & rolling similarity checks
+├── voice/              # Local voice audio math, Moonshine STT/Kokoro, OS TTS & host mic fallback (zero vscode/DOM imports)
+│   ├── audioProcessing.ts         # PCM16 conversion, linear 16kHz resampler, RIFF WAV encoder, rolling pre-roll & VAD
+│   ├── hostAudioCapture.ts        # OS microphone enumeration & PCM capture fallback (WinMM / POSIX CLI)
+│   ├── moonshineEngine.ts         # @moonshine-ai/moonshine-wasm@0.1.6 STT/Kokoro loader + disk asset cache
+│   ├── ttsSynthesizer.ts          # Markdown speech sanitization, sentence chunker, OS WAV & Kokoro TTS
+│   └── voiceManager.ts            # Capture/STT/confirmation/TTS coordinator wired into ConversationManager
 ├── extension/          # VS Code API adapters & source navigation
-│   ├── commands.ts                # 11 VS Code commands (incl. hive.newConversation, hive.switchPersonality)
-│   ├── hiveViewProvider.ts
+│   ├── commands.ts                # 13 VS Code commands (incl. hive.toggleVoiceCapture, hive.stopVoice)
+│   ├── hiveViewProvider.ts        # Strict nonce CSP + media-src blob: for local synthesized WAV playback
 │   ├── navigationService.ts   # Validated workspace-contained navigation, rootId matching, symlink/sensitive checks, symbol revalidation, stale clamping
 │   ├── outputChannelSink.ts
 │   ├── vscodeSettings.ts
 │   └── vscodeWorkspaceWatcher.ts
 ├── extension.ts        # Thin VS Code activation/deactivation entry point
-└── webview/            # React 19 + Tailwind CSS sidebar UI (SearchCard, ConversationCard, AgentCard, etc.)
+└── webview/            # React 19 + Tailwind CSS sidebar UI (SearchCard, ConversationCard, VoiceControls, AgentCard, WebviewAudioEngine)
 ```
 
 ## Phase 06 Evaluation (Flagship Trace: React CheckoutButton -> API -> Controller -> Service -> Repository)
@@ -113,53 +134,60 @@ Pinned unmodified upstream OSS slices executed 100% offline (`pmndrs/zustand`@`e
 - **Combined MRR / nDCG@5 / nDCG@10**: `1.000` / `0.988` / `0.988` (`natural_language` `R@5=1.000`, `MRR=1.000`; `architectural` `R@5=1.000`, `MRR=1.000`)
 - **Duplicates / Negative Insufficient**: `0` / `6/6`
 
-### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 70 files, 26 queries)
-Measured after Phase 07 (`OracleMaxP@5 = 0.355`, `r24` negative query adjusted away from now-implemented `voice` modality keyword to `audio`):
+### 4. HIVE Own-Source Benchmark (`tests/retrieval/realRepoEvaluation.test.ts`, `src/`, 77 files, 26 queries)
+Measured after Phase 08 (`OracleMaxP@5 = 0.355`, `r24` negative query updated from now-implemented audio/microphone transcription to `KafkaConsumerGroupRebalanceAssignor`):
 - **Strict Precision@5** (`/ 5`): `0.318` (**Returned Precision@5**: `0.448`)
-- **Recall@5 / Recall@10**: `0.932` / `0.943`
-- **MRR / nDCG@5 / nDCG@10**: `0.920` / `0.886` / `0.892`
+- **Recall@5 / Recall@10**: `0.932` / `0.932`
+- **MRR / nDCG@5 / nDCG@10**: `0.920` / `0.888` / `0.888`
 - **Duplicates / Negative Insufficient**: `0` / `4/4`
 
 ## Important Files
+- `src/voice/`: `audioProcessing.ts`, `moonshineEngine.ts`, `ttsSynthesizer.ts`, `hostAudioCapture.ts`, `voiceManager.ts`.
+- `src/webview/`: `App.tsx`, `components/ConversationCard.tsx`, `components/VoiceControls.tsx`, `voice/webAudioEngine.ts`.
 - `src/conversation/`: `conversationManager.ts`, `personalityEngine.ts`.
 - `src/storage/`: `conversationStore.ts`, `migrations.ts` (v4), `hiveIndexRepository.ts`, `persistentIndexer.ts`, `crossFileResolver.ts`, `sqliteDatabase.ts`.
 - `src/agent/`: `adkSidecarEntry.ts`, `graphWorkflows.ts`, `hiveTools.ts`, `investigationCoordinator.ts`, `modelProviders.ts`, `runtimeAdapters.ts`, `toolPermissions.ts`, `types.ts`.
 - `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication (with fusion cap & `file_path` noise pruning), context assembly (`TokenEstimator` support), and formatting.
+- `tests/voice/`: `voiceEngineAndManager.test.ts`.
 - `tests/conversation/`: `personalityEngine.test.ts`, `conversationManagerAndPersistence.test.ts`.
+- `tests/webview/`: `App.test.tsx`, `voiceControlsAndAudio.test.tsx`.
 - `tests/agent/`: `ensureSidecar.ts`, `toolPermissionsAndTools.test.ts`, `modelProvidersAndCoordinator.test.ts`, `flagshipWorkflowAndBenchmark.test.ts`, `sidecarLifecycleAndSecurity.test.ts`.
 - `tests/retrieval/`: `hybridRetriever.test.ts`, `ripgrepReliability.test.ts`, `rankingAndContext.test.ts`, `evalMetrics.ts`, `evalDataset.ts`, `evaluation.test.ts`, `realRepoEvaluation.test.ts`, `independentBenchmark.test.ts`, and `externalRepoBenchmark.test.ts`.
 - `tests/fixtures/`: Controlled multi-project fixtures (`independent-benchmark/`) and pinned external OSS slices (`external-repos/` with `PROVENANCE.json` and `queries.json`).
 - `.github/workflows/ci.yml`: CI matrix covering `ubuntu-latest`, `windows-latest`, and `macos-latest`.
-- `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep, WASM bundles, `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and `dist/adk-sidecar.mjs` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
-- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, platform assets, `.target`, POSIX executable bits, 11 command registrations, Webview HTML/CSP, bridge validation/search/navigation/agent/conversation round-trips, `hive.searchCode`, and persisted SQLite restart.
+- `esbuild.config.mjs` & `.vscodeignore`: Stages host Ripgrep, Tree-sitter/SQLite WASM bundles, `dist/voice/moonshine-wasm/*`, `dist/extension.js`, `dist/webview.js`, `dist/webview.css`, and `dist/adk-sidecar.mjs` while excluding `src/`, `tests/`, `scripts/`, `node_modules/`, and lockfiles from VSIX packaging.
+- `scripts/verify-packaged-bundle.mjs`: Verifies compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, platform assets, `.target`, POSIX executable bits, 13 command registrations, Webview HTML/CSP (`media-src blob:`), bridge validation/search/navigation/agent/conversation/voice round-trips, `hive.searchCode`, and persisted SQLite restart.
 
 ## Commands to Build and Test
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`31` test files, `121` tests).
-- `npm run build`: Build production extension bundle (`780.8 KB`), Webview bundle (`249.2 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Ripgrep binaries into `dist/`.
-- `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, WASM assets, `rg` binary, 11 commands, search, navigation, agent & conversation round-trips, and SQLite persistence.
+- `npm test`: Run Vitest suite (`33` test files, `131` tests).
+- `npm run build`: Build production extension bundle (`826.9 KB`), Webview bundle (`267.2 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
+- `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, 13 commands, search, navigation, agent, conversation & voice round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
 - Retrieval uses deterministic lexical/structural signals without vector embeddings or neural reranking (`HIVE natural_language` `MRR = 0.938`).
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
-- `retrievePreviousInvestigation` still returns `{ available: false }` until Phase 08+ cross-session investigation recall connects structured trace lookup to the shared SQLite persistence layer.
-- Live Electron Desktop VS Code (`F5`) UI walkthrough for Search/Navigation/AgentCard/ConversationCard remains manual and pending before production sign-off.
+- `retrievePreviousInvestigation` still returns `{ available: false }` until Phase 09+ cross-session investigation recall connects structured trace lookup to the shared SQLite persistence layer.
+- Live Electron Desktop VS Code (`F5`) UI & hardware audio walkthrough across Search/Navigation/AgentCard/ConversationCard/VoiceControls remains manual and pending before production sign-off.
 - Local Ollama accuracy depends on the active local model tag (`qwen2.5-coder:3b` sometimes outputs schema-wrapped or NDJSON tool calls, mitigated by `tryExtractTextToolCalls` and budget termination).
+- Phase 08 Voice constraints: VS Code Webviews enforce Chromium `Permissions-Policy: microphone=()` and lack `crossOriginIsolated`, so `auto` mode uses host microphone fallback (`winmm.dll` on Windows; `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux); Moonshine `0.1.6` bundled Piper WASM fails memory loading (`/en_us/piper-voices` directory check); CPU WASM Kokoro takes ~4.4–13.2s so `os` WAV synthesis (~503ms cold / ~20ms warm on Windows `System.Speech`) is the default `<2s` engine.
 
 ## Next Phase
-- **Phase 08+ — Local Voice Companion & Investigation Memory Recall**: Local speech-to-text / voice synthesis wired into `ConversationManager` (`modality: "voice"`) and structured cross-session recall for `retrievePreviousInvestigation`.
+- **Phase 09+ — Cross-Session Investigation Memory Recall**: Connect structured trace lookup from persisted SQLite history into `retrievePreviousInvestigation`.
 
 ## Outstanding Decisions
 1. **Default Ollama model recommendations — Implemented (Phase 06)**:
    - Settled on `qwen2.5-coder:3b` at loopback `http://127.0.0.1:11434` (`DEFAULT_LLM_SETTINGS` in `src/config/settings.ts` and `package.json` `hive.llm.*` / `hive.agent.*`), restricted to loopback unless `application`-scoped `hive.llm.allowRemoteEndpoint` is `true`, with `tryExtractTextToolCalls` and budget termination mitigating small-model JSON quirks.
-2. **Streaming bridge protocol — Implemented (Phase 06–07)**:
-   - Settled on validated `PROTOCOL_VERSION = 1` Webview messages (`agent:investigate`, `agent:cancel`, `agent:state`, and `conversation:send`, `conversation:cancel`, `conversation:newSession`, `conversation:switchSession`, `conversation:setPersonality`, `conversation:state` in `src/contracts/messages.ts` / `src/core/messageRouter.ts`) backed by NDJSON stdio sidecar IPC (`dist/adk-sidecar.mjs`).
-3. **Unified text/voice conversation storage — Implemented (Phase 07)**:
-   - Settled on SQLite v4 tables (`conversations` + `conversation_messages` storing `modality: "text" | "voice"` in `src/storage/conversationStore.ts`) shared by `ConversationManager`.
-4. **Optional per-model context token budgets — Deliberately deferred (Open for Phase 08+)**:
-   - Not exposed in user settings yet (`src/config/settings.ts` / `package.json`); Phases 06–07 use fixed bounded defaults (`maxTokens: 1600` in `hiveTools.ts` `searchWorkspace`, `maxTokens: 2200` in `investigationCoordinator.ts` `explain` mode, `maxFileLinesPerRead: 120` in `toolPermissions.ts`, and `num_ctx: 8192` in `modelProviders.ts` / `adkSidecarEntry.ts`).
-5. **Phase 08+ Local Voice Architecture — Undecided / Open**:
-   - Cross-platform local speech-to-text / voice synthesis runtime compatible with VS Code extension packaging, and structured trace recall indexing for `retrievePreviousInvestigation`.
+2. **Streaming bridge protocol — Implemented (Phase 06–08)**:
+   - Settled on validated `PROTOCOL_VERSION = 1` Webview messages (`agent:*`, `conversation:*`, and `voice:*` in `src/contracts/messages.ts` / `src/core/messageRouter.ts`) backed by NDJSON stdio sidecar IPC (`dist/adk-sidecar.mjs`) and Extension Host Moonshine WASM + WAV playback transport (`voice:playAudio` / `voice:stopAudio`).
+3. **Unified text/voice conversation storage — Implemented (Phase 07–08)**:
+   - Settled on SQLite v4 tables (`conversations` + `conversation_messages` storing `modality: "text" | "voice"` in `src/storage/conversationStore.ts`) shared by `ConversationManager` and `VoiceManager`.
+4. **Local voice STT & TTS stack — Implemented (Phase 08)**:
+   - Settled on `@moonshine-ai/moonshine-wasm@0.1.6` (MIT) in Extension Host (`MoonshineEngine`, disk-cached under `globalStorageUri/voice-models/`) for streaming/batch STT, fast `os` local WAV TTS by default (`<2s` target), optional `moonshine_kokoro` WASM TTS (`Apache-2.0` + MIT G2P), Web Audio playback + `setSinkId` output selection, and cross-platform host mic fallback for VS Code Webview `Permissions-Policy`.
+5. **Optional per-model context token budgets — Deliberately deferred (Open for Phase 09+)**:
+   - Not exposed in user settings yet (`src/config/settings.ts` / `package.json`); fixed bounded defaults remain in `hiveTools.ts`, `investigationCoordinator.ts`, `toolPermissions.ts`, and `modelProviders.ts`.
+6. **Cross-session structured trace recall for `retrievePreviousInvestigation` — Open for Phase 09+**:
+   - Still returns `{ available: false }` until structured historical trace indexing is wired to persisted SQLite sessions.

@@ -27,6 +27,9 @@ const requiredDistFiles = [
   "dist/wasm/tree-sitter-tsx.wasm",
   "dist/wasm/tree-sitter-java.wasm",
   "dist/wasm/tree-sitter-python.wasm",
+  "dist/voice/moonshine-wasm/index.js",
+  "dist/voice/moonshine-wasm/moonshine.mjs",
+  "dist/voice/moonshine-wasm/moonshine.wasm",
 ];
 
 for (const rel of requiredDistFiles) {
@@ -227,6 +230,8 @@ async function main() {
       "hive.investigate",
       "hive.newConversation",
       "hive.switchPersonality",
+      "hive.toggleVoiceCapture",
+      "hive.stopVoice",
     ];
     for (const cmd of expectedCommands) {
       if (!registeredCommands.has(cmd)) {
@@ -238,6 +243,7 @@ async function main() {
     viewProvider.resolveWebviewView(fakeView);
     if (
       !fakeView.webview.html.includes("default-src 'none'") ||
+      !fakeView.webview.html.includes("media-src blob:") ||
       !fakeView.webview.html.includes("webview.js") ||
       !fakeView.webview.html.includes("webview.css")
     ) {
@@ -368,6 +374,13 @@ async function main() {
     const convSent = await convSendPromise;
     if (!convSent.payload.session.pinnedFiles.some((f) => f.relativePath === "src/a.ts")) {
       throw new Error("Packaged conversation:send search turn did not pin src/a.ts.");
+    }
+
+    const voiceStatePromise = waitForPostedMessage((m) => m.type === "voice:state");
+    receiveMessageHandler({ protocolVersion: 1, type: "voice:getState" });
+    const voiceState = await voiceStatePromise;
+    if (voiceState.payload.status !== "idle") {
+      throw new Error(`Unexpected packaged initial voice state: ${voiceState.payload.status}`);
     }
     await ext.deactivate();
 

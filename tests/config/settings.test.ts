@@ -3,6 +3,7 @@ import {
   DEFAULT_LLM_SETTINGS,
   DEFAULT_PERSONALITY_CONFIG,
   DEFAULT_SETTINGS,
+  DEFAULT_VOICE_SETTINGS,
   normalizeSettings,
 } from "../../src/config/settings.js";
 
@@ -67,6 +68,7 @@ describe("normalizeSettings", () => {
         mode: "roast",
         humourLevel: "high",
       },
+      voice: DEFAULT_VOICE_SETTINGS,
     });
 
     const proSettings = normalizeSettings({
@@ -76,6 +78,28 @@ describe("normalizeSettings", () => {
     expect(normalizeSettings({ personality: { mode: "bad" } }).personality).toEqual(
       DEFAULT_PERSONALITY_CONFIG
     );
+
+    const clampedVoice = normalizeSettings({
+      voice: {
+        enabled: false,
+        sttModel: "invalid-arch",
+        ttsEngine: "moonshine_kokoro",
+        ttsRate: 9.5,
+        vadSensitivity: 0.01,
+        vadSilenceMs: 50,
+        maxRecordingMs: 100,
+      },
+    });
+    expect(clampedVoice.voice).toEqual({
+      ...DEFAULT_VOICE_SETTINGS,
+      enabled: false,
+      sttModel: DEFAULT_VOICE_SETTINGS.sttModel,
+      ttsEngine: "moonshine_kokoro",
+      ttsRate: 2.0,
+      vadSensitivity: 0.05,
+      vadSilenceMs: 300,
+      maxRecordingMs: 5000,
+    });
   });
 
   it("blocks remote endpoints unless allowRemoteEndpoint is explicitly enabled", () => {

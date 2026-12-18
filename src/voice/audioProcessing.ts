@@ -1,0 +1,269 @@
+/**
+ * Pure TypeScript digital audio helpers, PCM encoders, rolling pre-speech
+ * buffers, and Voice Activity Detection (VAD). Zero VS Code or DOM imports.
+ */
+
+export interface VadFrameResult {
+  readonly rms: number;
+  readonly normalizedLevel: number;
+  readonly isSpeech: boolean;
+  readonly speechStarted: boolean;
+  readonly speechEnded: boolean;
+  readonly silenceDurationMs: number;
+}
+
+export interface VadConfig {
+  readonly sensitivity: number;
+  readonly silenceMs: number;
+  readonly minSpeechMs?: number;
+}
+
+/**
+ * Computes root-mean-square amplitude in [0, 1] for mono Float32 PCM.
+ */
+export function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) {
+    return 0;
+  }
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i] ?? 0;
+    sumSq += s * s;
+  }
+  return Math.min(1, Math.sqrt(sumSq / samples.length));
+}
+
+/**
+ * Converts mono 16-bit signed little-endian PCM bytes into normalized [-1, 1] Float32 samples.
+ */
+export function int16PcmToFloat32(pcmBytes: Uint8Array): Float32Array {
+  const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+  const out = new Float32Array(sampleCount);
+  const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return out;
+}
+
+/**
+ * Converts Float32 PCM in [-1, 1] to 16-bit signed little-endian PCM bytes.
+ */
+export function float32ToInt16Pcm(samples: Float32Array): Uint8Array {
+  const out = new Uint8Array(samples.length * 2);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    const intVal = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    view.setInt16(i * 2, intVal, true);
+  }
+  return out;
+}
+
+/**
+ * Linearly resamples mono Float32 PCM to `targetRate` (e.g. 16000 Hz for Moonshine STT).
+ */
+export function resamplePcmMono(
+  samples: Float32Array,
+  fromRate: number,
+  targetRate: number
+): Float32Array {
+  if (samples.length === 0 || fromRate <= 0 || targetRate <= 0 || fromRate === targetRate) {
+    return samples;
+  }
+  const ratio = fromRate / targetRate;
+  const targetLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = samples[idx] ?? 0;
+    const s1 = samples[idx + 1] ?? s0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+/**
+ * Encodes mono Float32 PCM into a standard RIFF/WAVE 16-bit PCM byte buffer.
+ */
+export function encodeWavMono16(samples: Float32Array, sampleRate: number): Uint8Array {
+  const safeRate = Math.max(8000, Math.min(96000, Math.round(sampleRate)));
+  const dataBytes = float32ToInt16Pcm(samples);
+  const buffer = new ArrayBuffer(44 + dataBytes.byteLength);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, text: string): void => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes.byteLength, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM uncompressed
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, safeRate, true);
+  view.setUint32(28, safeRate * 2, true); // ByteRate = sampleRate * 1 * 2
+  view.setUint16(32, 2, true); // BlockAlign
+  view.setUint16(34, 16, true); // BitsPerSample
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes.byteLength, true);
+
+  new Uint8Array(buffer, 44).set(dataBytes);
+  return new Uint8Array(buffer);
+}
+
+/**
+ * Fixed-capacity circular ring buffer for preserving pre-speech PCM frames.
+ */
+export class PcmRollingBuffer {
+  private readonly storage: Float32Array;
+  private writeIndex = 0;
+  private count = 0;
+
+  constructor(maxSamples: number) {
+    this.storage = new Float32Array(Math.max(1, maxSamples));
+  }
+
+  get capacity(): number {
+    return this.storage.length;
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  push(chunk: Float32Array): void {
+    const cap = this.storage.length;
+    if (chunk.length >= cap) {
+      const tail = chunk.subarray(chunk.length - cap);
+      this.storage.set(tail, 0);
+      this.writeIndex = 0;
+      this.count = cap;
+      return;
+    }
+
+    const firstPart = Math.min(chunk.length, cap - this.writeIndex);
+    this.storage.set(chunk.subarray(0, firstPart), this.writeIndex);
+    const remaining = chunk.length - firstPart;
+    if (remaining > 0) {
+      this.storage.set(chunk.subarray(firstPart), 0);
+    }
+    this.writeIndex = (this.writeIndex + chunk.length) % cap;
+    this.count = Math.min(cap, this.count + chunk.length);
+  }
+
+  drain(): Float32Array {
+    if (this.count === 0) {
+      return new Float32Array(0);
+    }
+    const cap = this.storage.length;
+    const out = new Float32Array(this.count);
+    const start = (this.writeIndex - this.count + cap) % cap;
+    const firstPart = Math.min(this.count, cap - start);
+    out.set(this.storage.subarray(start, start + firstPart), 0);
+    const remaining = this.count - firstPart;
+    if (remaining > 0) {
+      out.set(this.storage.subarray(0, remaining), firstPart);
+    }
+    this.clear();
+    return out;
+  }
+
+  clear(): void {
+    this.writeIndex = 0;
+    this.count = 0;
+    this.storage.fill(0);
+  }
+}
+
+/**
+ * Deterministic RMS energy VAD with adaptive noise-floor tracking and silence hangover.
+ */
+export class VoiceActivityDetector {
+  private noiseFloor = 0.008;
+  private activeSpeechMs = 0;
+  private silenceDurationMs = 0;
+  private speaking = false;
+  private hasTriggeredSpeech = false;
+  private sensitivity: number;
+  private silenceMs: number;
+  private readonly minSpeechMs: number;
+
+  constructor(config: VadConfig) {
+    this.sensitivity = clamp01(config.sensitivity, 0.45);
+    this.silenceMs = Math.max(300, Math.round(config.silenceMs));
+    this.minSpeechMs = Math.max(80, Math.round(config.minSpeechMs ?? 180));
+  }
+
+  updateConfig(config: VadConfig): void {
+    this.sensitivity = clamp01(config.sensitivity, 0.45);
+    this.silenceMs = Math.max(300, Math.round(config.silenceMs));
+  }
+
+  reset(): void {
+    this.noiseFloor = 0.008;
+    this.activeSpeechMs = 0;
+    this.silenceDurationMs = 0;
+    this.speaking = false;
+    this.hasTriggeredSpeech = false;
+  }
+
+  analyzeFrame(samples: Float32Array, frameDurationMs: number): VadFrameResult {
+    const rms = computeRms(samples);
+    const duration = Math.max(1, frameDurationMs);
+    // Higher sensitivity lowers the required RMS multiplier above the background noise floor.
+    const thresholdMultiplier = 4.2 - this.sensitivity * 2.8; // range ~[1.4 .. 4.06]
+    const minThreshold = 0.01 + (1 - this.sensitivity) * 0.025;
+    const threshold = Math.max(minThreshold, this.noiseFloor * thresholdMultiplier);
+
+    const isSpeech = rms >= threshold;
+    if (!isSpeech) {
+      // Exponential moving average update for ambient noise floor while not speaking cleanly.
+      this.noiseFloor = Math.max(0.003, Math.min(0.08, this.noiseFloor * 0.92 + rms * 0.08));
+    }
+
+    let speechStarted = false;
+    let speechEnded = false;
+
+    if (isSpeech) {
+      this.silenceDurationMs = 0;
+      this.activeSpeechMs += duration;
+      if (!this.speaking && this.activeSpeechMs >= this.minSpeechMs) {
+        this.speaking = true;
+        this.hasTriggeredSpeech = true;
+        speechStarted = true;
+      }
+    } else if (this.speaking) {
+      this.silenceDurationMs += duration;
+      if (this.silenceDurationMs >= this.silenceMs) {
+        this.speaking = false;
+        this.activeSpeechMs = 0;
+        speechEnded = this.hasTriggeredSpeech;
+      }
+    } else {
+      this.activeSpeechMs = Math.max(0, this.activeSpeechMs - duration * 0.5);
+    }
+
+    return {
+      rms,
+      normalizedLevel: Math.min(1, rms * 6),
+      isSpeech,
+      speechStarted,
+      speechEnded,
+      silenceDurationMs: this.silenceDurationMs,
+    };
+  }
+}
+
+function clamp01(value: number, fallback: number): number {
+  if (!Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(1, Math.max(0.05, value));
+}
