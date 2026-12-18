@@ -22,6 +22,7 @@ import {
   type PlannedCapability,
   type RetrievalSearchResponse,
   type SelectedCodeAnalysisResult,
+  type VerifiableAnswerPayload,
   type VoiceSessionState,
   type WorkspaceStatus,
 } from "../contracts/messages.js";
@@ -68,6 +69,7 @@ export function App(): JSX.Element {
   const [changeImpactResult, setChangeImpactResult] = useState<ChangeImpactResult | null>(null);
   const [selectionAnalysisResult, setSelectionAnalysisResult] =
     useState<SelectedCodeAnalysisResult | null>(null);
+  const [verifiableAnswer, setVerifiableAnswer] = useState<VerifiableAnswerPayload | null>(null);
   const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
   const settingsRef = useRef<HiveSettings | null>(null);
   const voiceStateRef = useRef<VoiceSessionState | null>(null);
@@ -318,6 +320,30 @@ export function App(): JSX.Element {
 
         case "analysis:selectionResult":
           setSelectionAnalysisResult(data.payload);
+          return;
+
+        case "analysis:verifiableResult":
+          setVerifiableAnswer(data.payload);
+          return;
+
+        case "analysis:evidenceValidated":
+          setVerifiableAnswer((prev) => {
+            if (!prev || prev.answerId !== data.payload.answerId) {
+              return prev;
+            }
+            const evidence = data.payload.evidence;
+            return {
+              ...prev,
+              evidence,
+              validationSummary: {
+                ...prev.validationSummary,
+                verifiedCount: evidence.filter((e) => e.status === "VERIFIED").length,
+                inferredCount: evidence.filter((e) => e.status === "INFERRED").length,
+                unverifiedCount: evidence.filter((e) => e.status === "UNVERIFIED").length,
+                staleCount: evidence.filter((e) => e.status === "STALE").length,
+              },
+            };
+          });
           return;
 
         case "diagnostics:pong": {
@@ -1013,6 +1039,26 @@ export function App(): JSX.Element {
     sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "analysis:analyzeSelection" });
   }, []);
 
+  const handleVerifiableInvestigate = useCallback((query: string) => {
+    const answerId = `ans_${Date.now()}`;
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:verifiableInvestigate",
+      payload: { query, answerId },
+    });
+  }, []);
+
+  const handleRevalidateEvidence = useCallback((answer: VerifiableAnswerPayload) => {
+    sendToExtension({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "analysis:revalidateEvidence",
+      payload: {
+        answerId: answer.answerId,
+        evidence: answer.evidence,
+      },
+    });
+  }, []);
+
   return (
     <main className="mx-auto flex max-w-2xl flex-col gap-3 p-3 text-hive-fg">
       <Header connectionState={connectionState} version={status?.extensionVersion} />
@@ -1048,11 +1094,14 @@ export function App(): JSX.Element {
         dependencyGraphResult={dependencyGraphResult}
         changeImpactResult={changeImpactResult}
         selectionResult={selectionAnalysisResult}
+        verifiableAnswer={verifiableAnswer}
         onTraceFeature={handleTraceFeature}
         onCallHierarchy={handleCallHierarchy}
         onDependencyGraph={handleDependencyGraph}
         onChangeImpact={handleChangeImpact}
         onAnalyzeSelection={handleAnalyzeSelection}
+        onVerifiableInvestigate={handleVerifiableInvestigate}
+        onRevalidateEvidence={handleRevalidateEvidence}
         onNavigate={handleNavigate}
       />
 

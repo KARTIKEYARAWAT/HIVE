@@ -480,6 +480,78 @@ export interface SelectedCodeAnalysisResult {
   readonly notes: readonly string[];
 }
 
+export type EvidenceVerificationStatus = "VERIFIED" | "INFERRED" | "UNVERIFIED" | "STALE";
+
+export interface VerifiedEvidenceRecord {
+  readonly evidenceId: string;
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly relativePath: string;
+  readonly language: SupportedLanguage | "sql" | "text";
+  readonly symbolName: string | null;
+  readonly symbolType: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly startColumn?: number;
+  readonly endColumn?: number;
+  readonly highlightedLines?: readonly number[];
+  readonly excerpt: string;
+  readonly contentHash: string | null;
+  readonly evidenceCategory: "definition" | "architecture_hop" | "source_match";
+  readonly relationshipType: string;
+  readonly status: EvidenceVerificationStatus;
+  readonly statusReason: string | null;
+}
+
+export interface ExecutionFlowNodeItem {
+  readonly nodeId: string;
+  readonly layer: string;
+  readonly label: string;
+  readonly relationToNext: string | null;
+  readonly status: EvidenceVerificationStatus;
+  readonly evidenceId: string | null;
+  readonly sourceRef: NavigationSourceReference | null;
+}
+
+export interface GroundedClaimItem {
+  readonly claimId: string;
+  readonly statement: string;
+  readonly evidenceIds: readonly string[];
+  readonly status: EvidenceVerificationStatus;
+  readonly supportNote: string;
+}
+
+export interface VerifiableAnswerPayload {
+  readonly answerId: string;
+  readonly query: string;
+  readonly intent: string;
+  readonly stage:
+    | "initial_matches"
+    | "evidence_ready"
+    | "flow_ready"
+    | "streaming"
+    | "validated"
+    | "cancelled";
+  readonly evidence: readonly VerifiedEvidenceRecord[];
+  readonly flowNodes: readonly ExecutionFlowNodeItem[];
+  readonly claims: readonly GroundedClaimItem[];
+  readonly sections: {
+    readonly directAnswer: string;
+    readonly explanation: string;
+    readonly uncertainties: readonly string[];
+    readonly suggestedNext: string | null;
+  };
+  readonly validationSummary: {
+    readonly verifiedCount: number;
+    readonly inferredCount: number;
+    readonly unverifiedCount: number;
+    readonly staleCount: number;
+    readonly totalClaims: number;
+    readonly unsupportedClaims: number;
+  };
+  readonly durationMs: number;
+}
+
 export interface HiveSettings {
   readonly logLevel: LogLevel;
   readonly autoRefreshOnFocus: boolean;
@@ -898,6 +970,22 @@ export type WebviewToExtensionMessage =
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:verifiableInvestigate";
+      readonly payload: {
+        readonly query: string;
+        readonly answerId?: string;
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:revalidateEvidence";
+      readonly payload: {
+        readonly answerId: string;
+        readonly evidence: readonly VerifiedEvidenceRecord[];
+      };
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "diagnostics:ping";
       readonly payload: {
         readonly nonce: string;
@@ -1015,6 +1103,19 @@ export type ExtensionToWebviewMessage =
       readonly protocolVersion: typeof PROTOCOL_VERSION;
       readonly type: "analysis:selectionResult";
       readonly payload: SelectedCodeAnalysisResult;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:verifiableResult";
+      readonly payload: VerifiableAnswerPayload;
+    }
+  | {
+      readonly protocolVersion: typeof PROTOCOL_VERSION;
+      readonly type: "analysis:evidenceValidated";
+      readonly payload: {
+        readonly answerId: string;
+        readonly evidence: readonly VerifiedEvidenceRecord[];
+      };
     }
   | {
       readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -2172,6 +2273,114 @@ export function parseWebviewMessage(raw: unknown): MessageParseResult {
         message: { protocolVersion: PROTOCOL_VERSION, type: "analysis:analyzeSelection" },
       };
 
+    case "analysis:verifiableInvestigate": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["query"] !== "string" ||
+        payload["query"].trim() === ""
+      ) {
+        return {
+          ok: false,
+          reason: "analysis:verifiableInvestigate requires a non-empty string payload.query.",
+        };
+      }
+      const answerIdRaw = payload["answerId"];
+      if (answerIdRaw !== undefined && (typeof answerIdRaw !== "string" || answerIdRaw.length > 100)) {
+        return {
+          ok: false,
+          reason: "analysis:verifiableInvestigate payload.answerId must be a short string.",
+        };
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:verifiableInvestigate",
+          payload: {
+            query: payload["query"].trim().slice(0, 500),
+            ...(typeof answerIdRaw === "string" ? { answerId: answerIdRaw.trim() } : {}),
+          },
+        },
+      };
+    }
+
+    case "analysis:revalidateEvidence": {
+      const payload = raw["payload"];
+      if (
+        !isRecord(payload) ||
+        typeof payload["answerId"] !== "string" ||
+        payload["answerId"].trim() === "" ||
+        !Array.isArray(payload["evidence"]) ||
+        payload["evidence"].length > 40
+      ) {
+        return {
+          ok: false,
+          reason: "analysis:revalidateEvidence requires answerId and an evidence array (<= 40).",
+        };
+      }
+      const validEvidence: VerifiedEvidenceRecord[] = [];
+      for (const item of payload["evidence"]) {
+        if (
+          !isRecord(item) ||
+          typeof item["evidenceId"] !== "string" ||
+          typeof item["relativePath"] !== "string" ||
+          !isSafeRelativeReferencePath(item["relativePath"])
+        ) {
+          return { ok: false, reason: "analysis:revalidateEvidence contains an invalid evidence item." };
+        }
+        const startLine = parsePositiveInt(item["startLine"]);
+        const endLine = parsePositiveInt(item["endLine"]);
+        if (startLine === undefined || endLine === undefined || endLine < startLine) {
+          return { ok: false, reason: "analysis:revalidateEvidence contains invalid line numbers." };
+        }
+        const rootIdRaw = item["rootId"];
+        const rootNameRaw = item["rootName"];
+        const symbolNameRaw = item["symbolName"];
+        const contentHashRaw = item["contentHash"];
+        const statusRaw = item["status"];
+        const status: EvidenceVerificationStatus =
+          statusRaw === "VERIFIED" ||
+          statusRaw === "INFERRED" ||
+          statusRaw === "UNVERIFIED" ||
+          statusRaw === "STALE"
+            ? statusRaw
+            : "UNVERIFIED";
+        validEvidence.push({
+          evidenceId: item["evidenceId"].slice(0, 64),
+          ...(typeof rootIdRaw === "string" ? { rootId: rootIdRaw.slice(0, 128) } : {}),
+          ...(typeof rootNameRaw === "string" ? { rootName: rootNameRaw.slice(0, 128) } : {}),
+          relativePath: item["relativePath"].trim(),
+          language: typeof item["language"] === "string" ? (item["language"] as VerifiedEvidenceRecord["language"]) : "text",
+          symbolName: typeof symbolNameRaw === "string" ? symbolNameRaw.slice(0, 200) : null,
+          symbolType: typeof item["symbolType"] === "string" ? item["symbolType"].slice(0, 64) : "range",
+          startLine,
+          endLine,
+          excerpt: typeof item["excerpt"] === "string" ? item["excerpt"].slice(0, 8000) : "",
+          contentHash: typeof contentHashRaw === "string" ? contentHashRaw.slice(0, 128) : null,
+          evidenceCategory:
+            item["evidenceCategory"] === "definition" || item["evidenceCategory"] === "architecture_hop"
+              ? item["evidenceCategory"]
+              : "source_match",
+          relationshipType:
+            typeof item["relationshipType"] === "string" ? item["relationshipType"].slice(0, 64) : "match",
+          status,
+          statusReason: typeof item["statusReason"] === "string" ? item["statusReason"].slice(0, 500) : null,
+        });
+      }
+      return {
+        ok: true,
+        message: {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:revalidateEvidence",
+          payload: {
+            answerId: payload["answerId"].trim().slice(0, 100),
+            evidence: validEvidence,
+          },
+        },
+      };
+    }
+
     case "command:execute": {
       const payload = raw["payload"];
       if (!isRecord(payload) || typeof payload["command"] !== "string") {
@@ -2223,6 +2432,8 @@ export function isExtensionMessage(raw: unknown): raw is ExtensionToWebviewMessa
     type === "analysis:dependencyGraphResult" ||
     type === "analysis:changeImpactResult" ||
     type === "analysis:selectionResult" ||
+    type === "analysis:verifiableResult" ||
+    type === "analysis:evidenceValidated" ||
     type === "diagnostics:pong" ||
     type === "diagnostics:event" ||
     type === "error:protocol"

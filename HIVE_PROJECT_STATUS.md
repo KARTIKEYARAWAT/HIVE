@@ -1,13 +1,13 @@
 # HIVE 3.0 — Project Status
 
 ## Current Phase
-- **Phase 10A — Fast Cross-Layer Investigation Intelligence** (Implemented and verified with automated 54-task investigation benchmark, before/after latency & edge-case tests, and packaged-bundle verification; live Electron Extension Development Host `F5` GUI & real-microphone audio walkthrough remains manual and pending before production sign-off)
+- **Phase 10B — Evidence Reliability, Verifiable Answers & Code Presentation** (Implemented and verified with 54-case grounding benchmark, Webview UI/XSS/navigation tests, and packaged-bundle verification; live Electron Extension Development Host `F5` GUI & real-microphone audio walkthrough remains manual and pending before production sign-off)
 
 ### Deferred Validation Record (Phase 06 Boundary)
-- **Phase 06–10A automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`).
-- **Phase 06–10A manual F5 integration validation:** PENDING.
-- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–10A remains manual.
-- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–10A before declaring HIVE production-ready.
+- **Phase 06–10B automated validation:** PASS (`npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run verify:bundle`).
+- **Phase 06–10B manual F5 integration validation:** PENDING.
+- **Reason:** Local `.vscode/launch.json` root cause diagnosed and fixed (paired `--extensionDevelopmentPath=${workspaceFolder}` with portable `.vscode/hive-dev-host.code-workspace` to avoid VS Code's duplicate single-folder stripping; verified via automated isolated `Code.exe` Electron launches), while the interactive Desktop VS Code GUI F5 walkthrough across Phases 05–10B remains manual.
+- **Required follow-up:** Complete manual end-to-end Extension Development Host validation across Phases 05–10B before declaring HIVE production-ready.
 
 ## Completed Work
 - **Phase 00**: Extension host foundation, React 19 + Tailwind CSS Webview, typed message bridge, structured logging, settings normalization, ESLint, Vitest, and GitHub Actions CI.
@@ -63,6 +63,9 @@
   - **Mutation-Invalidated Snapshot Cache (`HiveIndexRepository.getIndexSnapshot`, `findSymbolsByNameFast`)**: Eliminates repeated full-table SQLite scans across `CodebaseAnalyzer` (`traceFeature`, `getCallHierarchy`, `getDependencyGraph`, `analyzeChangeImpact`, `analyzeSelectedCode`) with automatic invalidation on file/relationship/architecture writes.
   - **Layer A -> Layer B -> Layer C Progressive Architecture**: Typed planner extracts symbols, filenames, API routes, HTTP verbs, and feature keywords, skips LLM calls for symbol/usage/dependency/clear deterministic lookups, executes independent retrieval steps concurrently (`Promise.all`), streams immediate deterministic matches before optional Layer C reasoning, deduplicates identical concurrent in-flight runs, and records explicit `"directly_established"`, `"strongly_inferred"`, and `"unverified"` trace hops without inventing missing steps.
   - **Compact Context Builder**: Enforces configurable budgets (`simple` 1,000–2,000 / default 1,500; `multi_file` 3,000–5,000 / default 4,000; `complex` 6,000–8,000 / default 7,000) with bounded function/symbol line slices and per-item SHA-256 `contentHash` source tracking.
+- **Phase 10B**: Evidence Reliability, Verifiable Answers & Code Presentation (`src/analysis/evidenceValidation.ts`, `src/webview/components/syntaxHighlight.tsx`, `src/webview/components/CodeEvidenceBlock.tsx`, `src/webview/components/ExecutionFlowTrace.tsx`, `src/webview/components/VerifiableAnswerView.tsx`, `src/contracts/messages.ts`, `src/core/messageRouter.ts`):
+  - **Typed Evidence & Validation (`EvidenceValidator`)**: Validates evidence records against workspace containment boundaries, sensitive-path redaction, live disk existence/rename hashes, line range bounds, indexed symbols, and SHA-256 content hashes into explicit `"VERIFIED" | "INFERRED" | "UNVERIFIED" | "STALE"` statuses, downgrading unsupported/conflicting claims and never elevating LLM-generated assumptions to `VERIFIED`.
+  - **Code Display, Execution Path & Progressive 6-Section UI**: CSP-safe pure React syntax tokenizer (`syntaxHighlight.tsx`, zero `dangerouslySetInnerHTML`), memoized `CodeEvidenceBlock` (language pill, line numbers, relevant-line highlighting, expand/collapse, Copy, Reveal Line, Open in VS Code, Revalidate on `STALE`), clickable vertical `ExecutionFlowTrace`, and 6-section `VerifiableAnswerView` integrated into `IntelligenceCard` and `App.tsx` via progressive `analysis:verifiableInvestigate` / `analysis:revalidateEvidence` messages.
 
 ## Existing Architecture
 ```text
@@ -173,8 +176,13 @@ Evaluated across 54 tasks spanning 10 categories (`symbol_discovery`, `function_
   - `IndexedSearch p95 = 12.34 ms` (target `< 50 ms`), `ColdRetrieval p95 = 4.95 ms`, `ColdFirstResult p95 = 23.58 ms` (target `< 300 ms`), `WarmCache p95 = 0.26 ms`.
   - `Navigation p95 = 8.12 ms` (target `< 150 ms`), `Search+Open p95 = 16.93 ms` (target `< 300 ms`).
 
+### 7. Phase 10B 54-Case Evidence Grounding & UI Render Benchmark (`tests/analysis/phase10bBenchmark.test.ts`, `tests/analysis/phase10bUiAndSecurity.test.tsx`)
+Evaluated across 54 validation cases spanning 10 categories (`correct_reference`, `incorrect_line`, `deleted_file`, `renamed_file`, `modified_function`, `unsupported_claim`, `incorrect_relationship`, `duplicate_symbol`, `partial_evidence`, `ambiguous_path`):
+- **Grounding & Navigation**: `SupportAcc = 1.000 (54/54)` (target `>= 0.95`), `NavCorrect = 12/12 (1.000)` (target `100%` of valid displayed refs resolve), `UnsupportedClaimRate = 0.000` (`0` fabricated/unverified claims accepted as `VERIFIED`).
+- **UI Code Display Latency & Security (`jsdom`)**: `CodeEvidenceBlock p95 = 4.69 ms` across 20 excerpts (target `< 100 ms`), `<script>` HTML/instruction escaping verified with zero injected DOM `<script>` elements, path traversal rejected on `analysis:revalidateEvidence`, and progressive loading → validated state verified end-to-end.
+
 ## Important Files
-- `src/analysis/`: `codebaseAnalyzer.ts`, `investigationPlanner.ts`, `compactContextBuilder.ts`, `fastInvestigationEngine.ts`, `index.ts`.
+- `src/analysis/`: `codebaseAnalyzer.ts`, `investigationPlanner.ts`, `compactContextBuilder.ts`, `fastInvestigationEngine.ts`, `evidenceValidation.ts`, `index.ts`.
 - `src/memory/`: `externalResearch.ts`, `investigationMemoryManager.ts`, `index.ts`.
 - `src/voice/`: `audioProcessing.ts`, `moonshineEngine.ts`, `ttsSynthesizer.ts`, `hostAudioCapture.ts`, `voiceManager.ts`.
 - `src/webview/`: `App.tsx`, `components/IntelligenceCard.tsx`, `components/ConversationCard.tsx`, `components/VoiceControls.tsx`, `components/MemoryCard.tsx`, `voice/webAudioEngine.ts`.
@@ -182,7 +190,7 @@ Evaluated across 54 tasks spanning 10 categories (`symbol_discovery`, `function_
 - `src/storage/`: `architectureExtractor.ts`, `memoryStore.ts`, `conversationStore.ts`, `migrations.ts` (v6), `hiveIndexRepository.ts`, `persistentIndexer.ts`, `crossFileResolver.ts`, `sqliteDatabase.ts`.
 - `src/agent/`: `adkSidecarEntry.ts`, `graphWorkflows.ts`, `hiveTools.ts`, `investigationCoordinator.ts`, `modelProviders.ts`, `runtimeAdapters.ts`, `toolPermissions.ts`, `types.ts`.
 - `src/retrieval/`: Query normalization + `stemQueryToken`, classification, Ripgrep search, SQLite/FTS5/relationship retrieval, ranking/deduplication, context assembly (`TokenEstimator` support), formatting, and opt-in `semanticReranker.ts`.
-- `tests/analysis/`: `phase10Analysis.test.ts`, `intelligenceCard.test.tsx`, `phase10aBenchmark.test.ts`, `phase10aEdgeCases.test.ts`.
+- `tests/analysis/`: `phase10Analysis.test.ts`, `intelligenceCard.test.tsx`, `phase10aBenchmark.test.ts`, `phase10aEdgeCases.test.ts`, `phase10bBenchmark.test.ts`, `phase10bUiAndSecurity.test.tsx`.
 - `tests/memory/`: `memoryAndContinuity.test.ts`, `memoryCard.test.tsx`.
 - `tests/voice/`: `voiceEngineAndManager.test.ts`, `winmmAndWavParity.test.ts`.
 - `tests/conversation/`: `personalityEngine.test.ts`, `conversationManagerAndPersistence.test.ts`.
@@ -198,7 +206,7 @@ Evaluated across 54 tasks spanning 10 categories (`symbol_discovery`, `function_
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`41` test files, `156` tests).
+- `npm test`: Run Vitest suite (`43` test files, `159` tests).
 - `npm run build`: Build production extension bundle (`1002.4 kb`), Webview bundle (`305.0 kb`), ADK sidecar (`4.1 mb`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, `17` commands, search, navigation, analysis, agent, conversation, voice & memory round-trips, and SQLite v6 persistence.
 

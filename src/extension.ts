@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
 import { InvestigationCoordinator } from "./agent/investigationCoordinator.js";
-import { CodebaseAnalyzer } from "./analysis/codebaseAnalyzer.js";
+import { CodebaseAnalyzer, EvidenceValidator } from "./analysis/index.js";
 import {
   DEFAULT_LLM_SETTINGS,
   DEFAULT_MEMORY_SETTINGS,
@@ -219,6 +219,11 @@ export function activate(context: vscode.ExtensionContext): void {
     getRoots: getVscodeWorkspaceRoots,
     logger,
   });
+  const evidenceValidator = new EvidenceValidator({
+    getRepository: () => repository,
+    getRoots: getVscodeWorkspaceRoots,
+  });
+  let activeVerifiableAbort: AbortController | null = null;
 
   const getSelectedCodeSnapshot = async () => {
     const editor = vscode.window.activeTextEditor;
@@ -536,6 +541,52 @@ export function activate(context: vscode.ExtensionContext): void {
       changeImpact: (symbolName, relativePath) =>
         codebaseAnalyzer.analyzeChangeImpact(symbolName, relativePath),
       analyzeSelection: async () => codebaseAnalyzer.analyzeSelectedCode(await getSelectedCodeSnapshot()),
+      verifiableInvestigate: async ({ query, answerId }, onProgress) => {
+        activeVerifiableAbort?.abort();
+        const ctrl = new AbortController();
+        activeVerifiableAbort = ctrl;
+        const effectiveId = answerId ?? `ans_${Date.now()}`;
+        const fastEngine = investigationCoordinator.getFastEngine();
+
+        const fastResult = await fastEngine.investigate(query, {
+          signal: ctrl.signal,
+          onProgress: (ev) => {
+            if (ctrl.signal.aborted) return;
+            if (ev.stage === "initial_matches" && ev.initialLocations.length > 0) {
+              onProgress({
+                answerId: effectiveId,
+                query,
+                intent: "initial_matches",
+                stage: "initial_matches",
+                evidence: [],
+                flowNodes: [],
+                claims: [],
+                sections: {
+                  directAnswer: `Found ${ev.initialLocations.length} initial code location(s); validating lines and tracing flow...`,
+                  explanation: "",
+                  uncertainties: [],
+                  suggestedNext: null,
+                },
+                validationSummary: {
+                  verifiedCount: 0,
+                  inferredCount: 0,
+                  unverifiedCount: 0,
+                  staleCount: 0,
+                  totalClaims: 0,
+                  unsupportedClaims: 0,
+                },
+                durationMs: ev.elapsedMs,
+              });
+            }
+          },
+        });
+
+        return evidenceValidator.buildVerifiableAnswer({
+          answerId: effectiveId,
+          result: fastResult,
+        });
+      },
+      revalidateEvidence: (evidence) => evidenceValidator.validateAllEvidence(evidence),
     },
     logger,
   });

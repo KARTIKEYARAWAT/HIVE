@@ -33,3 +33,11 @@ export {
   type ProgressiveInvestigationEvent,
   type StructuredTraceHop,
 } from "./fastInvestigationEngine.js";
+export {
+  EvidenceValidator,
+  inferLanguageFromPath,
+  mapCertaintyTierToStatus,
+  normalizeRootComparisonKey,
+  type EvidenceValidationDeps,
+  type RawClaimInput,
+} from "./evidenceValidation.js";

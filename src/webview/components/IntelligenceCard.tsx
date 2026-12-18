@@ -6,7 +6,9 @@ import type {
   FeatureTraceResult,
   NavigationSourceReference,
   SelectedCodeAnalysisResult,
+  VerifiableAnswerPayload,
 } from "../../contracts/messages.js";
+import { VerifiableAnswerView } from "./VerifiableAnswerView.js";
 
 export interface IntelligenceCardProps {
   readonly traceResult: FeatureTraceResult | null;
@@ -14,15 +16,18 @@ export interface IntelligenceCardProps {
   readonly dependencyGraphResult: DependencyGraphResult | null;
   readonly changeImpactResult: ChangeImpactResult | null;
   readonly selectionResult: SelectedCodeAnalysisResult | null;
+  readonly verifiableAnswer?: VerifiableAnswerPayload | null;
   readonly onTraceFeature: (query: string) => void;
   readonly onCallHierarchy: (symbolName: string, relativePath?: string) => void;
   readonly onDependencyGraph: (relativePath: string) => void;
   readonly onChangeImpact: (symbolName: string, relativePath?: string) => void;
   readonly onAnalyzeSelection: () => void;
+  readonly onVerifiableInvestigate?: (query: string) => void;
+  readonly onRevalidateEvidence?: (answer: VerifiableAnswerPayload) => void;
   readonly onNavigate: (reference: NavigationSourceReference) => void;
 }
 
-type ActiveAnalysisView = "trace" | "hierarchy" | "impact" | "graph" | "selection";
+type ActiveAnalysisView = "trace" | "hierarchy" | "impact" | "graph" | "selection" | "verifiable";
 
 export function IntelligenceCard({
   traceResult,
@@ -30,11 +35,14 @@ export function IntelligenceCard({
   dependencyGraphResult,
   changeImpactResult,
   selectionResult,
+  verifiableAnswer = null,
   onTraceFeature,
   onCallHierarchy,
   onDependencyGraph,
   onChangeImpact,
   onAnalyzeSelection,
+  onVerifiableInvestigate,
+  onRevalidateEvidence,
   onNavigate,
 }: IntelligenceCardProps): JSX.Element {
   const [symbolOrQuery, setSymbolOrQuery] = useState("");
@@ -142,8 +150,31 @@ export function IntelligenceCard({
           >
             Analyze Selection
           </button>
+          {onVerifiableInvestigate && (
+            <button
+              type="button"
+              disabled={!trimmedQuery}
+              onClick={() => {
+                setActiveView("verifiable");
+                onVerifiableInvestigate(trimmedQuery);
+              }}
+              className="rounded border border-hive-accent px-2 py-1 text-[11px] text-hive-accent hover:bg-hive-accent hover:text-white disabled:opacity-50"
+            >
+              Verifiable Answer
+            </button>
+          )}
         </div>
       </div>
+
+      {activeView === "verifiable" && verifiableAnswer && (
+        <div className="mt-2 border-t border-hive-border pt-2">
+          <VerifiableAnswerView
+            answer={verifiableAnswer}
+            onNavigate={onNavigate}
+            {...(onRevalidateEvidence ? { onRevalidate: onRevalidateEvidence } : {})}
+          />
+        </div>
+      )}
 
       {activeView === "trace" && traceResult && (
         <div className="mt-2 space-y-1.5 border-t border-hive-border pt-2 text-xs">

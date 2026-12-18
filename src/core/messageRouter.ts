@@ -23,6 +23,8 @@ import {
   type RetrievalSearchResponse,
   type ScanState,
   type SelectedCodeAnalysisResult,
+  type VerifiableAnswerPayload,
+  type VerifiedEvidenceRecord,
   type VoiceAudioDevice,
   type VoiceCaptureBackend,
   type VoiceRuntimeCapabilities,
@@ -161,6 +163,13 @@ export interface AnalysisBridgeActions {
   dependencyGraph(relativePath: string, maxDepth?: number): DependencyGraphResult;
   changeImpact(symbolName: string, relativePath?: string): ChangeImpactResult;
   analyzeSelection(): Promise<SelectedCodeAnalysisResult>;
+  verifiableInvestigate?(
+    options: { readonly query: string; readonly answerId?: string },
+    onProgress: (payload: VerifiableAnswerPayload) => void
+  ): Promise<VerifiableAnswerPayload>;
+  revalidateEvidence?(
+    evidence: readonly VerifiedEvidenceRecord[]
+  ): Promise<readonly VerifiedEvidenceRecord[]>;
 }
 
 export interface ScanProgressNotification {
@@ -878,6 +887,44 @@ export class MessageRouter {
           protocolVersion: PROTOCOL_VERSION,
           type: "analysis:selectionResult",
           payload: sel,
+        });
+        return;
+      }
+
+      case "analysis:verifiableInvestigate": {
+        if (this.analysisActions?.verifiableInvestigate === undefined) {
+          return;
+        }
+        const finalPayload = await this.analysisActions.verifiableInvestigate(
+          message.payload,
+          (partial) => {
+            void this.safePost(transport, {
+              protocolVersion: PROTOCOL_VERSION,
+              type: "analysis:verifiableResult",
+              payload: partial,
+            });
+          }
+        );
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:verifiableResult",
+          payload: finalPayload,
+        });
+        return;
+      }
+
+      case "analysis:revalidateEvidence": {
+        if (this.analysisActions?.revalidateEvidence === undefined) {
+          return;
+        }
+        const validated = await this.analysisActions.revalidateEvidence(message.payload.evidence);
+        await this.safePost(transport, {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "analysis:evidenceValidated",
+          payload: {
+            answerId: message.payload.answerId,
+            evidence: validated,
+          },
         });
         return;
       }
