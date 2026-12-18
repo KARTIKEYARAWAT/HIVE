@@ -292,3 +292,268 @@ function clamp01(value: number, fallback: number): number {
   }
   return Math.min(1, Math.max(0.05, value));
 }
+
+/**
+ * Lightweight pure-TypeScript DSP conditioner providing DC/hum high-pass filtering,
+ * stationary noise-floor suppression, and bounded RMS automatic gain control (AGC)
+ * for raw OS host microphone capture streams (e.g. WinMM/ALSA).
+ */
+export class AudioInputConditioner {
+  private prevX = 0;
+  private prevY = 0;
+  private noiseFloor = 0.005;
+  private currentGain = 1.0;
+
+  reset(): void {
+    this.prevX = 0;
+    this.prevY = 0;
+    this.noiseFloor = 0.005;
+    this.currentGain = 1.0;
+  }
+
+  process(samples: Float32Array): Float32Array {
+    if (samples.length === 0) {
+      return samples;
+    }
+    const filtered = new Float32Array(samples.length);
+    let prevX = this.prevX;
+    let prevY = this.prevY;
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i] ?? 0;
+      const y = x - prevX + 0.969 * prevY;
+      prevX = x;
+      prevY = y;
+      filtered[i] = y;
+    }
+    this.prevX = prevX;
+    this.prevY = prevY;
+
+    const frameRms = computeRms(filtered);
+    if (frameRms < this.noiseFloor * 1.8 || frameRms < 0.015) {
+      this.noiseFloor = Math.max(0.002, Math.min(0.025, this.noiseFloor * 0.9 + frameRms * 0.1));
+    }
+
+    // Softly attenuate stationary low-level hiss below 1.25x noise floor without hard-chopping words.
+    const suppressionScale = frameRms < this.noiseFloor * 1.25 ? 0.35 : 1.0;
+
+    // Gentle AGC toward 0.14 RMS target, capped at [1.0x .. 3.0x] to avoid amplifying silence noise.
+    const desiredGain =
+      frameRms > Math.max(0.018, this.noiseFloor * 2.2)
+        ? Math.min(3.0, Math.max(1.0, 0.14 / Math.max(0.02, frameRms)))
+        : 1.0;
+    this.currentGain = this.currentGain * 0.8 + desiredGain * 0.2;
+
+    const totalScale = suppressionScale * this.currentGain;
+    for (let i = 0; i < filtered.length; i++) {
+      const scaled = (filtered[i] ?? 0) * totalScale;
+      filtered[i] = Math.abs(scaled) > 0.92 ? Math.tanh(scaled) : scaled;
+    }
+    return filtered;
+  }
+}
+
+/**
+ * Detects sustained presenter speech above loudspeaker bleed thresholds so
+ * active TTS responses can be interrupted hands-free without false echo triggers.
+ */
+export class BargeInDetector {
+  private sustainedSpeechMs = 0;
+  private readonly minSustainedMs: number;
+  private readonly baseThreshold: number;
+
+  constructor(options?: { readonly minSustainedMs?: number; readonly baseThreshold?: number }) {
+    this.minSustainedMs = Math.max(120, Math.round(options?.minSustainedMs ?? 240));
+    this.baseThreshold = Math.max(0.03, options?.baseThreshold ?? 0.065);
+  }
+
+  reset(): void {
+    this.sustainedSpeechMs = 0;
+  }
+
+  analyzeFrame(
+    samples: Float32Array,
+    frameDurationMs: number,
+    speakerPlaybackRmsHint = 0.04
+  ): { readonly shouldInterrupt: boolean; readonly rms: number } {
+    const rms = computeRms(samples);
+    const adaptiveThreshold = Math.max(this.baseThreshold, speakerPlaybackRmsHint * 1.35);
+    const duration = Math.max(1, frameDurationMs);
+    if (rms >= adaptiveThreshold) {
+      this.sustainedSpeechMs += duration;
+    } else {
+      this.sustainedSpeechMs = Math.max(0, this.sustainedSpeechMs - duration * 0.75);
+    }
+    return {
+      shouldInterrupt: this.sustainedSpeechMs >= this.minSustainedMs,
+      rms,
+    };
+  }
+}
+
+function tokenizeNormalizedWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length > 0);
+}
+
+/**
+ * Returns true when an STT transcript strongly matches a spoken HIVE response emitted
+ * within the active echo guard window, preventing self-echo loops into new commands.
+ */
+export function isLikelySelfEchoTranscript(
+  transcript: string,
+  recentUtterances: readonly { readonly text: string; readonly recordedAtMs: number }[],
+  nowMs = Date.now(),
+  maxAgeMs = 20_000
+): boolean {
+  const transcriptTokens = tokenizeNormalizedWords(transcript);
+  if (transcriptTokens.length === 0) {
+    return false;
+  }
+  const transcriptJoined = transcriptTokens.join(" ");
+
+  for (const utt of recentUtterances) {
+    if (nowMs - utt.recordedAtMs > maxAgeMs) {
+      continue;
+    }
+    const uttTokens = tokenizeNormalizedWords(utt.text);
+    if (uttTokens.length === 0) {
+      continue;
+    }
+    const uttJoined = uttTokens.join(" ");
+    if (transcriptJoined === uttJoined) {
+      return true;
+    }
+    if (transcriptTokens.length >= 2 && uttJoined.includes(transcriptJoined)) {
+      return true;
+    }
+    if (transcriptTokens.length >= 2) {
+      const uttSet = new Set(uttTokens);
+      let hits = 0;
+      for (const tok of transcriptTokens) {
+        if (uttSet.has(tok)) {
+          hits += 1;
+        }
+      }
+      const containment = hits / transcriptTokens.length;
+      if (containment >= 0.75) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Estimates WAV playback duration in milliseconds from a RIFF/WAVE PCM header.
+ */
+export function estimateWavDurationMs(wavBytes: Uint8Array): number {
+  const parsed = parseRiffWavPcm(wavBytes);
+  if (parsed === null || parsed.byteRate <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.round((parsed.dataSize / parsed.byteRate) * 1000));
+}
+
+/**
+ * Slices a RIFF/WAVE PCM byte buffer from an elapsed millisecond offset for seamless
+ * mid-speech host output device switching without re-synthesizing speech.
+ */
+export function sliceWavFromElapsedMs(wavBytes: Uint8Array, elapsedMs: number): Uint8Array | null {
+  const parsed = parseRiffWavPcm(wavBytes);
+  if (parsed === null) {
+    return null;
+  }
+  const safeElapsedMs = Math.max(0, elapsedMs);
+  const rawByteOffset = Math.floor((parsed.byteRate * safeElapsedMs) / 1000);
+  const alignedOffset = rawByteOffset - (rawByteOffset % parsed.blockAlign);
+  if (alignedOffset >= parsed.dataSize) {
+    return null;
+  }
+  const remainingSize = parsed.dataSize - alignedOffset;
+  if (remainingSize <= parsed.blockAlign) {
+    return null;
+  }
+  const out = new Uint8Array(44 + remainingSize);
+  const view = new DataView(out.buffer);
+  const writeAscii = (offset: number, text: string): void => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + remainingSize, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, parsed.channels, true);
+  view.setUint32(24, parsed.sampleRate, true);
+  view.setUint32(28, parsed.byteRate, true);
+  view.setUint16(32, parsed.blockAlign, true);
+  view.setUint16(34, parsed.bitsPerSample, true);
+  writeAscii(36, "data");
+  view.setUint32(40, remainingSize, true);
+  out.set(wavBytes.subarray(parsed.dataOffset + alignedOffset, parsed.dataOffset + parsed.dataSize), 44);
+  return out;
+}
+
+interface ParsedRiffWavPcm {
+  readonly channels: number;
+  readonly sampleRate: number;
+  readonly byteRate: number;
+  readonly blockAlign: number;
+  readonly bitsPerSample: number;
+  readonly dataOffset: number;
+  readonly dataSize: number;
+}
+
+function parseRiffWavPcm(wavBytes: Uint8Array): ParsedRiffWavPcm | null {
+  if (wavBytes.byteLength < 44) {
+    return null;
+  }
+  const ascii = (start: number, len: number): string =>
+    String.fromCharCode(...wavBytes.subarray(start, start + len));
+  if (ascii(0, 4) !== "RIFF" || ascii(8, 4) !== "WAVE") {
+    return null;
+  }
+  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+  let offset = 12;
+  let channels = 0;
+  let sampleRate = 0;
+  let byteRate = 0;
+  let blockAlign = 0;
+  let bitsPerSample = 0;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  while (offset + 8 <= wavBytes.byteLength) {
+    const chunkId = ascii(offset, 4);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadOffset = offset + 8;
+    if (chunkId === "fmt " && chunkSize >= 16 && payloadOffset + 16 <= wavBytes.byteLength) {
+      const audioFormat = view.getUint16(payloadOffset, true);
+      if (audioFormat !== 1) {
+        return null;
+      }
+      channels = view.getUint16(payloadOffset + 2, true);
+      sampleRate = view.getUint32(payloadOffset + 4, true);
+      byteRate = view.getUint32(payloadOffset + 8, true);
+      blockAlign = view.getUint16(payloadOffset + 12, true);
+      bitsPerSample = view.getUint16(payloadOffset + 14, true);
+    } else if (chunkId === "data") {
+      dataOffset = payloadOffset;
+      dataSize = Math.min(chunkSize, Math.max(0, wavBytes.byteLength - payloadOffset));
+      break;
+    }
+    offset = payloadOffset + chunkSize + (chunkSize % 2);
+  }
+
+  if (channels <= 0 || sampleRate <= 0 || blockAlign <= 0 || dataOffset < 0) {
+    return null;
+  }
+  return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize };
+}

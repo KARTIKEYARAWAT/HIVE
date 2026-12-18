@@ -705,6 +705,39 @@ describe("WebviewAudioEngine & VoiceControls UI", () => {
       payload: { outputDeviceId: "spk-usb" },
     });
 
+    // Speaker test remains enabled even while microphone test is active for simultaneous verification.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            protocolVersion: PROTOCOL_VERSION,
+            type: "voice:state",
+            payload: makeVoiceState({
+              status: "idle",
+              micTestActive: true,
+              capabilities: {
+                mediaDevicesAvailable: true,
+                getUserMediaSupported: true,
+                webAudioSupported: true,
+                outputSelectionSupported: true,
+                deviceChangeEventsSupported: true,
+                micPermission: "granted",
+                audioProcessing: {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                },
+              },
+            }),
+          },
+        })
+      );
+    });
+    expect(screen.getByLabelText("Echo protection status").textContent).toContain("AEC/NS/AGC active");
+    expect((screen.getByRole("button", { name: "Test speaker" }) as HTMLButtonElement).disabled).toBe(
+      false
+    );
+
     engine.dispose();
   });
 });

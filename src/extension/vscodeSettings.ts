@@ -46,6 +46,8 @@ export function readVscodeHiveSettings(): HiveSettings {
       vadSilenceMs: config.get<unknown>("voice.vadSilenceMs"),
       confirmBeforeSend: config.get<unknown>("voice.confirmBeforeSend"),
       autoSpeakResponses: config.get<unknown>("voice.autoSpeakResponses"),
+      echoCancellation: config.get<unknown>("voice.echoCancellation"),
+      bargeInDuringSpeech: config.get<unknown>("voice.bargeInDuringSpeech"),
       inputDeviceId: config.get<unknown>("voice.inputDeviceId"),
       outputDeviceId: config.get<unknown>("voice.outputDeviceId"),
       maxRecordingMs: config.get<unknown>("voice.maxRecordingMs"),

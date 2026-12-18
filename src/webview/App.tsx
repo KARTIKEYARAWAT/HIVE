@@ -53,6 +53,7 @@ export function App(): JSX.Element {
   const audioEngineRef = useRef<WebviewAudioEngine | null>(null);
   const settingsRef = useRef<HiveSettings | null>(null);
   const voiceStateRef = useRef<VoiceSessionState | null>(null);
+  const bargeInMonitorActiveRef = useRef(false);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const supersededAgentRunsRef = useRef<Set<string>>(new Set());
   const [isSearching, setIsSearching] = useState(false);
@@ -156,7 +157,11 @@ export function App(): JSX.Element {
           const prevVoice = voiceStateRef.current;
           setVoiceState(data.payload);
           voiceStateRef.current = data.payload;
-          if (data.payload.status !== "listening" && !data.payload.micTestActive) {
+          if (
+            data.payload.status !== "listening" &&
+            !data.payload.micTestActive &&
+            !bargeInMonitorActiveRef.current
+          ) {
             audioEngine.stopCapture();
           }
           if (
@@ -180,6 +185,10 @@ export function App(): JSX.Element {
             wavBase64: data.payload.audioBase64,
             outputDeviceId: data.payload.outputDeviceId,
             onEnded: () => {
+              if (bargeInMonitorActiveRef.current) {
+                bargeInMonitorActiveRef.current = false;
+                audioEngine.stopCapture();
+              }
               sendToExtension({
                 protocolVersion: PROTOCOL_VERSION,
                 type: "voice:reportPlaybackStatus",
@@ -188,6 +197,10 @@ export function App(): JSX.Element {
               sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
             },
             onError: (errMsg) => {
+              if (bargeInMonitorActiveRef.current) {
+                bargeInMonitorActiveRef.current = false;
+                audioEngine.stopCapture();
+              }
               setVoiceLocalError(errMsg);
               sendToExtension({
                 protocolVersion: PROTOCOL_VERSION,
@@ -205,9 +218,59 @@ export function App(): JSX.Element {
               });
             },
           });
+          if (
+            !data.payload.utteranceId.startsWith("spk-test-") &&
+            settingsRef.current?.voice?.bargeInDuringSpeech !== false &&
+            voiceStateRef.current?.capabilities?.getUserMediaSupported &&
+            !audioEngine.isCapturing()
+          ) {
+            const voiceCfg = settingsRef.current?.voice;
+            const selectedInput =
+              voiceStateRef.current?.selectedInputDeviceId ?? voiceCfg?.inputDeviceId ?? "default";
+            if (!isExplicitHostDeviceId(selectedInput, voiceStateRef.current?.inputDevices ?? [])) {
+              bargeInMonitorActiveRef.current = true;
+              void audioEngine
+                .startWebAudioCapture(
+                  {
+                    inputDeviceId: selectedInput,
+                    vadEnabled: false,
+                    vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
+                    vadSilenceMs: voiceCfg?.vadSilenceMs ?? 1200,
+                    echoCancellation: voiceCfg?.echoCancellation ?? true,
+                    monitorOnly: true,
+                  },
+                  {
+                    onPcm16kBase64: () => undefined,
+                    onLevel: () => undefined,
+                    onVadSpeechEnd: () => undefined,
+                    onBargeInSpeech: () => {
+                      bargeInMonitorActiveRef.current = false;
+                      audioEngine.stopCapture();
+                      audioEngine.stopPlayback();
+                      sendToExtension({ protocolVersion: PROTOCOL_VERSION, type: "voice:stopSpeaking" });
+                      sendToExtension({
+                        protocolVersion: PROTOCOL_VERSION,
+                        type: "voice:startCapture",
+                        payload: { backend: "webview", inputDeviceId: selectedInput },
+                      });
+                    },
+                    onError: () => {
+                      bargeInMonitorActiveRef.current = false;
+                    },
+                  }
+                )
+                .catch(() => {
+                  bargeInMonitorActiveRef.current = false;
+                });
+            }
+          }
           return;
 
         case "voice:stopAudio":
+          if (bargeInMonitorActiveRef.current) {
+            bargeInMonitorActiveRef.current = false;
+            audioEngine.stopCapture();
+          }
           audioEngine.stopPlayback();
           return;
 
@@ -477,6 +540,7 @@ export function App(): JSX.Element {
               vadEnabled: !currentState.micTestActive && (voiceCfg?.vadEnabled ?? true),
               vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
               vadSilenceMs: voiceCfg?.vadSilenceMs ?? 1200,
+              echoCancellation: voiceCfg?.echoCancellation ?? true,
             },
             {
               onPcm16kBase64: (pcm16Base64, sampleRate) => {
@@ -563,6 +627,7 @@ export function App(): JSX.Element {
           vadEnabled: voiceCfg?.vadEnabled ?? true,
           vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
           vadSilenceMs: voiceCfg?.vadSilenceMs ?? 1200,
+          echoCancellation: voiceCfg?.echoCancellation ?? true,
         },
         {
           onPcm16kBase64: (pcm16Base64, sampleRate) => {
@@ -670,7 +735,6 @@ export function App(): JSX.Element {
     setVoiceLocalError(null);
     setVoiceFallbackNotice(null);
     const engine = audioEngineRef.current;
-    engine?.stopPlayback();
     const voiceCfg = settingsRef.current?.voice;
     const capturePref = voiceCfg?.captureBackend ?? "auto";
     const latestVoiceState = voiceStateRef.current;
@@ -700,6 +764,7 @@ export function App(): JSX.Element {
           vadEnabled: false,
           vadSensitivity: voiceCfg?.vadSensitivity ?? 0.45,
           vadSilenceMs: 1200,
+          echoCancellation: voiceCfg?.echoCancellation ?? true,
         },
         {
           onPcm16kBase64: (pcm16Base64, sampleRate) => {

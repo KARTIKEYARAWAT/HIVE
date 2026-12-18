@@ -45,11 +45,11 @@
       - Moonshine Kokoro (`kokoro_af_heart`, `~108.9 MB` w/ MIT G2P) CPU WASM load: `2227 ms`; synthesis: `4395 ms` (`1.3s` `"Got it."`), `13245 ms` cold (`3.73s` audio), `12678 ms` warm (`3.83s` audio) — exceeds `<2s` on CPU WASM.
       - Windows built-in SAPI (`System.Speech`) offline WAV TTS: `503 ms` cold in-process / `20 ms` warm in-process (`1627 ms` total incl. one-shot PowerShell spawn) — meets `<2s` first-response target locally with `0` extra downloads.
   - **Stage 2 & 3 Implementation**:
-    - Pure `src/voice/audioProcessing.ts` (`PcmRollingBuffer` 400 ms pre-roll, linear 16 kHz resampler, `VoiceActivityDetector` RMS + adaptive noise floor, RIFF WAVE PCM16 encoder).
+    - Pure `src/voice/audioProcessing.ts` (`PcmRollingBuffer` 400 ms pre-roll, linear 16 kHz resampler, `VoiceActivityDetector` RMS + adaptive noise floor, `AudioInputConditioner` DC/hum high-pass + noise-floor suppression + RMS AGC, `BargeInDetector`, `isLikelySelfEchoTranscript`, RIFF WAVE PCM16 encoder, `sliceWavFromElapsedMs`, `generateTestToneWav`).
     - `MoonshineEngine` (`src/voice/moonshineEngine.ts`) with persistent disk cache (`globalStorageUri/voice-models/`), file size validation, download progress, and `AbortSignal` cancellation.
     - `LocalTtsSynthesizer` (`src/voice/ttsSynthesizer.ts`) with Markdown/code-fence stripping (`sanitizeTextForSpeech`), `os` fast offline WAV synthesis (`win32` `System.Speech`, `darwin` `/usr/bin/say`, `linux` `pico2wave`/`espeak-ng`/`espeak`) plus optional `moonshine_kokoro` WASM neural synthesis.
-    - `HostAudioCaptureService` (`src/voice/hostAudioCapture.ts`) + `WebviewAudioEngine` (`src/webview/voice/webAudioEngine.ts`) providing Web Audio `getUserMedia` (AEC/NS/AGC + VAD + `setSinkId` output selection + `visibilitychange` backgrounding) with seamless `auto` host fallback (`winmm.dll` P/Invoke on Windows; `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` on macOS/Linux).
-    - `VoiceManager` + `VoiceControls` (`src/webview/components/VoiceControls.tsx`) integrated into `ConversationCard` and unified `ConversationManager` (`modality: "voice"`), with push-to-talk, live partials, editable transcript confirmation, per-message `Speak` replay, instant Stop / barge-in interruption, and 14 `hive.voice.*` settings.
+    - `HostAudioCaptureService` (`src/voice/hostAudioCapture.ts`) + `WebviewAudioEngine` (`src/webview/voice/webAudioEngine.ts`) providing Web Audio `getUserMedia` (AEC/NS/AGC + `getSupportedConstraints` / `getSettings` capability detection, VAD, `setSinkId` output selection, `devicechange` hot-plug refresh, `MediaStreamTrack` disconnect detection, `visibilitychange` backgrounding) with independent simultaneous OS host input + output fallback (`winmm.dll` `waveInOpen` + `waveOutOpen` on Windows, `paplay` on Linux, `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux) and conservative directional label mapping (`src/voice/deviceMapping.ts`).
+    - `VoiceManager` + `VoiceControls` (`src/webview/components/VoiceControls.tsx`) integrated into `ConversationCard` and unified `ConversationManager` (`modality: "voice"`), with push-to-talk, live partials, editable transcript confirmation, per-message `Speak` replay, separate simultaneous Mic/Speaker testing, mid-speech output device switching, presenter barge-in interruption, self-echo rejection, disconnect recovery, and 16 `hive.voice.*` settings.
 
 ## Existing Architecture
 ```text
@@ -162,8 +162,8 @@ Measured after Phase 08 (`OracleMaxP@5 = 0.355`, `r24` negative query updated fr
 - `npm ci`: Clean install of dependencies.
 - `npm run lint`: Run ESLint across the repository.
 - `npm run typecheck`: Run strict TypeScript type-checking (`tsc --noEmit`).
-- `npm test`: Run Vitest suite (`33` test files, `131` tests).
-- `npm run build`: Build production extension bundle (`826.9 KB`), Webview bundle (`267.2 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
+- `npm test`: Run Vitest suite (`33` test files, `136` tests).
+- `npm run build`: Build production extension bundle (`858.5 KB`), Webview bundle (`281.6 KB`), ADK sidecar (`4.1 MB`), Tailwind CSS, and copy WASM + Moonshine voice WASM + Ripgrep binaries into `dist/`.
 - `npm run verify:bundle`: Verify compiled `dist/extension.js`, `dist/adk-sidecar.mjs`, `dist/voice/moonshine-wasm/*`, WASM assets, `rg` binary, 13 commands, search, navigation, agent, conversation & voice round-trips, and SQLite persistence.
 
 ## Known Issues & Limitations
@@ -171,7 +171,7 @@ Measured after Phase 08 (`OracleMaxP@5 = 0.355`, `r24` negative query updated fr
 - `@vscode/ripgrep` optionalDependencies install only the host OS/CPU binary; Windows ARM64 and Linux ARM64 remain unverified.
 - `node-sqlite3-wasm` operates in `delete` journal mode rather than `WAL` because its Node VFS lacks `-shm` mmap support.
 - `retrievePreviousInvestigation` still returns `{ available: false }` until Phase 09+ cross-session investigation recall connects structured trace lookup to the shared SQLite persistence layer.
-- Live Electron Desktop VS Code (`F5`) UI & hardware audio walkthrough across Search/Navigation/AgentCard/ConversationCard/VoiceControls remains manual and pending before production sign-off.
+- Live Electron Desktop VS Code (`F5`, tested against installed `1.150.0` target) UI & physical external USB/Bluetooth multi-device hardware walkthrough across Search/Navigation/AgentCard/ConversationCard/VoiceControls remains manual and pending before production sign-off; on the Windows `win32/x64` host, `HostAudioCaptureService` live WinMM duplex execution verified built-in `host:0` + `host-out:0` simultaneous capture/playback (`9` PCM chunks) and mid-stream interruption (`222 ms`), while external USB/Bluetooth multi-device pairs remain mocked until tested on physical peripherals.
 - Local Ollama accuracy depends on the active local model tag (`qwen2.5-coder:3b` sometimes outputs schema-wrapped or NDJSON tool calls, mitigated by `tryExtractTextToolCalls` and budget termination).
 - Phase 08 Voice constraints: VS Code Webviews enforce Chromium `Permissions-Policy: microphone=()` and lack `crossOriginIsolated`, so `auto` mode uses host microphone fallback (`winmm.dll` on Windows; `rec`/`ffmpeg`/`parec`/`pw-record`/`arecord` CLI on macOS/Linux); Moonshine `0.1.6` bundled Piper WASM fails memory loading (`/en_us/piper-voices` directory check); CPU WASM Kokoro takes ~4.4–13.2s so `os` WAV synthesis (~503ms cold / ~20ms warm on Windows `System.Speech`) is the default `<2s` engine.
 

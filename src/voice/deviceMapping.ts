@@ -140,3 +140,143 @@ export function resolveHostInputDevice(options: {
         : "Selected Webview microphone is unavailable in host capture; using System Default Microphone instead.",
   };
 }
+
+export type OutputRoutingTarget =
+  | {
+      readonly transport: "webview";
+      readonly deviceId: string;
+      readonly resolvedLabel: string | null;
+      readonly fallbackNotice: string | null;
+    }
+  | {
+      readonly transport: "host";
+      readonly deviceId: string;
+      readonly resolvedLabel: string | null;
+      readonly fallbackNotice: string | null;
+    };
+
+export function isExplicitHostOutputDeviceId(
+  deviceId: string,
+  knownDevices: readonly VoiceAudioDevice[]
+): boolean {
+  const trimmed = deviceId.trim();
+  if (trimmed === "" || trimmed === "default") {
+    return false;
+  }
+  if (trimmed.startsWith("host-out:")) {
+    return true;
+  }
+  return knownDevices.some(
+    (device) =>
+      device.kind === "audiooutput" && device.backend === "host" && device.id === trimmed
+  );
+}
+
+/**
+ * Resolves a requested speaker/output device ID across Webview `setSinkId` and
+ * OS host audio output transports without silently misrouting to another endpoint.
+ */
+export function resolveOutputDevice(options: {
+  readonly requestedDeviceId: string;
+  readonly knownDevices: readonly VoiceAudioDevice[];
+  readonly webviewSetSinkIdSupported: boolean;
+  readonly hostPlaybackSupported: boolean;
+}): OutputRoutingTarget {
+  const requested = options.requestedDeviceId.trim();
+  if (requested === "" || requested === "default") {
+    return {
+      transport: "webview",
+      deviceId: "default",
+      resolvedLabel: "System Default Output",
+      fallbackNotice: null,
+    };
+  }
+
+  const webviewOutputs = options.knownDevices.filter(
+    (d) => d.kind === "audiooutput" && d.backend === "webview"
+  );
+  const hostOutputs = options.knownDevices.filter(
+    (d) => d.kind === "audiooutput" && d.backend === "host"
+  );
+
+  if (isExplicitHostOutputDeviceId(requested, options.knownDevices)) {
+    const hostDev = hostOutputs.find((d) => d.id === requested);
+    const hostNorm = hostDev ? normalizeAudioDeviceLabel(hostDev.label) : "";
+
+    // If the runtime allows Webview setSinkId and exposes a 1-to-1 matching label,
+    // use Webview <audio>.setSinkId() for zero-drop mid-speech switching.
+    if (options.webviewSetSinkIdSupported && hostNorm !== "") {
+      const exactWv = webviewOutputs.filter(
+        (wv) => normalizeAudioDeviceLabel(wv.label) === hostNorm
+      );
+      if (exactWv.length === 1 && exactWv[0] !== undefined) {
+        return {
+          transport: "webview",
+          deviceId: exactWv[0].id,
+          resolvedLabel: exactWv[0].label,
+          fallbackNotice: null,
+        };
+      }
+      const prefixWv = webviewOutputs.filter((wv) => {
+        const wvNorm = normalizeAudioDeviceLabel(wv.label);
+        return wvNorm.length > hostNorm.length && hostNorm.length >= 20 && wvNorm.startsWith(hostNorm);
+      });
+      if (prefixWv.length === 1 && prefixWv[0] !== undefined) {
+        return {
+          transport: "webview",
+          deviceId: prefixWv[0].id,
+          resolvedLabel: prefixWv[0].label,
+          fallbackNotice: null,
+        };
+      }
+    }
+
+    if (options.hostPlaybackSupported) {
+      return {
+        transport: "host",
+        deviceId: requested,
+        resolvedLabel: hostDev?.label ?? requested,
+        fallbackNotice: null,
+      };
+    }
+
+    return {
+      transport: "webview",
+      deviceId: "default",
+      resolvedLabel: "System Default Output",
+      fallbackNotice: `Host-enumerated output "${hostDev?.label ?? requested}" requires OS default Webview routing in this runtime; using System Default Output.`,
+    };
+  }
+
+  const webviewDev = webviewOutputs.find((d) => d.id === requested);
+  if (options.webviewSetSinkIdSupported || webviewDev === undefined) {
+    return {
+      transport: "webview",
+      deviceId: requested,
+      resolvedLabel: webviewDev?.label ?? null,
+      fallbackNotice: null,
+    };
+  }
+
+  if (options.hostPlaybackSupported && hostOutputs.length > 0) {
+    const wvNorm = normalizeAudioDeviceLabel(webviewDev.label);
+    const exactHost = hostOutputs.filter(
+      (h) => normalizeAudioDeviceLabel(h.label) === wvNorm
+    );
+    if (exactHost.length === 1 && exactHost[0] !== undefined) {
+      return {
+        transport: "host",
+        deviceId: exactHost[0].id,
+        resolvedLabel: exactHost[0].label,
+        fallbackNotice: null,
+      };
+    }
+  }
+
+  return {
+    transport: "webview",
+    deviceId: "default",
+    resolvedLabel: "System Default Output",
+    fallbackNotice: `Per-device Webview output switching is unavailable for "${webviewDev.label}"; using System Default Output.`,
+  };
+}

@@ -1,9 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { VoiceAudioDevice } from "../contracts/messages.js";
 import type { Logger } from "../logging/logger.js";
 import { int16PcmToFloat32 } from "./audioProcessing.js";
 
 export interface HostCaptureHandle {
+  stop(): Promise<void>;
+  kill(): void;
+}
+
+export interface HostPlaybackHandle {
+  readonly done: Promise<void>;
   stop(): Promise<void>;
   kill(): void;
 }
@@ -16,20 +25,30 @@ export interface HostCaptureStartOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface HostPlaybackStartOptions {
+  readonly deviceId: string;
+  readonly wavBytes: Uint8Array;
+  readonly signal?: AbortSignal;
+}
+
 export interface HostAudioCaptureAdapter {
   listInputDevices(): Promise<readonly VoiceAudioDevice[]>;
   listOutputDevices?(): Promise<readonly VoiceAudioDevice[]>;
   startCapture(options: HostCaptureStartOptions): Promise<HostCaptureHandle>;
+  startMonitor?(options: HostCaptureStartOptions): Promise<HostCaptureHandle>;
+  supportsDirectOutput?(): boolean;
+  playWav?(options: HostPlaybackStartOptions): Promise<HostPlaybackHandle>;
 }
 
 /**
- * OS-level fallback audio capture service used when VS Code Webview enforces
- * `Permissions-Policy: microphone=()` and blocks `navigator.mediaDevices.getUserMedia`.
+ * OS-level fallback audio capture & output routing service used when VS Code Webview enforces
+ * `Permissions-Policy: microphone=()` or hides audio device labels/routing.
  */
 export class HostAudioCaptureService implements HostAudioCaptureAdapter {
   private readonly logger: Logger;
   private readonly platform: NodeJS.Platform;
   private activeHandle: HostCaptureHandle | null = null;
+  private activePlaybackHandle: HostPlaybackHandle | null = null;
 
   constructor(options: { readonly logger: Logger; readonly platform?: NodeJS.Platform }) {
     this.logger = options.logger.child("voice:hostCapture");
@@ -103,8 +122,73 @@ export class HostAudioCaptureService implements HostAudioCaptureAdapter {
     };
   }
 
+  startMonitor(options: HostCaptureStartOptions): Promise<HostCaptureHandle> {
+    return this.startCapture(options);
+  }
+
+  supportsDirectOutput(): boolean {
+    return this.platform === "win32" || this.platform === "linux";
+  }
+
+  async playWav(options: HostPlaybackStartOptions): Promise<HostPlaybackHandle> {
+    if (options.signal?.aborted) {
+      throw new Error("Audio playback cancelled before starting.");
+    }
+    this.stopActivePlaybackImmediately();
+
+    const handle = await this.spawnPlatformPlayback(options);
+    this.activePlaybackHandle = handle;
+    void handle.done
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.activePlaybackHandle === handle) {
+          this.activePlaybackHandle = null;
+        }
+      });
+    return {
+      done: handle.done,
+      stop: async () => {
+        if (this.activePlaybackHandle === handle) {
+          this.activePlaybackHandle = null;
+        }
+        await handle.stop();
+      },
+      kill: () => {
+        if (this.activePlaybackHandle === handle) {
+          this.activePlaybackHandle = null;
+        }
+        handle.kill();
+      },
+    };
+  }
+
   dispose(): void {
     this.stopActiveImmediately();
+    this.stopActivePlaybackImmediately();
+  }
+
+  private stopActivePlaybackImmediately(): void {
+    if (this.activePlaybackHandle !== null) {
+      try {
+        this.activePlaybackHandle.kill();
+      } catch {
+        // ignore teardown errors
+      }
+      this.activePlaybackHandle = null;
+    }
+  }
+
+  private async spawnPlatformPlayback(options: HostPlaybackStartOptions): Promise<HostPlaybackHandle> {
+    switch (this.platform) {
+      case "win32":
+        return spawnWindowsWinMmPlayback(options);
+      case "linux":
+        return spawnLinuxPaplayPlayback(options);
+      default:
+        throw new Error(
+          `Direct OS output device routing is not supported on ${this.platform} when Webview setSinkId is unavailable.`
+        );
+    }
   }
 
   private stopActiveImmediately(): void {
@@ -185,7 +269,7 @@ export class HostAudioCaptureService implements HostAudioCaptureAdapter {
 }
 
 function parseNumericDeviceIndex(deviceId: string): number | undefined {
-  const match = /^(?:host:)?(\d+)$/.exec(deviceId.trim());
+  const match = /^(?:host(?:-out)?:)?(\d+)$/.exec(deviceId.trim());
   if (!match || match[1] === undefined) {
     return undefined;
   }
@@ -686,4 +770,199 @@ function runOneShotStdout(command: string, args: readonly string[]): Promise<str
       }
     });
   });
+}
+
+async function spawnWindowsWinMmPlayback(
+  options: HostPlaybackStartOptions
+): Promise<HostPlaybackHandle> {
+  const devIndex = parseNumericDeviceIndex(options.deviceId) ?? 0;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "hive-wav-"));
+  const wavPath = path.join(tempDir, "audio.wav");
+  await fs.writeFile(wavPath, options.wavBytes);
+
+  const wavPathB64 = Buffer.from(wavPath, "utf8").toString("base64");
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -TypeDefinition @\"",
+    "using System;",
+    "using System.IO;",
+    "using System.Runtime.InteropServices;",
+    "using System.Threading;",
+    "using System.Threading.Tasks;",
+    "public static class HiveWinMmPlay {",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  public struct WAVEFORMATEX {",
+    "    public ushort wFormatTag; public ushort nChannels; public uint nSamplesPerSec;",
+    "    public uint nAvgBytesPerSec; public ushort nBlockAlign; public ushort wBitsPerSample; public ushort cbSize;",
+    "  }",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  public struct WAVEHDR {",
+    "    public IntPtr lpData; public uint dwBufferLength; public uint dwBytesRecorded;",
+    "    public IntPtr dwUser; public uint dwFlags; public uint dwLoops; public IntPtr lpNext; public IntPtr reserved;",
+    "  }",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutOpen(out IntPtr phwo, uint uDeviceID, ref WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutPrepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutWrite(IntPtr hwo, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutUnprepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutReset(IntPtr hwo);",
+    "  [DllImport(\"winmm.dll\")] public static extern uint waveOutClose(IntPtr hwo);",
+    "  public static void Play(uint deviceIndex, string filePath) {",
+    "    byte[] raw = File.ReadAllBytes(filePath);",
+    "    if (raw.Length < 44) throw new InvalidOperationException(\"WAV payload too short.\");",
+    "    int offset = 12; ushort channels = 1; uint sampleRate = 22050; uint byteRate = 44100; ushort blockAlign = 2; ushort bits = 16; int dataOff = -1; int dataLen = 0;",
+    "    while (offset + 8 <= raw.Length) {",
+    "      string cid = System.Text.Encoding.ASCII.GetString(raw, offset, 4);",
+    "      int csize = BitConverter.ToInt32(raw, offset + 4);",
+    "      int p = offset + 8;",
+    "      if (cid == \"fmt \" && csize >= 16 && p + 16 <= raw.Length) {",
+    "        channels = BitConverter.ToUInt16(raw, p + 2);",
+    "        sampleRate = BitConverter.ToUInt32(raw, p + 4);",
+    "        byteRate = BitConverter.ToUInt32(raw, p + 8);",
+    "        blockAlign = BitConverter.ToUInt16(raw, p + 12);",
+    "        bits = BitConverter.ToUInt16(raw, p + 14);",
+    "      } else if (cid == \"data\") {",
+    "        dataOff = p; dataLen = Math.Min(csize, Math.Max(0, raw.Length - p)); break;",
+    "      }",
+    "      offset = p + csize + (csize % 2);",
+    "    }",
+    "    if (dataOff < 0 || dataLen <= 0) throw new InvalidOperationException(\"Invalid RIFF WAV data chunk.\");",
+    "    var fmt = new WAVEFORMATEX { wFormatTag = 1, nChannels = channels, nSamplesPerSec = sampleRate, nAvgBytesPerSec = byteRate, nBlockAlign = blockAlign, wBitsPerSample = bits, cbSize = 0 };",
+    "    IntPtr hwo = IntPtr.Zero;",
+    "    uint rc = waveOutOpen(out hwo, deviceIndex, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);",
+    "    if (rc != 0) throw new InvalidOperationException(\"waveOutOpen failed with code \" + rc);",
+    "    bool stopped = false;",
+    "    IntPtr pcmBuf = Marshal.AllocHGlobal(dataLen);",
+    "    int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));",
+    "    IntPtr hdrPtr = Marshal.AllocHGlobal(hdrSize);",
+    "    try {",
+    "      Marshal.Copy(raw, dataOff, pcmBuf, dataLen);",
+    "      var hdr = new WAVEHDR { lpData = pcmBuf, dwBufferLength = (uint)dataLen };",
+    "      Marshal.StructureToPtr(hdr, hdrPtr, false);",
+    "      waveOutPrepareHeader(hwo, hdrPtr, (uint)hdrSize);",
+    "      Task.Run(() => { try { Console.In.ReadLine(); } catch {} stopped = true; try { waveOutReset(hwo); } catch {} });",
+    "      uint wrc = waveOutWrite(hwo, hdrPtr, (uint)hdrSize);",
+    "      if (wrc != 0) throw new InvalidOperationException(\"waveOutWrite failed with code \" + wrc);",
+    "      while (!stopped) {",
+    "        var cur = Marshal.PtrToStructure<WAVEHDR>(hdrPtr);",
+    "        if ((cur.dwFlags & 1) != 0) break;",
+    "        Thread.Sleep(15);",
+    "      }",
+    "    } finally {",
+    "      stopped = true;",
+    "      waveOutReset(hwo);",
+    "      waveOutUnprepareHeader(hwo, hdrPtr, (uint)hdrSize);",
+    "      waveOutClose(hwo);",
+    "      Marshal.FreeHGlobal(hdrPtr);",
+    "      Marshal.FreeHGlobal(pcmBuf);",
+    "    }",
+    "  }",
+    "}",
+    "\"@",
+    `$wavPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${wavPathB64}'))`,
+    `[HiveWinMmPlay]::Play(${devIndex}, $wavPath)`,
+  ].join("\n");
+
+  const child = spawn(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(ps, "utf16le").toString("base64"),
+    ],
+    { stdio: ["pipe", "ignore", "pipe"], windowsHide: true }
+  );
+
+  return wrapPlaybackChild(child, options.signal, () => fs.rm(tempDir, { recursive: true, force: true }), true);
+}
+
+async function spawnLinuxPaplayPlayback(
+  options: HostPlaybackStartOptions
+): Promise<HostPlaybackHandle> {
+  const args =
+    isNamedPosixDevice(options.deviceId) ? [`--device=${options.deviceId}`, "-"] : ["-"];
+  const child = spawn("paplay", args, { stdio: ["pipe", "ignore", "pipe"] });
+  child.stdin?.write(options.wavBytes);
+  child.stdin?.end();
+  return wrapPlaybackChild(child, options.signal, async () => undefined, false);
+}
+
+function wrapPlaybackChild(
+  child: ChildProcess,
+  signal: AbortSignal | undefined,
+  cleanup: () => Promise<void>,
+  supportsStdinStop: boolean
+): HostPlaybackHandle {
+  let closed = false;
+  const stderrChunks: Buffer[] = [];
+  child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+  const kill = (): void => {
+    signal?.removeEventListener("abort", onAbort);
+    if (!closed) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const stop = (): Promise<void> => {
+    signal?.removeEventListener("abort", onAbort);
+    if (closed) {
+      return Promise.resolve();
+    }
+    return new Promise((resolveStop) => {
+      const timer = setTimeout(() => {
+        kill();
+        resolveStop();
+      }, 600);
+      child.once("close", () => {
+        clearTimeout(timer);
+        resolveStop();
+      });
+      if (supportsStdinStop && child.stdin && !child.stdin.destroyed) {
+        try {
+          child.stdin.write("STOP\n");
+          child.stdin.end();
+          return;
+        } catch {
+          // fallback to signal
+        }
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        kill();
+      }
+    });
+  };
+
+  const onAbort = (): void => {
+    void stop();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const done = new Promise<void>((resolve, reject) => {
+    child.once("error", (err) => {
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+      void cleanup().finally(() => reject(err));
+    });
+    child.once("close", (code) => {
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      void cleanup().finally(() => {
+        if (signal?.aborted || code === 0 || code === null) {
+          resolve();
+        } else {
+          reject(new Error(stderrText || `Host audio playback failed (exit code ${code}).`));
+        }
+      });
+    });
+  });
+
+  return { done, stop, kill };
 }

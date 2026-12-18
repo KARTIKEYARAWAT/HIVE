@@ -302,6 +302,16 @@
           "default": true,
           "description": "Automatically synthesize and play assistant answers for voice-initiated turns."
         },
+        "hive.voice.echoCancellation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable acoustic echo cancellation, noise suppression, AGC, and self-echo guarding where supported."
+        },
+        "hive.voice.bargeInDuringSpeech": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow the presenter to interrupt HIVE speech cleanly with sustained speech or controls."
+        },
         "hive.voice.inputDeviceId": {
           "type": "string",
           "default": "default",

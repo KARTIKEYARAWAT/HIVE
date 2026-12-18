@@ -328,7 +328,7 @@ export function VoiceControls({
             {onTestSpeaker && (
               <button
                 type="button"
-                disabled={isListening}
+                disabled={isTranscribing || isProcessing}
                 onClick={onTestSpeaker}
                 aria-label="Test speaker"
                 className="rounded border border-hive-border bg-hive-surface px-2 py-0.5 text-[10px] text-hive-fg hover:border-hive-accent disabled:opacity-50"
@@ -336,10 +336,18 @@ export function VoiceControls({
                 Test Speaker
               </button>
             )}
+            <span aria-label="Echo protection status" className="text-[10px] text-hive-muted">
+              {(voiceSettings?.echoCancellation ?? true)
+                ? voiceState?.capabilities?.audioProcessing?.echoCancellation
+                  ? "AEC/NS/AGC active"
+                  : "Host DSP + Echo Guard active"
+                : "Echo Guard off"}
+            </span>
             {voiceState?.capabilities !== undefined &&
-              !voiceState.capabilities.outputSelectionSupported && (
+              !voiceState.capabilities.outputSelectionSupported &&
+              !(voiceState.selectedOutputDeviceId ?? "").startsWith("host-out:") && (
                 <span className="text-[10px] text-hive-muted">
-                  Output sink switching unavailable in runtime; using OS default.
+                  Webview sink switching unavailable; select OS output or System Default.
                 </span>
               )}
           </div>

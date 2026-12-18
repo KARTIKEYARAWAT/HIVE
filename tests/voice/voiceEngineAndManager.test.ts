@@ -7,12 +7,18 @@ import { createLogger } from "../../src/logging/logger.js";
 import { ConversationManager } from "../../src/conversation/conversationManager.js";
 import { InMemoryConversationStore } from "../../src/storage/conversationStore.js";
 import {
+  AudioInputConditioner,
+  BargeInDetector,
   PcmRollingBuffer,
   VoiceActivityDetector,
+  computeRms,
   encodeWavMono16,
+  estimateWavDurationMs,
   float32ToInt16Pcm,
   int16PcmToFloat32,
+  isLikelySelfEchoTranscript,
   resamplePcmMono,
+  sliceWavFromElapsedMs,
 } from "../../src/voice/audioProcessing.js";
 import { MoonshineEngine } from "../../src/voice/moonshineEngine.js";
 import {
@@ -21,7 +27,7 @@ import {
   splitSpeechChunks,
 } from "../../src/voice/ttsSynthesizer.js";
 import { VoiceManager } from "../../src/voice/voiceManager.js";
-import { resolveHostInputDevice } from "../../src/voice/deviceMapping.js";
+import { resolveHostInputDevice, resolveOutputDevice } from "../../src/voice/deviceMapping.js";
 import { HostAudioCaptureService } from "../../src/voice/hostAudioCapture.js";
 import { HiveService } from "../../src/core/hiveService.js";
 import { MessageRouter } from "../../src/core/messageRouter.js";
@@ -902,6 +908,236 @@ describe("VoiceManager unified conversation, interruption, and error handling", 
     });
     expect(fallbackReported.selectedOutputDeviceId).toBe("default");
     expect(fallbackReported.speakerTestResult).toContain("System Default Output");
+
+    manager.dispose();
+  });
+
+  it("supports simultaneous independent host input/output, mid-speech output switching, echo guard, DSP conditioning, and presenter barge-in", async () => {
+    const conditioner = new AudioInputConditioner();
+    const quietSpeechWithDc = new Float32Array(1600);
+    for (let i = 0; i < quietSpeechWithDc.length; i++) {
+      quietSpeechWithDc[i] = 0.08 + 0.03 * Math.sin((2 * Math.PI * 220 * i) / 16000);
+    }
+    const conditioned = conditioner.process(quietSpeechWithDc);
+    expect(computeRms(conditioned)).toBeGreaterThan(0.02);
+
+    const bargeDetector = new BargeInDetector({ minSustainedMs: 200, baseThreshold: 0.06 });
+    expect(
+      bargeDetector.analyzeFrame(new Float32Array(1600).fill(0.03), 100, 0.04).shouldInterrupt
+    ).toBe(false);
+    expect(
+      bargeDetector.analyzeFrame(new Float32Array(1600).fill(0.22), 100, 0.04).shouldInterrupt
+    ).toBe(false);
+    expect(
+      bargeDetector.analyzeFrame(new Float32Array(1600).fill(0.22), 120, 0.04).shouldInterrupt
+    ).toBe(true);
+
+    expect(
+      isLikelySelfEchoTranscript(
+        "The checkout service validates payment tokens before creating orders",
+        [
+          {
+            text: "The checkout service validates payment tokens before creating orders.",
+            recordedAtMs: Date.now(),
+          },
+        ]
+      )
+    ).toBe(true);
+    expect(
+      isLikelySelfEchoTranscript("Open database migration file", [
+        {
+          text: "The checkout service validates payment tokens before creating orders.",
+          recordedAtMs: Date.now(),
+        },
+      ])
+    ).toBe(false);
+
+    const fullWav = encodeWavMono16(new Float32Array(16000).fill(0.05), 16000);
+    expect(estimateWavDurationMs(fullWav)).toBe(1000);
+    const slicedWav = sliceWavFromElapsedMs(fullWav, 500);
+    expect(slicedWav).not.toBeNull();
+    expect(estimateWavDurationMs(slicedWav!)).toBe(500);
+
+    expect(
+      resolveOutputDevice({
+        requestedDeviceId: "host-out:1",
+        knownDevices: [
+          { id: "host-out:0", label: "Built-in Laptop Speakers", kind: "audiooutput", backend: "host" },
+          { id: "host-out:1", label: "External USB Speakers", kind: "audiooutput", backend: "host" },
+        ],
+        webviewSetSinkIdSupported: false,
+        hostPlaybackSupported: true,
+      })
+    ).toMatchObject({ transport: "host", deviceId: "host-out:1" });
+
+    let monitorCb: ((samples: Float32Array) => void) | undefined;
+    let playbackResolve: (() => void) | undefined;
+    const hostPlayCalls: Array<{ deviceId: string; bytes: number }> = [];
+    const hostStopPlaySpy = vi.fn(async () => undefined);
+    const hostCaptureDevices: string[] = [];
+    let currentTranscript = "The checkout service validates payment tokens";
+    const sendConversationSpy = vi.fn(async () => ({
+      session: {
+        sessionId: "s-duplex",
+        title: "Duplex",
+        createdAt: "2026-12-19T00:00:00.000Z",
+        updatedAt: "2026-12-19T00:00:00.000Z",
+        workspaceName: "HIVE",
+        activeEditorContext: null,
+        pinnedFiles: [],
+        personality: { mode: "senior_developer" as const, humourLevel: "low" as const },
+        lastInvestigationSummary: null,
+        lastInvestigationStatus: null,
+        isRunning: false,
+        statusMessage: null,
+        humourSuppressedReason: null,
+        messages: [
+          {
+            id: "m1",
+            sessionId: "s-duplex",
+            role: "user" as const,
+            content: "Trace checkout",
+            timestamp: "2026-12-19T00:00:00.000Z",
+            modality: "voice" as const,
+            personalityMode: "senior_developer" as const,
+            mode: "explain" as const,
+            evidence: [],
+            status: "completed" as const,
+            errorMessage: null,
+          },
+          {
+            id: "m2",
+            sessionId: "s-duplex",
+            role: "assistant" as const,
+            content: "The checkout service validates payment tokens before creating orders.",
+            timestamp: "2026-12-19T00:00:01.000Z",
+            modality: "voice" as const,
+            personalityMode: "senior_developer" as const,
+            mode: "explain" as const,
+            evidence: [],
+            status: "completed" as const,
+            errorMessage: null,
+          },
+        ],
+      },
+      sessions: [],
+    }));
+
+    const manager = new VoiceManager({
+      sttEngine: {
+        isLoaded: () => true,
+        ensureLoaded: async () => undefined,
+        createStreamingSession: () => ({
+          addAudio16k: () => undefined,
+          flushAndClose: () => currentTranscript,
+          cancelAndClose: () => undefined,
+        }),
+        transcribeBatch16k: () => currentTranscript,
+        dispose: () => undefined,
+      },
+      ttsSynthesizer: new LocalTtsSynthesizer({
+        logger: createTestLogger(),
+        synthesizeOsWav: async () => encodeWavMono16(new Float32Array(16000).fill(0.1), 16000),
+      }),
+      hostCapture: {
+        listInputDevices: async () => [
+          { id: "host:0", label: "Laptop Mic", kind: "audioinput", backend: "host", isDefault: true },
+          { id: "host:1", label: "External USB Mic", kind: "audioinput", backend: "host" },
+        ],
+        listOutputDevices: async () => [
+          { id: "host-out:0", label: "Laptop Speakers", kind: "audiooutput", backend: "host", isDefault: true },
+          { id: "host-out:1", label: "External USB Speakers", kind: "audiooutput", backend: "host" },
+        ],
+        startCapture: async (opts) => {
+          hostCaptureDevices.push(opts.deviceId);
+          return { stop: async () => undefined, kill: () => undefined };
+        },
+        startMonitor: async (opts) => {
+          monitorCb = opts.onPcm16k;
+          return { stop: async () => undefined, kill: () => undefined };
+        },
+        supportsDirectOutput: () => true,
+        playWav: async (opts) => {
+          hostPlayCalls.push({ deviceId: opts.deviceId, bytes: opts.wavBytes.byteLength });
+          return {
+            done: new Promise<void>((res) => {
+              playbackResolve = res;
+            }),
+            stop: hostStopPlaySpy,
+            kill: vi.fn(),
+          };
+        },
+      },
+      getVoiceSettings: () => ({
+        ...DEFAULT_VOICE_SETTINGS,
+        captureBackend: "host",
+        echoCancellation: true,
+        bargeInDuringSpeech: true,
+      }),
+      sendConversation: sendConversationSpy,
+      logger: createTestLogger(),
+      callbacks: {
+        onStateChange: () => undefined,
+        onPlayAudio: () => undefined,
+        onStopAudio: () => undefined,
+      },
+    });
+
+    await manager.refreshDevices([], {
+      mediaDevicesAvailable: true,
+      getUserMediaSupported: false,
+      webAudioSupported: true,
+      outputSelectionSupported: false,
+      deviceChangeEventsSupported: true,
+      micPermission: "denied",
+    });
+
+    // Independent simultaneous External USB Mic (host:1) + Laptop Speakers (host-out:0) testing
+    await manager.selectDevices({ inputDeviceId: "host:1", outputDeviceId: "host-out:0" });
+    await manager.startMicTest({ backend: "host" });
+    manager.testSpeaker("host-out:0");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(manager.getState().micTestActive).toBe(true);
+    expect(manager.getState().status).toBe("speaking");
+    expect(hostPlayCalls.at(-1)?.deviceId).toBe("host-out:0");
+    playbackResolve?.();
+    await Promise.resolve();
+    await manager.stopMicTest();
+
+    // Voice turn speaks on External USB Speakers (host-out:1) while barge-in monitors External USB Mic (host:1)
+    await manager.selectDevices({ outputDeviceId: "host-out:1" });
+    await manager.confirmTranscript({ text: "Trace checkout", mode: "explain" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hostPlayCalls.at(-1)?.deviceId).toBe("host-out:1");
+    expect(manager.getState().status).toBe("speaking");
+
+    // Live mid-speech switch to host-out:0 slices and transfers audio without restarting HIVE
+    await manager.selectDevices({ outputDeviceId: "host-out:0" });
+    await Promise.resolve();
+    expect(hostStopPlaySpy).toHaveBeenCalled();
+    expect(hostPlayCalls.at(-1)?.deviceId).toBe("host-out:0");
+
+    // Self-echo transcript captured right after playback is blocked from re-triggering ConversationManager
+    await manager.startCapture({ backend: "host" });
+    const echoRejected = await manager.stopCapture("user");
+    expect(echoRejected.status).toBe("idle");
+    expect(echoRejected.captureNotice).toContain("echo");
+    expect(sendConversationSpy).toHaveBeenCalledTimes(1);
+
+    // Hands-free presenter speech over active monitor interrupts TTS playback and switches into listening
+    currentTranscript = "Explain payment verification";
+    await manager.speak("Explaining checkout details", undefined, { enableBargeIn: true });
+    await Promise.resolve();
+    expect(manager.getState().status).toBe("speaking");
+    monitorCb?.(new Float32Array(2400).fill(0.25));
+    monitorCb?.(new Float32Array(2400).fill(0.25));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hostCaptureDevices.at(-1)).toBe("host:1");
+    expect(manager.getState().status).toBe("listening");
 
     manager.dispose();
   });

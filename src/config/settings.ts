@@ -50,6 +50,8 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   vadSilenceMs: 1200,
   confirmBeforeSend: true,
   autoSpeakResponses: true,
+  echoCancellation: true,
+  bargeInDuringSpeech: true,
   inputDeviceId: "default",
   outputDeviceId: "default",
   maxRecordingMs: 30_000,
@@ -324,6 +326,14 @@ export function normalizeVoiceSettings(
       typeof input.autoSpeakResponses === "boolean"
         ? input.autoSpeakResponses
         : DEFAULT_VOICE_SETTINGS.autoSpeakResponses,
+    echoCancellation:
+      typeof input.echoCancellation === "boolean"
+        ? input.echoCancellation
+        : (DEFAULT_VOICE_SETTINGS.echoCancellation ?? true),
+    bargeInDuringSpeech:
+      typeof input.bargeInDuringSpeech === "boolean"
+        ? input.bargeInDuringSpeech
+        : (DEFAULT_VOICE_SETTINGS.bargeInDuringSpeech ?? true),
     inputDeviceId:
       typeof input.inputDeviceId === "string" && input.inputDeviceId.trim().length > 0
         ? input.inputDeviceId.trim().slice(0, 256)

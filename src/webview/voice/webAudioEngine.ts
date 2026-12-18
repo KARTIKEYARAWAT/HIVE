@@ -1,9 +1,11 @@
 import type {
   VoiceAudioDevice,
+  VoiceAudioProcessingSupport,
   VoiceMicPermissionState,
   VoiceRuntimeCapabilities,
 } from "../../contracts/messages.js";
 import {
+  BargeInDetector,
   PcmRollingBuffer,
   VoiceActivityDetector,
   float32ToInt16Pcm,
@@ -19,6 +21,7 @@ export interface WebAudioCaptureCallbacks {
   readonly onPcm16kBase64: (pcm16Base64: string, sampleRate: number) => void;
   readonly onLevel: (normalizedLevel: number) => void;
   readonly onVadSpeechEnd: () => void;
+  readonly onBargeInSpeech?: () => void;
   readonly onError: (error: Error) => void;
 }
 
@@ -71,7 +74,16 @@ export class WebviewAudioEngine {
   private activeAnalyser: AnalyserNode | null = null;
   private activeRollingBuffer: PcmRollingBuffer | null = null;
   private trackEndedCleanups: Array<() => void> = [];
+  private appliedAudioProcessing: VoiceAudioProcessingSupport | null = null;
   private capturing = false;
+
+  getAppliedAudioProcessing(): VoiceAudioProcessingSupport | null {
+    return this.appliedAudioProcessing;
+  }
+
+  isCapturing(): boolean {
+    return this.capturing;
+  }
 
   async detectCapabilities(): Promise<VoiceRuntimeCapabilities> {
     const mediaDevicesAvailable =
@@ -86,6 +98,23 @@ export class WebviewAudioEngine {
         "function";
     const deviceChangeEventsSupported =
       mediaDevicesAvailable && typeof navigator.mediaDevices.addEventListener === "function";
+
+    let audioProcessing: VoiceAudioProcessingSupport | undefined;
+    if (
+      mediaDevicesAvailable &&
+      typeof navigator.mediaDevices.getSupportedConstraints === "function"
+    ) {
+      try {
+        const supported = navigator.mediaDevices.getSupportedConstraints();
+        audioProcessing = {
+          echoCancellation: Boolean(supported.echoCancellation),
+          noiseSuppression: Boolean(supported.noiseSuppression),
+          autoGainControl: Boolean(supported.autoGainControl),
+        };
+      } catch {
+        // ignore constrained webview probe failure
+      }
+    }
 
     let micPermission: VoiceMicPermissionState = getUserMediaSupported ? "unknown" : "unsupported";
     if (
@@ -110,6 +139,7 @@ export class WebviewAudioEngine {
       outputSelectionSupported,
       deviceChangeEventsSupported,
       micPermission,
+      ...(audioProcessing !== undefined ? { audioProcessing } : {}),
     };
   }
 
@@ -172,6 +202,10 @@ export class WebviewAudioEngine {
       readonly vadEnabled: boolean;
       readonly vadSensitivity: number;
       readonly vadSilenceMs: number;
+      readonly echoCancellation?: boolean;
+      readonly noiseSuppression?: boolean;
+      readonly autoGainControl?: boolean;
+      readonly monitorOnly?: boolean;
     },
     callbacks: WebAudioCaptureCallbacks
   ): Promise<void> {
@@ -187,10 +221,13 @@ export class WebviewAudioEngine {
       );
     }
 
+    const useAec = options.echoCancellation ?? true;
+    const useNs = options.noiseSuppression ?? useAec;
+    const useAgc = options.autoGainControl ?? useAec;
     const audioConstraints: MediaTrackConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
+      echoCancellation: useAec,
+      noiseSuppression: useNs,
+      autoGainControl: useAgc,
       channelCount: 1,
       ...(options.inputDeviceId !== "" &&
       options.inputDeviceId !== "default" &&
@@ -239,7 +276,17 @@ export class WebviewAudioEngine {
         sensitivity: options.vadSensitivity,
         silenceMs: options.vadSilenceMs,
       });
+      const bargeInDetector = new BargeInDetector();
       let speechActive = false;
+      let bargeInTriggered = false;
+
+      const firstTrack = stream.getAudioTracks?.()[0];
+      const trackSettings = firstTrack?.getSettings?.();
+      this.appliedAudioProcessing = {
+        echoCancellation: trackSettings?.echoCancellation ?? useAec,
+        noiseSuppression: trackSettings?.noiseSuppression ?? useNs,
+        autoGainControl: trackSettings?.autoGainControl ?? useAgc,
+      };
 
       this.activeStream = stream;
       this.activeContext = context;
@@ -277,6 +324,19 @@ export class WebviewAudioEngine {
         const input = event.inputBuffer.getChannelData(0);
         const resampled16k = resamplePcmMono(new Float32Array(input), context!.sampleRate, 16000);
         const frameMs = (resampled16k.length / 16000) * 1000;
+
+        if (options.monitorOnly) {
+          if (!bargeInTriggered) {
+            const barge = bargeInDetector.analyzeFrame(resampled16k, frameMs);
+            callbacks.onLevel(Math.min(1, barge.rms * 6));
+            if (barge.shouldInterrupt) {
+              bargeInTriggered = true;
+              callbacks.onBargeInSpeech?.();
+            }
+          }
+          return;
+        }
+
         const vadRes = vad.analyzeFrame(resampled16k, frameMs);
         callbacks.onLevel(vadRes.normalizedLevel);
 

@@ -158,6 +158,8 @@ export interface VoiceSettings {
   readonly vadSilenceMs: number;
   readonly confirmBeforeSend: boolean;
   readonly autoSpeakResponses: boolean;
+  readonly echoCancellation?: boolean;
+  readonly bargeInDuringSpeech?: boolean;
   readonly inputDeviceId: string;
   readonly outputDeviceId: string;
   readonly maxRecordingMs: number;
@@ -183,6 +185,12 @@ export interface VoiceAudioDevice {
 
 export type VoiceMicPermissionState = "granted" | "denied" | "prompt" | "unsupported" | "unknown";
 
+export interface VoiceAudioProcessingSupport {
+  readonly echoCancellation: boolean;
+  readonly noiseSuppression: boolean;
+  readonly autoGainControl: boolean;
+}
+
 export interface VoiceRuntimeCapabilities {
   readonly mediaDevicesAvailable: boolean;
   readonly getUserMediaSupported: boolean;
@@ -190,6 +198,7 @@ export interface VoiceRuntimeCapabilities {
   readonly outputSelectionSupported: boolean;
   readonly deviceChangeEventsSupported: boolean;
   readonly micPermission: VoiceMicPermissionState;
+  readonly audioProcessing?: VoiceAudioProcessingSupport;
 }
 
 export interface VoiceSessionState {
@@ -665,7 +674,15 @@ function isValidVoiceCapabilities(raw: unknown): raw is VoiceRuntimeCapabilities
     return false;
   }
   const perm = raw["micPermission"];
+  const ap = raw["audioProcessing"];
+  const apValid =
+    ap === undefined ||
+    (isRecord(ap) &&
+      typeof ap["echoCancellation"] === "boolean" &&
+      typeof ap["noiseSuppression"] === "boolean" &&
+      typeof ap["autoGainControl"] === "boolean");
   return (
+    apValid &&
     typeof raw["mediaDevicesAvailable"] === "boolean" &&
     typeof raw["getUserMediaSupported"] === "boolean" &&
     typeof raw["webAudioSupported"] === "boolean" &&
